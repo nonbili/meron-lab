@@ -245,7 +245,10 @@ entry.with-options {
   opacity: 0.6;
 }
 .task-done-section {
-  margin: 12px 14px;
+  border-top: 1px solid var(--border-color);
+}
+.task-done-section > box > title {
+  padding: 8px 14px;
 }
 
 /* The full calendar: a month grid on the bright view surface. */

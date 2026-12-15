@@ -105,17 +105,56 @@ impl Panels {
         let done_list = gtk::ListBox::new();
         done_list.add_css_class("task-list");
         done_list.set_selection_mode(gtk::SelectionMode::None);
-        let done_expander = gtk::Expander::builder()
-            .label("Completed")
+        // As in Meron, the done ones are pinned under the open ones rather
+        // than following them, so a long list can't push them out of sight.
+        // Opened, they scroll on their own, up to half the panel.
+        let done_scroll = gtk::ScrolledWindow::builder()
+            .hscrollbar_policy(gtk::PolicyType::Never)
+            .propagate_natural_height(true)
             .child(&done_list)
             .build();
+        let done_expander = gtk::Expander::builder()
+            .label("Completed")
+            .child(&done_scroll)
+            .build();
         done_expander.add_css_class("task-done-section");
-        let tasks_content = gtk::Box::new(gtk::Orientation::Vertical, 0);
-        tasks_content.append(&tasks_list);
-        tasks_content.append(&done_expander);
+        let open_scroll = scrolled(&tasks_list);
         let tasks_box = gtk::Box::new(gtk::Orientation::Vertical, 0);
         tasks_box.append(&tasks_entry);
-        tasks_box.append(&scrolled(&tasks_content));
+        tasks_box.append(&open_scroll);
+        tasks_box.append(&done_expander);
+        let cap_done = {
+            let (open_scroll, done_scroll, done_expander) = (
+                open_scroll.downgrade(),
+                done_scroll.downgrade(),
+                done_expander.downgrade(),
+            );
+            move || {
+                let (Some(open), Some(done), Some(section)) = (
+                    open_scroll.upgrade(),
+                    done_scroll.upgrade(),
+                    done_expander.upgrade(),
+                ) else {
+                    return;
+                };
+                let half = (open.height() + section.height()) / 2;
+                let title = section.height() - done.height();
+                let cap = (half - title).max(0);
+                if done.max_content_height() != cap {
+                    done.set_max_content_height(cap);
+                }
+            }
+        };
+        // Sizes are only known after layout, so the cap follows in an idle.
+        let later = move || {
+            let cap_done = cap_done.clone();
+            glib::idle_add_local_once(cap_done);
+        };
+        let on_resize = later.clone();
+        open_scroll
+            .vadjustment()
+            .connect_page_size_notify(move |_| on_resize());
+        done_expander.connect_expanded_notify(move |_| later());
         let list_menu = gio::Menu::new();
         list_menu.append_item(&notice_item("New List…", "Task lists aren't available yet"));
         list_menu.append_item(&notice_item(
