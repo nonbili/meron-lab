@@ -161,8 +161,7 @@ impl Window {
         let page = adw::PreferencesPage::new();
 
         let about = adw::PreferencesGroup::new();
-        let naming = self.name_row(&account, "Account Name", "display_name", "account.setName");
-        about.add(&naming);
+        about.add(&self.name_row(&account, "Account Name", "display_name", "account.setName"));
         if mail {
             about.add(&self.name_row(
                 &account,
@@ -239,16 +238,6 @@ impl Window {
             .title(str_of(&account, "display_name"))
             .child(&view)
             .build();
-        // Renamed, the account has its new name on top too.
-        let titled = subpage.downgrade();
-        naming.connect_apply(move |row| {
-            let name = row.text();
-            if let Some(subpage) = titled.upgrade()
-                && !name.trim().is_empty()
-            {
-                subpage.set_title(name.trim());
-            }
-        });
         dialog.push_subpage(&subpage);
     }
 
@@ -275,10 +264,20 @@ impl Window {
                 row.set_text(&old.unwrap_or_default());
                 return;
             }
-            let (row, params) = (row.clone(), json!({ "id": id, "name": name }));
+            let (row, params) = (row.clone(), json!({ "id": id, "name": &name }));
             glib::spawn_future_local(async move {
                 if !w.set_account(method, params).await {
                     row.set_text(&old.unwrap_or_default());
+                    return;
+                }
+                // The page is named after the account.
+                let page = row
+                    .ancestor(adw::NavigationPage::static_type())
+                    .and_downcast::<adw::NavigationPage>();
+                if key == "display_name"
+                    && let Some(page) = page
+                {
+                    page.set_title(&name);
                 }
             });
         });

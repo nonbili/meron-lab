@@ -3,6 +3,7 @@
 //! same way as in Meron's other apps.
 
 use super::str_of;
+use crate::compose::FORWARDED_MESSAGE_MARKER;
 use serde_json::Value;
 
 /// A signature's text: a block ends a line, `<br>` breaks one, and the rest
@@ -85,19 +86,23 @@ pub fn text_for(account: &Value, app_wide: &str) -> String {
     }
 }
 
-/// A message's text signed as it is opened: below what is written, or above
-/// a forwarded message, with room for the cursor.
-pub fn sign(body: &str, signature: &str, forwarded: bool) -> String {
+/// A message's text signed: below what is written, and above a forwarded
+/// message, with room for the cursor.
+pub fn sign(body: &str, signature: &str) -> String {
     if signature.is_empty() {
         return body.to_string();
     }
-    if body.trim().is_empty() {
-        return format!("\n\n{signature}");
+    let (written, forwarded) =
+        body.split_at(body.find(FORWARDED_MESSAGE_MARKER).unwrap_or(body.len()));
+    let written = match written.trim_end_matches('\n') {
+        blank if blank.trim().is_empty() => "",
+        written => written,
+    };
+    if forwarded.is_empty() {
+        format!("{written}\n\n{signature}")
+    } else {
+        format!("{written}\n\n{signature}\n\n{forwarded}")
     }
-    if forwarded {
-        return format!("\n\n{signature}\n\n{}", body.trim_start_matches('\n'));
-    }
-    format!("{}\n\n{signature}", body.trim_end_matches('\n'))
 }
 
 /// A quick reply signed as it goes out.
@@ -114,9 +119,9 @@ pub fn sign_reply(body: &str, signature: &str) -> String {
 /// The text with the signature `old`, where this app put it, changed for
 /// `new`, as the message goes to another account. None when it isn't there
 /// as it was: what was edited is the user's. An unsigned text is signed.
-pub fn swap(body: &str, old: &str, new: &str, forwarded: bool) -> Option<String> {
+pub fn swap(body: &str, old: &str, new: &str) -> Option<String> {
     if old.is_empty() {
-        return Some(sign(body, new, forwarded));
+        return Some(sign(body, new));
     }
     let block = format!("\n\n{old}");
     let at = body
@@ -174,10 +179,19 @@ mod tests {
 
     #[test]
     fn signs_below_the_text_and_above_a_forward() {
-        assert_eq!(sign("", "Ann", false), "\n\nAnn");
-        assert_eq!(sign("Hi\n", "Ann", false), "Hi\n\nAnn");
-        assert_eq!(sign("\n\n---", "Ann", true), "\n\nAnn\n\n---");
-        assert_eq!(sign("Hi", "", false), "Hi");
+        assert_eq!(sign("", "Ann"), "\n\nAnn");
+        assert_eq!(sign("Hi\n", "Ann"), "Hi\n\nAnn");
+        let marker = FORWARDED_MESSAGE_MARKER;
+        assert_eq!(
+            sign(&format!("\n\n{marker}\nOld"), "Ann"),
+            format!("\n\nAnn\n\n{marker}\nOld")
+        );
+        // Below what was written above it already.
+        assert_eq!(
+            sign(&format!("FYI\n\n{marker}\nOld"), "Ann"),
+            format!("FYI\n\nAnn\n\n{marker}\nOld")
+        );
+        assert_eq!(sign("Hi", ""), "Hi");
         assert_eq!(sign_reply("Hi", "Ann"), "Hi\n\nAnn");
         assert_eq!(sign_reply("", "Ann"), "Ann");
     }
@@ -185,18 +199,14 @@ mod tests {
     #[test]
     fn another_accounts_signature_takes_the_place() {
         assert_eq!(
-            swap("Hi\n\nAnn\n\n---", "Ann", "Bob", false).as_deref(),
+            swap("Hi\n\nAnn\n\n---", "Ann", "Bob").as_deref(),
             Some("Hi\n\nBob\n\n---")
         );
-        assert_eq!(swap("Hi\n\nAnn", "Ann", "", false).as_deref(), Some("Hi"));
+        assert_eq!(swap("Hi\n\nAnn", "Ann", "").as_deref(), Some("Hi"));
         // Edited, or only the start of a word: left alone.
-        assert_eq!(swap("Hi\n\nAnna", "Ann", "Bob", false), None);
-        assert_eq!(swap("Hi", "Ann", "Bob", false), None);
+        assert_eq!(swap("Hi\n\nAnna", "Ann", "Bob"), None);
+        assert_eq!(swap("Hi", "Ann", "Bob"), None);
         // From an account that doesn't sign, to one that does.
-        assert_eq!(swap("Hi", "", "Bob", false).as_deref(), Some("Hi\n\nBob"));
-        assert_eq!(
-            swap("\n\n---", "", "Bob", true).as_deref(),
-            Some("\n\nBob\n\n---")
-        );
+        assert_eq!(swap("Hi", "", "Bob").as_deref(), Some("Hi\n\nBob"));
     }
 }

@@ -12,7 +12,7 @@ use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
 /// Marks a forwarded message in the body, as Meron's other apps write it.
-const FORWARDED_MESSAGE_MARKER: &str = "---------- Forwarded message ---------";
+pub const FORWARDED_MESSAGE_MARKER: &str = "---------- Forwarded message ---------";
 
 /// A message being written.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -573,11 +573,9 @@ impl Window {
         let signed = Rc::new(RefCell::new(
             (!opening.signed).then(|| self.signature_of(&senders[chosen].account)),
         ));
-        let forwarded = draft.body.contains(FORWARDED_MESSAGE_MARKER);
         body.buffer().set_text(&signature::sign(
             &draft.body,
             signed.borrow().as_deref().unwrap_or_default(),
-            forwarded,
         ));
         // The cursor goes above a forwarded message, not below it.
         body.buffer().place_cursor(&body.buffer().start_iter());
@@ -594,8 +592,11 @@ impl Window {
         attachments.accept_drops(&view, &self.toasts);
 
         // The tab is named after the subject as it is typed, as in Meron.
-        let named = page.clone();
+        // The handlers here hold the tab and its fields weakly: they are kept
+        // by them, and a closed tab would never go.
+        let named = page.downgrade();
         subject.connect_changed(move |entry| {
+            let Some(named) = named.upgrade() else { return };
             let text = entry.text();
             let title = if text.is_empty() {
                 "New message".to_string()
@@ -660,15 +661,13 @@ impl Window {
         };
         let keeper = opening.keeper.unwrap_or_else(|| Keeper::new(&self.core));
 
-        let (w, closing, form_shown) = (self.clone(), page.clone(), view.clone());
+        let (w, closing, form_shown) = (self.clone(), page.downgrade(), view.downgrade());
         let discarding = keeper.clone();
         discard.connect_clicked(move |_| {
-            let (w, page, form, keeper) = (
-                w.clone(),
-                closing.clone(),
-                form_shown.clone(),
-                discarding.clone(),
-            );
+            let (Some(page), Some(form)) = (closing.upgrade(), form_shown.upgrade()) else {
+                return;
+            };
+            let (w, keeper) = (w.clone(), discarding.clone());
             glib::spawn_future_local(async move {
                 if keeper.is_worth_asking() && !w.sure_to_discard().await {
                     return;
@@ -692,15 +691,38 @@ impl Window {
         let busy = Rc::new(Cell::new(false));
         let send_now = {
             let w = self.clone();
-            let (to, written, keeper) = (to.clone(), written.clone(), keeper.clone());
-            let attachments = attachments.clone();
-            let (send, send_label, discard) = (send.clone(), send_label.clone(), discard.clone());
-            let (fields, body, page) = (fields.clone(), body.clone(), page.clone());
+            let keeper = keeper.clone();
+            let attachments = attachments.downgrade();
+            let (to, send, send_label, discard) = (
+                to.downgrade(),
+                send.downgrade(),
+                send_label.downgrade(),
+                discard.downgrade(),
+            );
+            let (fields, body, page) = (fields.downgrade(), body.downgrade(), page.downgrade());
             move || {
+                let (Some(to), Some(send), Some(send_label), Some(discard)) = (
+                    to.upgrade(),
+                    send.upgrade(),
+                    send_label.upgrade(),
+                    discard.upgrade(),
+                ) else {
+                    return;
+                };
+                let (Some(fields), Some(body), Some(page), Some(attachments)) = (
+                    fields.upgrade(),
+                    body.upgrade(),
+                    page.upgrade(),
+                    attachments.upgrade(),
+                ) else {
+                    return;
+                };
                 if busy.get() || attachments.wait_for_pending(&w.toasts) {
                     return;
                 }
-                let draft = written().draft;
+                let Some(Written { draft, .. }) = keeper.written() else {
+                    return;
+                };
                 if draft.to.trim().is_empty() {
                     w.toasts
                         .add_toast(adw::Toast::new("Add someone to send it to"));
@@ -821,7 +843,7 @@ impl Window {
             let old = signed.borrow().clone();
             if let Some(old) = old
                 && old != next
-                && let Some(text) = signature::swap(&text, &old, &next, forwarded)
+                && let Some(text) = signature::swap(&text, &old, &next)
             {
                 signed.replace(Some(next));
                 buffer.set_text(&text);

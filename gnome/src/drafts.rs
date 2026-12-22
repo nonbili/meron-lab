@@ -552,7 +552,7 @@ impl Window {
         let page = place.and_then(|place| {
             (0..self.tabs.n_pages())
                 .map(|at| self.tabs.nth_page(at))
-                .find(|page| place.is_ancestor(&page.child()))
+                .find(|page| place == page.child() || place.is_ancestor(&page.child()))
         });
         let Some(page) = page else { return false };
         self.tabs.set_selected_page(&page);
