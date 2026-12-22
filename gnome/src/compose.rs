@@ -2,12 +2,13 @@
 //! conversation the way Meron picks it, and what the core's `send` takes.
 
 use super::attachments::{Attached, Attachments};
-use super::{Mailbox, Window, str_of};
+use super::drafts::{Keeper, Saved, Writing, Written};
+use super::{Mailbox, Window, signature, str_of};
 use adw::prelude::*;
 use chrono::{Local, TimeZone};
 use gtk::glib;
 use serde_json::{Value, json};
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
 /// Marks a forwarded message in the body, as Meron's other apps write it.
@@ -18,6 +19,8 @@ const FORWARDED_MESSAGE_MARKER: &str = "---------- Forwarded message ---------";
 pub struct Draft {
     /// The account it goes out from; empty lets the composer pick one.
     pub account: String,
+    /// Which of the account's addresses it goes out from; empty for its own.
+    pub from: String,
     pub to: String,
     pub cc: String,
     pub bcc: String,
@@ -27,6 +30,20 @@ pub struct Draft {
     pub in_reply_to: String,
     pub references: String,
     pub attachments: Vec<Attached>,
+    /// What a reopened draft carries that the composer has no field for, as
+    /// the core takes it.
+    pub extra: Value,
+}
+
+/// How a message is opened in the editor.
+#[derive(Default)]
+pub struct Opening {
+    /// Keeps its draft already: a quick reply's, or a draft's from Drafts.
+    pub keeper: Option<Rc<Keeper>>,
+    /// Its text is whole: no signature is added.
+    pub signed: bool,
+    /// It has formatting, which editing it here drops.
+    pub formatted: bool,
 }
 
 impl Draft {
@@ -70,8 +87,9 @@ impl Draft {
     /// What the core's `send` takes. The core fills in the sender's address
     /// and name from the account.
     pub fn send_params(&self) -> Value {
-        json!({
+        let mut params = json!({
             "account": self.account,
+            "from": self.from,
             "to": self.to,
             "cc": self.cc,
             "bcc": self.bcc,
@@ -80,7 +98,11 @@ impl Draft {
             "in_reply_to": self.in_reply_to,
             "references": self.references,
             "attachments": self.attachments.iter().map(Attached::param).collect::<Vec<_>>(),
-        })
+        });
+        for (key, value) in self.extra.as_object().into_iter().flatten() {
+            params[key] = value.clone();
+        }
+        params
     }
 }
 
@@ -113,6 +135,52 @@ pub fn reply_target(messages: &[Value]) -> Option<&Value> {
         .or(received.last())
         .or(sent.last())
         .copied()
+}
+
+/// The alias of `account` a reply to the conversation goes out from: the one
+/// it was last written from, else the one it was sent to. Empty for the
+/// account's own address.
+pub fn answering_alias(account: &Value, messages: &[Value]) -> String {
+    let own = str_of(account, "email").to_lowercase();
+    let aliases: Vec<String> = account["aliases"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|alias| str_of(alias, "email"))
+        .collect();
+    let alias = |address: &str| {
+        aliases
+            .iter()
+            .find(|alias| alias.eq_ignore_ascii_case(address))
+            .cloned()
+    };
+    let last_from = messages
+        .iter()
+        .rev()
+        .filter(|message| {
+            message["outgoing"].as_bool() == Some(true)
+                && message["folder_role"].as_str() != Some("drafts")
+        })
+        .map(|message| bare_address(&text(message, "from_addr")))
+        .find(|from| *from == own || alias(from).is_some());
+    if let Some(from) = last_from {
+        return alias(&from).filter(|_| from != own).unwrap_or_default();
+    }
+    let Some(target) = reply_target(messages) else {
+        return String::new();
+    };
+    let reached: Vec<String> =
+        split_addresses(&format!("{}, {}", text(target, "to"), text(target, "cc")))
+            .iter()
+            .map(|entry| bare_address(entry))
+            .collect();
+    if reached.contains(&own) {
+        return String::new();
+    }
+    reached
+        .iter()
+        .find_map(|address| alias(address))
+        .unwrap_or_default()
 }
 
 /// Whom a reply goes to, as the core worked it out (the Reply-To header,
@@ -365,6 +433,11 @@ impl Window {
     /// threads go on while it is open. Whether it opened: with no account to
     /// send from, it doesn't.
     pub fn compose(self: &Rc<Self>, draft: Draft) -> bool {
+        self.compose_from(draft, Opening::default())
+    }
+
+    /// The same for a message being written already.
+    pub fn compose_from(self: &Rc<Self>, draft: Draft, opening: Opening) -> bool {
         let accounts: Vec<Value> = self
             .accounts
             .borrow()
@@ -378,34 +451,32 @@ impl Window {
             self.clone().add_account();
             return false;
         }
-        let ids: Vec<String> = accounts.iter().map(|a| str_of(a, "id")).collect();
         // A reply belongs to its thread's account; from another address it
-        // would land in that thread as a stranger.
-        let replying = !draft.in_reply_to.is_empty() && !draft.account.is_empty();
-        if replying && !ids.contains(&draft.account) {
+        // would land in that thread as a stranger. A draft lives in its
+        // account's Drafts.
+        let bound = !draft.account.is_empty()
+            && (!draft.in_reply_to.is_empty() || opening.keeper.is_some());
+        if bound && !accounts.iter().any(|a| str_of(a, "id") == draft.account) {
             self.toasts.add_toast(adw::Toast::new(&format!(
-                "Sign in to {} again to reply from it",
+                "Sign in to {} again to write from it",
                 draft.account
             )));
             return false;
         }
-        let names: Vec<String> = accounts
-            .iter()
-            .map(|account| match str_of(account, "email") {
-                email if email.is_empty() => str_of(account, "display_name"),
-                email => email,
-            })
-            .collect();
-        let names: Vec<&str> = names.iter().map(String::as_str).collect();
-        // From the reply's account, else the mailbox shown, else the first.
+        let senders = senders(&accounts);
+        let names: Vec<&str> = senders.iter().map(|sender| sender.label.as_str()).collect();
+        // From the reply's address, else the mailbox shown, else the first.
         let shown = match &*self.mailbox.borrow() {
             Mailbox::Account { id, .. } => id.clone(),
             Mailbox::Unified => String::new(),
         };
-        let chosen = ids
+        let chosen = senders
             .iter()
-            .position(|id| *id == draft.account)
-            .or_else(|| ids.iter().position(|id| *id == shown))
+            .position(|sender| {
+                sender.account == draft.account && sender.from.eq_ignore_ascii_case(&draft.from)
+            })
+            .or_else(|| senders.iter().position(|s| s.account == draft.account))
+            .or_else(|| senders.iter().position(|s| s.account == shown))
             .unwrap_or(0);
         let from = adw::ComboRow::builder()
             .title("From")
@@ -491,12 +562,30 @@ impl Window {
         actions.pack_start(&attach);
         actions.pack_end(&send);
         actions.pack_end(&discard);
+        let note = gtk::Label::builder()
+            .ellipsize(gtk::pango::EllipsizeMode::End)
+            .css_classes(["caption", "dim-label"])
+            .build();
+        actions.pack_start(&note);
 
-        body.buffer().set_text(&draft.body);
+        // The signature is part of the text, to edit or take out.
+        let signed = Rc::new(RefCell::new(if opening.signed {
+            String::new()
+        } else {
+            self.signature_of(&senders[chosen].account)
+        }));
+        let forwarded = draft.body.contains(FORWARDED_MESSAGE_MARKER);
+        body.buffer()
+            .set_text(&signature::sign(&draft.body, &signed.borrow(), forwarded));
         // The cursor goes above a forwarded message, not below it.
         body.buffer().place_cursor(&body.buffer().start_iter());
 
         let view = gtk::Box::new(gtk::Orientation::Vertical, 0);
+        let formatted = adw::Banner::builder()
+            .title("Only the text of this draft can be edited here. Its formatting goes once you change it.")
+            .revealed(opening.formatted)
+            .build();
+        view.append(&formatted);
         view.append(&form);
         view.append(&actions);
         let page = self.open_tab(&view, "New message", "document-edit-symbolic");
@@ -514,50 +603,101 @@ impl Window {
             named.set_title(&title);
             named.set_tooltip(&glib::markup_escape_text(&title));
         });
-        let tabs = self.tabs.clone();
-        let closing = page.clone();
-        discard.connect_clicked(move |_| tabs.close_page(&closing));
-
-        let busy = Rc::new(Cell::new(false));
-        let send_now = {
-            let w = self.clone();
-            let (to, cc, bcc, subject, body) = (
+        // The message as its fields have it now.
+        let written = {
+            let (from, to, cc, bcc, subject, buffer) = (
+                from.clone(),
                 to.clone(),
                 cc.clone(),
                 bcc.clone(),
                 subject.clone(),
-                body.clone(),
+                body.buffer(),
             );
-            let attachments = attachments.clone();
-            let (send, send_label) = (send.clone(), send_label.clone());
-            let threading = (draft.in_reply_to.clone(), draft.references.clone());
+            let (copies, files, signed) = (copies.clone(), attachments.clone(), signed.clone());
+            let senders = senders.clone();
+            let (in_reply_to, references, extra) = (
+                draft.in_reply_to.clone(),
+                draft.references.clone(),
+                draft.extra.clone(),
+            );
             move || {
-                if busy.get() || attachments.wait_for_pending(&w.toasts) {
-                    return;
-                }
-                let copies = cc.is_visible();
-                let buffer = body.buffer();
+                let copy = |row: &adw::EntryRow| {
+                    if copies.is_active() {
+                        row.text().to_string()
+                    } else {
+                        String::new()
+                    }
+                };
+                let sender = &senders[from.selected() as usize];
                 let draft = Draft {
-                    account: ids[from.selected() as usize].clone(),
+                    account: sender.account.clone(),
+                    from: sender.from.clone(),
                     to: to.text().to_string(),
-                    cc: if copies {
-                        cc.text().to_string()
-                    } else {
-                        String::new()
-                    },
-                    bcc: if copies {
-                        bcc.text().to_string()
-                    } else {
-                        String::new()
-                    },
+                    cc: copy(&cc),
+                    bcc: copy(&bcc),
                     subject: subject.text().to_string(),
                     body: buffer
                         .text(&buffer.start_iter(), &buffer.end_iter(), false)
                         .to_string(),
-                    in_reply_to: threading.0.clone(),
-                    references: threading.1.clone(),
-                    attachments: attachments.files(),
+                    in_reply_to: in_reply_to.clone(),
+                    references: references.clone(),
+                    attachments: files.files(),
+                    extra: extra.clone(),
                 };
+                let text = draft.body.trim();
+                let addressed = [&draft.to, &draft.cc, &draft.bcc, &draft.subject]
+                    .iter()
+                    .any(|field| !field.trim().is_empty());
+                // A reply is addressed from the start.
+                let blank = (text.is_empty() || text == signed.borrow().trim())
+                    && draft.attachments.is_empty()
+                    && (!addressed || !draft.in_reply_to.is_empty());
+                Written { draft, blank }
+            }
+        };
+        let keeper = opening.keeper.unwrap_or_else(|| Keeper::new(&self.core));
+
+        let (w, closing, form_shown) = (self.clone(), page.clone(), view.clone());
+        let discarding = keeper.clone();
+        discard.connect_clicked(move |_| {
+            let (w, page, form, keeper) = (
+                w.clone(),
+                closing.clone(),
+                form_shown.clone(),
+                discarding.clone(),
+            );
+            glib::spawn_future_local(async move {
+                if keeper.is_worth_asking() && !w.sure_to_discard().await {
+                    return;
+                }
+                form.set_sensitive(false);
+                let turn = keeper.turn().await;
+                let bubbles = w.bubbles_of(&keeper);
+                let ended = keeper.end(&turn).await;
+                drop(turn);
+                match ended {
+                    Ok(()) => bubbles.iter().for_each(|bubble| bubble.set_visible(false)),
+                    Err(err) => {
+                        w.say(&format!("Couldn't take the message out of Drafts: {err}"));
+                    }
+                }
+                w.tabs.close_page(&page);
+                w.clone().mail_changed();
+            });
+        });
+
+        let busy = Rc::new(Cell::new(false));
+        let send_now = {
+            let w = self.clone();
+            let (to, written, keeper) = (to.clone(), written.clone(), keeper.clone());
+            let attachments = attachments.clone();
+            let (send, send_label, discard) = (send.clone(), send_label.clone(), discard.clone());
+            let (fields, body, page) = (fields.clone(), body.clone(), page.clone());
+            move || {
+                if busy.get() || attachments.wait_for_pending(&w.toasts) {
+                    return;
+                }
+                let draft = written().draft;
                 if draft.to.trim().is_empty() {
                     w.toasts
                         .add_toast(adw::Toast::new("Add someone to send it to"));
@@ -569,15 +709,25 @@ impl Window {
                 send_label.set_label("Sending…");
                 // The files stay as they are while it goes out.
                 attachments.set_locked(true);
-                let (w, page, send, send_label, busy, attachments) = (
+                // Nor does the rest change, or go.
+                let held = [
+                    fields.clone().upcast::<gtk::Widget>(),
+                    body.clone().upcast(),
+                    discard.clone().upcast(),
+                ];
+                held.iter().for_each(|widget| widget.set_sensitive(false));
+                let (w, page, send, send_label, busy, attachments, keeper) = (
                     w.clone(),
                     page.clone(),
                     send.clone(),
                     send_label.clone(),
                     busy.clone(),
                     attachments.clone(),
+                    keeper.clone(),
                 );
                 glib::spawn_future_local(async move {
+                    // A save under way comes first, and none crosses the send.
+                    let turn = keeper.turn().await;
                     let result = match attachments.checked().await {
                         Ok(files) => {
                             let draft = Draft {
@@ -588,21 +738,30 @@ impl Window {
                         }
                         Err(err) => Err(err),
                     };
-                    busy.set(false);
-                    attachments.set_locked(false);
                     match result {
                         Ok(result) => {
-                            w.tabs.close_page(&page);
                             w.toasts.add_toast(adw::Toast::new("Sent"));
                             w.warn_undelivered(&result);
+                            let bubbles = w.bubbles_of(&keeper);
+                            match keeper.end(&turn).await {
+                                Ok(()) => bubbles.iter().for_each(|b| b.set_visible(false)),
+                                Err(err) => {
+                                    w.say(&format!("Sent, but its draft is still in Drafts: {err}"))
+                                }
+                            }
+                            drop(turn);
+                            w.tabs.close_page(&page);
                             w.clone().reload_quiet();
                         }
                         Err(err) => {
                             // The message stays open, to send again.
+                            drop(turn);
+                            busy.set(false);
+                            attachments.set_locked(false);
+                            held.iter().for_each(|widget| widget.set_sensitive(true));
                             send.set_sensitive(true);
                             send_label.set_label("Send");
-                            w.toasts
-                                .add_toast(adw::Toast::new(&format!("Couldn't send: {err}")));
+                            w.say(&format!("Couldn't send: {err}"));
                         }
                     }
                 });
@@ -622,7 +781,87 @@ impl Window {
         } else {
             body.grab_focus();
         }
+
+        // Kept in Drafts from the first change on.
+        keeper.follow(written, move |saved| match saved {
+            Saved::Kept => note.set_label("Saved to Drafts"),
+            Saved::Dropped => note.set_label(""),
+            Saved::Failed(err) => {
+                note.set_label("Not saved to Drafts");
+                note.set_tooltip_text(Some(&err));
+            }
+        });
+        let changed = {
+            let keeper = Rc::downgrade(&keeper);
+            move || {
+                if let Some(keeper) = keeper.upgrade() {
+                    keeper.changed();
+                }
+            }
+        };
+        for row in [&to, &cc, &bcc, &subject] {
+            let changed = changed.clone();
+            row.connect_changed(move |_| changed());
+        }
+        let on_toggle = changed.clone();
+        copies.connect_active_notify(move |_| on_toggle());
+        let on_text = changed.clone();
+        body.buffer().connect_changed(move |_| on_text());
+        attachments.connect_changed(changed.clone());
+        // Another account signs with its own signature.
+        let w = Rc::downgrade(self);
+        let buffer = body.buffer();
+        from.connect_selected_notify(move |from| {
+            let Some(w) = w.upgrade() else { return };
+            let next = w.signature_of(&senders[from.selected() as usize].account);
+            let text = buffer.text(&buffer.start_iter(), &buffer.end_iter(), false);
+            let old = signed.borrow().clone();
+            if old != next
+                && let Some(text) = signature::swap(&text, &old, &next)
+            {
+                signed.replace(next);
+                buffer.set_text(&text);
+            }
+            changed();
+        });
+        if keeper.is_unsaved() {
+            keeper.changed();
+        }
+        let adding = attachments.downgrade();
+        self.look_after(Writing {
+            place: view.upcast::<gtk::Widget>().downgrade(),
+            keeper: Rc::new(RefCell::new(keeper)),
+            pending: Rc::new(move || adding.upgrade().is_some_and(|files| files.is_pending())),
+        });
         true
+    }
+
+    /// The text mail from `account` is signed with.
+    pub fn signature_of(&self, account: &str) -> String {
+        self.accounts
+            .borrow()
+            .iter()
+            .find(|known| str_of(known, "id") == account)
+            .map(|known| signature::text_for(known, &self.app_signature.borrow()))
+            .unwrap_or_default()
+    }
+
+    /// Say something briefly: plain text, whatever is in it.
+    pub fn say(&self, text: &str) {
+        let toast = adw::Toast::new(text);
+        toast.set_use_markup(false);
+        self.toasts.add_toast(toast);
+    }
+
+    async fn sure_to_discard(&self) -> bool {
+        let ask = adw::AlertDialog::new(
+            Some("Discard Message?"),
+            Some("What you wrote will be deleted. This can't be undone."),
+        );
+        ask.add_responses(&[("cancel", "_Cancel"), ("discard", "_Discard")]);
+        ask.set_response_appearance("discard", adw::ResponseAppearance::Destructive);
+        ask.set_close_response("cancel");
+        ask.choose_future(Some(&self.window)).await == "discard"
     }
 
     /// Says who a sent message didn't reach: encrypted mail goes out once
@@ -633,6 +872,41 @@ impl Window {
             self.toasts.add_toast(adw::Toast::new(&text));
         }
     }
+}
+
+/// An address mail can go out from.
+#[derive(Clone)]
+struct Sender {
+    account: String,
+    /// Empty for the account's own address.
+    from: String,
+    label: String,
+}
+
+/// Every address of `accounts`: each one's own, then its aliases.
+fn senders(accounts: &[Value]) -> Vec<Sender> {
+    let mut senders = Vec::new();
+    for account in accounts {
+        let id = str_of(account, "id");
+        let label = match str_of(account, "email") {
+            email if email.is_empty() => str_of(account, "display_name"),
+            email => email,
+        };
+        senders.push(Sender {
+            account: id.clone(),
+            from: String::new(),
+            label,
+        });
+        for alias in account["aliases"].as_array().into_iter().flatten() {
+            let email = str_of(alias, "email");
+            senders.push(Sender {
+                account: id.clone(),
+                label: named_address(&str_of(alias, "name"), &email),
+                from: email,
+            });
+        }
+    }
+    senders
 }
 
 /// Who a send missed, apart from who may have it already: sending those
@@ -661,6 +935,24 @@ fn undelivered_warning(result: &Value) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_reply_keeps_to_the_alias_it_was_sent_to() {
+        let account = json!({
+            "email": "ann@a.test",
+            "aliases": [{ "email": "Sales@a.test" }, { "email": "desk@a.test" }],
+        });
+        let to = |to: &str| json!({ "to": to, "outgoing": false });
+        let alias = |messages: &[Value]| answering_alias(&account, messages);
+        assert_eq!(alias(&[to("Sales <sales@a.test>")]), "Sales@a.test");
+        assert_eq!(alias(&[to("ann@a.test, sales@a.test")]), "");
+        assert_eq!(alias(&[to("list@b.test")]), "");
+        // What was answered before goes on from the same address.
+        let sent = json!({ "outgoing": true, "from_addr": "desk@a.test" });
+        assert_eq!(alias(&[sent, to("sales@a.test")]), "desk@a.test");
+        let sent = json!({ "outgoing": true, "from_addr": "ann@a.test" });
+        assert_eq!(alias(&[sent, to("sales@a.test")]), "");
+    }
 
     #[test]
     fn named_address_survives_splitting() {

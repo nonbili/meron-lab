@@ -179,6 +179,31 @@ impl Profile {
 }
 
 impl Profile {
+    /// Where copies of attachments opened in other apps go: a decrypted
+    /// mail's in the secure folder, never the lasting cache.
+    pub fn opened_files(&self, key: &str) -> PathBuf {
+        self.beside_media(key, "gnome-opened")
+    }
+
+    /// Where a draft's files are kept while it is edited.
+    pub fn draft_files(&self, key: &str) -> PathBuf {
+        self.beside_media(key, "gnome-drafts")
+    }
+
+    /// Forget the files of drafts edited when the app last ran.
+    pub fn clear_draft_files(&self) {
+        for key in ["", "e2ee/"] {
+            let _ = std::fs::remove_dir_all(self.draft_files(key));
+        }
+    }
+
+    fn beside_media(&self, key: &str, folder: &str) -> PathBuf {
+        if key.starts_with("e2ee/") {
+            return self.secure_media.join(folder);
+        }
+        self.media.with_file_name(folder)
+    }
+
     /// Keeps an account's photo as the desktop app does, and returns the
     /// address the account refers to it by.
     pub fn keep_avatar(&self, account: &str, bytes: &[u8], ext: &str) -> std::io::Result<String> {

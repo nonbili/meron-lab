@@ -15,6 +15,8 @@ mod board;
 mod compose;
 mod core;
 mod details;
+mod drafts;
+mod files;
 mod fold;
 mod folders;
 mod forms;
@@ -23,6 +25,7 @@ mod readable;
 mod reader;
 mod search;
 mod sign_in;
+mod signature;
 mod style;
 mod tabs;
 mod task_editor;
@@ -110,6 +113,16 @@ struct Window {
     toasts: adw::ToastOverlay,
     accounts: RefCell<Vec<Value>>,
     threads: RefCell<Vec<Value>>,
+    /// The signature accounts follow unless they have their own, as HTML.
+    app_signature: RefCell<String>,
+    /// What is being written, in the editor and in quick replies.
+    writings: RefCell<Vec<drafts::Writing>>,
+    /// The drafts shown in open conversations, by Message-ID.
+    draft_bubbles: RefCell<Vec<(String, glib::WeakRef<gtk::Box>)>>,
+    /// The window waits for drafts to be saved before it closes.
+    saving: Cell<bool>,
+    /// They are saved, or the user let them go: the window may close.
+    leaving: Cell<bool>,
     mailbox: RefCell<Mailbox>,
     open_thread_id: RefCell<Option<String>>,
     /// Counts the times Esc closed the pane: a conversation still loading
@@ -622,6 +635,11 @@ impl Window {
             toasts,
             accounts: RefCell::default(),
             threads: RefCell::default(),
+            app_signature: RefCell::default(),
+            writings: RefCell::default(),
+            draft_bubbles: RefCell::default(),
+            saving: Cell::default(),
+            leaving: Cell::default(),
             mailbox: RefCell::new(Mailbox::Unified),
             open_thread_id: RefCell::default(),
             pane_closes: Cell::default(),
@@ -663,6 +681,12 @@ impl Window {
             redraw_queued: Cell::new(false),
             badges_started: Cell::new(0),
             badges_shown: Cell::new(0),
+        });
+        this.core.profile.clear_draft_files();
+        let w = Rc::downgrade(&this);
+        window.connect_close_request(move |_| match w.upgrade() {
+            Some(w) if !w.may_quit() => glib::Propagation::Stop,
+            _ => glib::Propagation::Proceed,
         });
         this.wire_board();
         this.wire_mail_search();
@@ -781,7 +805,6 @@ impl Window {
             w.clone().load_threads(Load::Fetch);
         });
         this.render_folders();
-
         let w = this.clone();
         this.thread_list.connect_row_activated(move |_, row| {
             let thread = w.threads.borrow().get(row.index() as usize).cloned();
@@ -827,6 +850,10 @@ impl Window {
         // Closing Current also lets go of the conversation picked in the list.
         let w = this.clone();
         this.tabs.connect_close_page(move |_, page| {
+            // What is written there is saved first.
+            if !w.may_close(page) {
+                return glib::Propagation::Stop;
+            }
             if w.preview.closed(page) {
                 w.drop_pick();
                 w.thread_list.unselect_all();
@@ -885,8 +912,7 @@ impl Window {
         // in front, else the one in the preview tab, even behind a draft;
         // never a draft, nor one with a reply still to send. The pane goes
         // with the last tab. Not while typing, where Esc belongs to the field,
-        // save in an empty quick reply: Meron closes from the reply too,
-        // keeping what is written as a draft, which this app doesn't keep yet.
+        // save in an empty quick reply.
         let esc_key = gtk::ShortcutController::new();
         let w = this.clone();
         esc_key.add_shortcut(gtk::Shortcut::new(
@@ -933,14 +959,7 @@ impl Window {
 
     fn load_accounts(self: Rc<Self>) {
         glib::spawn_future_local(async move {
-            let accounts = match self.core.call("account.list", json!({})).await {
-                Ok(result) => result["accounts"].as_array().cloned().unwrap_or_default(),
-                Err(err) => {
-                    eprintln!("meron-gnome: account.list: {err}");
-                    Vec::new()
-                }
-            };
-            *self.accounts.borrow_mut() = accounts;
+            self.read_accounts().await;
             self.render_mailboxes(&Value::Null);
             self.mailboxes
                 .select_row(self.mailboxes.row_at_index(0).as_ref());
@@ -948,6 +967,22 @@ impl Window {
             self.clone().load_threads(Load::Show);
             self.load_threads(Load::Fetch);
         });
+    }
+
+    /// Read the accounts and the signature they share, as the core has them.
+    async fn read_accounts(self: &Rc<Self>) {
+        match self.core.call("account.list", json!({})).await {
+            Ok(result) => {
+                let accounts = result["accounts"].as_array().cloned().unwrap_or_default();
+                *self.accounts.borrow_mut() = accounts;
+            }
+            Err(err) => eprintln!("meron-gnome: account.list: {err}"),
+        }
+        let wanted = json!({ "keys": ["signature"] });
+        if let Ok(prefs) = self.core.call("app.prefsGet", wanted).await {
+            self.app_signature
+                .replace(str_of(&prefs["prefs"], "signature"));
+        }
     }
 
     /// The mailbox icons, each with its unread count as a badge.
@@ -1309,7 +1344,7 @@ impl Window {
     }
 
     /// Keep an account's folders for the switcher, while it is the one shown.
-    fn show_account_folders(&self, account: &str, listed: Vec<Value>) {
+    fn show_account_folders(self: &Rc<Self>, account: &str, listed: Vec<Value>) {
         let current =
             matches!(&*self.mailbox.borrow(), Mailbox::Account { id, .. } if id == account);
         if !current {
@@ -1326,7 +1361,7 @@ impl Window {
     /// Fill the folder switcher: the folders every account has in the unified
     /// view, or the selected account's own as a tree, as in Meron. The folder
     /// shown is the selected row.
-    fn render_folders(&self) {
+    fn render_folders(self: &Rc<Self>) {
         let mut rows = Vec::new();
         match &*self.mailbox.borrow() {
             Mailbox::Unified => {
@@ -1824,6 +1859,24 @@ impl Window {
         });
         self.window.add_action(&sync);
 
+        // The session is ending: what is written gets a few seconds to be
+        // saved, and the window goes either way (see window_state::track).
+        let w = self.clone();
+        let end = gio::SimpleAction::new("end-session", None);
+        end.connect_activate(move |_, _| {
+            if w.leaving.replace(true) {
+                w.window.destroy();
+                return;
+            }
+            let w = w.clone();
+            glib::spawn_future_local(async move {
+                let limit = std::time::Duration::from_secs(5);
+                let _ = glib::future_with_timeout(limit, w.save_everything()).await;
+                w.window.destroy();
+            });
+        });
+        self.window.add_action(&end);
+
         let w = self.clone();
         let about = gio::SimpleAction::new("about", None);
         about.connect_activate(move |_, _| about_dialog().present(Some(&w.window)));
@@ -2013,7 +2066,7 @@ impl Window {
 
     /// Put a conversation in the preview tab, or in a new tab of its own.
     fn show(
-        &self,
+        self: &Rc<Self>,
         thread_id: &str,
         content: &impl IsA<gtk::Widget>,
         title: &str,
@@ -2032,6 +2085,10 @@ impl Window {
         let content = content.clone().upcast::<gtk::Widget>();
         let page = match target {
             Target::Current => {
+                // A reply begun in the conversation it takes the place of.
+                if let Some(page) = self.preview.page() {
+                    self.leave_writing(&page.child());
+                }
                 let (page, kept) = self.preview.show(&self.tabs, thread_id, content);
                 if kept {
                     self.settle(thread_id);

@@ -1,0 +1,197 @@
+//! Signatures: an account's own, or the app-wide one it follows. Meron keeps
+//! them as HTML; this app writes plain text, so it uses their text, made the
+//! same way as in Meron's other apps.
+
+use super::str_of;
+use serde_json::Value;
+
+/// A signature's text: a block ends a line, `<br>` breaks one, and the rest
+/// of the markup goes.
+pub fn to_text(html: &str) -> String {
+    let mut text = String::new();
+    let mut rest = html;
+    while let Some(open) = rest.find('<') {
+        text.push_str(&rest[..open]);
+        let Some(close) = rest[open..].find('>') else {
+            rest = &rest[open..];
+            break;
+        };
+        let tag = rest[open + 1..open + close].trim().to_lowercase();
+        let (closing, name) = match tag.strip_prefix('/') {
+            Some(name) => (true, name),
+            None => (false, tag.as_str()),
+        };
+        let name = name
+            .split(|c: char| c.is_whitespace() || c == '/')
+            .next()
+            .unwrap_or_default();
+        let ends_line = match name {
+            "br" | "hr" => !closing,
+            "p" | "div" | "li" | "tr" | "h1" | "h2" | "h3" | "h4" | "h5" | "h6" | "blockquote"
+            | "pre" => closing,
+            _ => false,
+        };
+        if ends_line {
+            text.push('\n');
+        }
+        rest = &rest[open + close + 1..];
+    }
+    text.push_str(rest);
+    let text = text
+        .replace("&nbsp;", " ")
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&quot;", "\"")
+        .replace("&#39;", "'")
+        .replace("&amp;", "&");
+    let lines: Vec<&str> = text.split('\n').map(str::trim).collect();
+    lines.join("\n").trim().to_string()
+}
+
+/// Text as a signature is stored: a paragraph, its lines broken.
+#[allow(dead_code)] // Until signatures can be edited here.
+pub fn to_html(text: &str) -> String {
+    let text = text.trim();
+    if text.is_empty() {
+        return String::new();
+    }
+    let escaped = text
+        .replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;");
+    format!("<p>{}</p>", escaped.replace('\n', "<br>"))
+}
+
+/// The HTML of an account's own signature, whether or not it uses it: the
+/// default of those it has.
+pub fn own_html(account: &Value) -> String {
+    let own = &account["signature"];
+    let default = own["defaultId"].as_str();
+    own["signatures"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .find(|named| default.is_some() && named["id"].as_str() == default)
+        .map(|named| str_of(named, "html"))
+        .unwrap_or_else(|| str_of(own, "html"))
+}
+
+/// The text a message from `account` is signed with: its own signature,
+/// none, or the app-wide one.
+pub fn text_for(account: &Value, app_wide: &str) -> String {
+    match account["signature"]["mode"].as_str() {
+        Some("none") => String::new(),
+        Some("custom") => to_text(&own_html(account)),
+        _ => to_text(app_wide),
+    }
+}
+
+/// A message's text signed as it is opened: below what is written, or above
+/// a forwarded message, with room for the cursor.
+pub fn sign(body: &str, signature: &str, forwarded: bool) -> String {
+    if signature.is_empty() {
+        return body.to_string();
+    }
+    if body.trim().is_empty() {
+        return format!("\n\n{signature}");
+    }
+    if forwarded {
+        return format!("\n\n{signature}\n\n{}", body.trim_start_matches('\n'));
+    }
+    format!("{}\n\n{signature}", body.trim_end_matches('\n'))
+}
+
+/// A quick reply signed as it goes out.
+pub fn sign_reply(body: &str, signature: &str) -> String {
+    if signature.is_empty() {
+        body.to_string()
+    } else if body.trim().is_empty() {
+        signature.to_string()
+    } else {
+        format!("{body}\n\n{signature}")
+    }
+}
+
+/// The text with the signature `old`, where this app put it, changed for
+/// `new`, as the message goes to another account. None when it isn't there
+/// as it was: what was edited is the user's.
+pub fn swap(body: &str, old: &str, new: &str) -> Option<String> {
+    if old.is_empty() {
+        return None;
+    }
+    let block = format!("\n\n{old}");
+    let at = body
+        .match_indices(&block)
+        .map(|(at, _)| at)
+        .find(|at| matches!(body[at + block.len()..].chars().next(), None | Some('\n')))?;
+    let signed = if new.is_empty() {
+        String::new()
+    } else {
+        format!("\n\n{new}")
+    };
+    Some(format!(
+        "{}{signed}{}",
+        &body[..at],
+        &body[at + block.len()..]
+    ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn text_keeps_lines_and_drops_markup() {
+        assert_eq!(
+            to_text("<p>Ann &amp; Co<br>Sales</p><p><a href=\"https://x\">x</a></p>"),
+            "Ann & Co\nSales\nx"
+        );
+        assert_eq!(to_text(""), "");
+        assert_eq!(to_text("a < b"), "a < b");
+    }
+
+    #[test]
+    fn typed_text_comes_back() {
+        for text in ["Ann\nSales & <Support>", "One", ""] {
+            assert_eq!(to_text(&to_html(text)), text);
+        }
+    }
+
+    #[test]
+    fn an_account_follows_the_app_unless_it_has_its_own() {
+        let app = "<p>App</p>";
+        assert_eq!(text_for(&json!({}), app), "App");
+        let account = |mode: &str| json!({ "signature": { "mode": mode, "html": "<p>Own</p>" } });
+        assert_eq!(text_for(&account("global"), app), "App");
+        assert_eq!(text_for(&account("custom"), app), "Own");
+        assert_eq!(text_for(&account("none"), app), "");
+        let several = json!({ "signature": {
+            "mode": "custom", "html": "", "defaultId": "b",
+            "signatures": [{ "id": "a", "html": "A" }, { "id": "b", "html": "B" }],
+        }});
+        assert_eq!(text_for(&several, app), "B");
+    }
+
+    #[test]
+    fn signs_below_the_text_and_above_a_forward() {
+        assert_eq!(sign("", "Ann", false), "\n\nAnn");
+        assert_eq!(sign("Hi\n", "Ann", false), "Hi\n\nAnn");
+        assert_eq!(sign("\n\n---", "Ann", true), "\n\nAnn\n\n---");
+        assert_eq!(sign("Hi", "", false), "Hi");
+        assert_eq!(sign_reply("Hi", "Ann"), "Hi\n\nAnn");
+        assert_eq!(sign_reply("", "Ann"), "Ann");
+    }
+
+    #[test]
+    fn another_accounts_signature_takes_the_place() {
+        assert_eq!(
+            swap("Hi\n\nAnn\n\n---", "Ann", "Bob").as_deref(),
+            Some("Hi\n\nBob\n\n---")
+        );
+        assert_eq!(swap("Hi\n\nAnn", "Ann", "").as_deref(), Some("Hi"));
+        // Edited, or only the start of a word: left alone.
+        assert_eq!(swap("Hi\n\nAnna", "Ann", "Bob"), None);
+        assert_eq!(swap("Hi", "Ann", "Bob"), None);
+    }
+}

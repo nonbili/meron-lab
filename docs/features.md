@@ -18,7 +18,7 @@ than the core, so other frontends can't use it as it is
 | Add a mail account with a password | ✓ | ✓ | ✓ |
 | Find server settings automatically | ✓ | ✓ | ✓ |
 | Sign in with Google or Microsoft | ✓ | ✓ | ✓ |
-| Finish signing in with Google or Microsoft from another computer ⚙ | ✓ | – | – |
+| Finish signing in with Google or Microsoft from another computer ⚙ | ✓ | – | ◐ |
 | Local account without a server | ✓ | – | – |
 | Back up and restore a local account | ✓ | – | – |
 | Remove an account | ✓ | – | ✓ |
@@ -57,7 +57,7 @@ than the core, so other frontends can't use it as it is
 | Check for new mail now | ✓ | – | ✓ |
 | Tags | ✓ | – | ✓ |
 | Conversations with a contact | ✓ | – | ✓ |
-| Open attachments | ✓ | – | ✓ |
+| Open attachments | ✓ | ✓ | ✓ |
 | Save attachments ⚙ | ✓ | ✓ | – |
 | Drag attachments out of the app ⚙ | ✓ | – | – |
 | View a message's source | ✓ | – | ✓ |
@@ -75,7 +75,7 @@ than the core, so other frontends can't use it as it is
 |---|:---:|:---:|:---:|
 | Write and send | ✓ | ✓ | ✓ |
 | Schedule mail to send (Android, desktop and web) | ✓ | – | ✓ |
-| Drafts | ✓ | – | ✓ |
+| Drafts | ✓ | ✓ | ✓ |
 | Suggest recipients | ✓ | ✓ | ✓ |
 | Attach files ⚙ | ✓ | ✓ | – |
 | Paste images ⚙ | ✓ | – | – |
@@ -128,11 +128,11 @@ than the core, so other frontends can't use it as it is
 | Task lists | ✓ | ✓ | ✓ |
 | Add tasks | ✓ | ✓ | ✓ |
 | Complete tasks | ✓ | ✓ | ✓ |
-| Change and delete tasks | ✓ | – | ✓ |
+| Change and delete tasks | ✓ | ✓ | ✓ |
 | Reorder tasks | ✓ | – | ✓ |
 | Clear completed tasks | ✓ | – | ✓ |
 | Create, rename and delete lists | ✓ | – | ✓ |
-| Tasks for a conversation | ✓ | – | ✓ |
+| Tasks for a conversation | ✓ | ✓ | ✓ |
 | Tasks from CalDAV | ✓ | – | ✓ |
 | Google Tasks | ✓ | – | ✓ |
 
@@ -146,7 +146,7 @@ than the core, so other frontends can't use it as it is
 | CardDAV accounts | ✓ | – | ✓ |
 | Google Contacts | ✓ | – | ✓ |
 | Import and export .vcf files | ✓ | – | ✓ |
-| Notes on contacts ⚙ | ✓ | – | – |
+| Notes on contacts | ✓ | – | ✓ |
 | Contact pictures | ✓ | – | ✓ |
 
 ## Encryption
@@ -195,11 +195,29 @@ belongs to a feature there, or under `infrastructure`.
 
 | Command | Desktop & Web | GNOME | Mobile |
 |---|:---:|:---:|:---:|
-| `account.setAliasSmtp` | ✓ | – | – |
+| `account.setAliasSmtp` | ✓ | – | ✓ |
 | `account.setRSSRetention` | ✓ | – | ✓ |
+| `app.holdQuit` | ✓ | – | – |
+| `calendar.get` | ✓ | – | ✓ |
+| `mail.react` | ✓ | – | ✓ |
+| `mail.readAttachment` | – | – | ✓ |
+| `mail.search` | ✓ | – | ✓ |
+| `oauth.gmailBegin` | ✓ | – | ✓ |
+| `oauth.gmailPollProfile` | ✓ | – | – |
+| `oauth.outlookBegin` | ✓ | – | ✓ |
+| `oauth.outlookPollProfile` | ✓ | – | – |
+| `profile.addServer` | ✓ | – | – |
+| `profile.list` | ✓ | – | – |
+| `profile.remove` | ✓ | – | – |
+| `profile.rename` | ✓ | – | – |
+| `profile.serverInfo` | ✓ | – | – |
+| `profile.switch` | ✓ | – | – |
+| `system.openURL` | ✓ | – | – |
+| `tasks.listReorder` | ✓ | – | ✓ |
+| `translate.html` | ✓ | – | – |
 
 ## Totals
 
 | | Desktop & Web | GNOME | Mobile |
 |---|:---:|:---:|:---:|
-| Features supported | 120 of 123 | 26 of 123 | 93 of 123 |
+| Features supported | 120 of 123 | 30 of 123 | 94 of 123 |

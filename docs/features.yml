@@ -109,13 +109,13 @@ sections:
         commands: ["mail.delete | messages.delete"]
       - id: mail.move
         title: Move and copy to folders
-        commands: [mail.move, mail.copy]
+        commands: ["mail.move | messages.move", "mail.copy | messages.copy"]
       - id: mail.folders
         title: Folder list
         commands: ["mail.folderList | folders.list"]
       - id: mail.manage-folders
         title: Create, rename and delete folders
-        commands: ["mail.folderCreate | folders.create", mail.folderRename, mail.folderDelete]
+        commands: ["mail.folderCreate | folders.create", "mail.folderRename | folders.rename", "mail.folderDelete | folders.delete"]
       - id: mail.folder-notify
         title: Notifications per folder
         commands: [mail.folderSetNotify]

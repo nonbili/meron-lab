@@ -140,7 +140,10 @@ pub fn track(window: &adw::ApplicationWindow, loaded: WindowState, path: PathBuf
             // dismisses the dialog. Going, the window takes the core with it,
             // and the app ends with its last window.
             flush();
-            if let Some(window) = window.upgrade() {
+            if let Some(window) = window.upgrade()
+                && gtk::prelude::WidgetExt::activate_action(&window, "win.end-session", None)
+                    .is_err()
+            {
                 window.destroy();
             }
             glib::ControlFlow::Continue
