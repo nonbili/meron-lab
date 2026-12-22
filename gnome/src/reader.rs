@@ -552,6 +552,7 @@ impl Window {
             ask.present(Some(&w.window));
         });
         actions.append(&delete);
+        actions.append(&self.move_button(ids));
 
         // Adding to Tasks is real: the task links back to this conversation.
         let task = round_button("checkbox-checked-symbolic", "Add to Tasks");

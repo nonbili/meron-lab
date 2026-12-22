@@ -49,9 +49,9 @@ than the core, so other frontends can't use it as it is
 | List of starred messages | ✓ | – | ✓ |
 | Archive | ✓ | ✓ | ✓ |
 | Delete | ✓ | ✓ | ✓ |
-| Move and copy to folders | ✓ | – | ✓ |
+| Move and copy to folders | ✓ | ◐ | ✓ |
 | Folder list | ✓ | ✓ | ✓ |
-| Create, rename and delete folders | ✓ | – | ✓ |
+| Create, rename and delete folders | ✓ | ✓ | ✓ |
 | Notifications per folder | ✓ | – | ✓ |
 | Empty a folder | ✓ | – | ✓ |
 | Check for new mail now | ✓ | – | ✓ |
@@ -220,4 +220,4 @@ belongs to a feature there, or under `infrastructure`.
 
 | | Desktop & Web | GNOME | Mobile |
 |---|:---:|:---:|:---:|
-| Features supported | 120 of 123 | 36 of 123 | 94 of 123 |
+| Features supported | 120 of 123 | 37 of 123 | 94 of 123 |

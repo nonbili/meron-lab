@@ -19,6 +19,7 @@ mod details;
 mod drafts;
 mod files;
 mod fold;
+mod folder_actions;
 mod folders;
 mod forms;
 mod panels;
@@ -141,6 +142,9 @@ struct Window {
     folder: RefCell<Shown>,
     folder_list: gtk::ListBox,
     folder_filter: gtk::SearchEntry,
+    folder_popover: gtk::Popover,
+    /// Only for an account with folders of its own.
+    new_folder: gtk::Button,
     folder_rows: Rc<RefCell<Vec<FolderRow>>>,
     /// The account whose own folders the switcher lists, and them as the
     /// core last gave them: unchanged, the rows aren't drawn again.
@@ -390,6 +394,19 @@ impl Window {
         let folder_box = gtk::Box::new(gtk::Orientation::Vertical, 6);
         folder_box.append(&folder_filter);
         folder_box.append(&folder_scroll);
+        // An account's own folders can be added to.
+        let new_folder = gtk::Button::builder()
+            .child(
+                &adw::ButtonContent::builder()
+                    .icon_name("folder-new-symbolic")
+                    .label("New Folder…")
+                    .halign(gtk::Align::Start)
+                    .build(),
+            )
+            .css_classes(["flat"])
+            .visible(false)
+            .build();
+        folder_box.append(&new_folder);
         let folder_popover = gtk::Popover::builder().child(&folder_box).build();
         let folder_rows: Rc<RefCell<Vec<FolderRow>>> = Rc::default();
         let rows = folder_rows.clone();
@@ -654,6 +671,8 @@ impl Window {
             folder: RefCell::new(Shown::Role(&FOLDERS[0])),
             folder_list: folder_list.clone(),
             folder_filter,
+            folder_popover: folder_popover.clone(),
+            new_folder: new_folder.clone(),
             folder_rows,
             account_folders: RefCell::default(),
             search,
@@ -809,6 +828,12 @@ impl Window {
             w.clone().load_threads(Load::Fetch);
         });
         this.render_folders();
+        let w = this.clone();
+        new_folder.connect_clicked(move |_| {
+            w.folder_popover.popdown();
+            w.new_folder();
+        });
+
         let w = this.clone();
         this.thread_list.connect_row_activated(move |_, row| {
             let thread = w.threads.borrow().get(row.index() as usize).cloned();
@@ -1398,6 +1423,10 @@ impl Window {
     /// shown is the selected row.
     fn render_folders(self: &Rc<Self>) {
         let mut rows = Vec::new();
+        self.new_folder.set_visible(matches!(
+            &*self.mailbox.borrow(),
+            Mailbox::Account { feeds: false, .. }
+        ));
         match &*self.mailbox.borrow() {
             Mailbox::Unified => {
                 for folder in &FOLDERS {
@@ -1475,6 +1504,18 @@ impl Window {
             row_box.append(&name);
             if unread > 0 {
                 row_box.append(&label(&unread.to_string(), &["caption", "dim-label"]));
+            }
+            if let Some(Shown::Own { name, .. }) = &shown {
+                let account_folders = self.account_folders.borrow();
+                let folder = account_folders
+                    .iter()
+                    .flat_map(|(_, listed)| listed)
+                    .find(|folder| str_of(folder, "name") == *name)
+                    // Only plain folders: the server's special ones stay.
+                    .filter(|folder| str_of(folder, "role") == "folder");
+                if let Some(folder) = folder {
+                    row_box.append(&self.folder_menu(folder));
+                }
             }
             let row = gtk::ListBoxRow::builder()
                 .child(&row_box)
