@@ -49,7 +49,6 @@ pub fn to_text(html: &str) -> String {
 }
 
 /// Text as a signature is stored: a paragraph, its lines broken.
-#[allow(dead_code)] // Until signatures can be edited here.
 pub fn to_html(text: &str) -> String {
     let text = text.trim();
     if text.is_empty() {

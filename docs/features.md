@@ -21,18 +21,18 @@ than the core, so other frontends can't use it as it is
 | Finish signing in with Google or Microsoft from another computer ⚙ | ✓ | – | ◐ |
 | Local account without a server | ✓ | – | – |
 | Back up and restore a local account | ✓ | – | – |
-| Remove an account | ✓ | – | ✓ |
+| Remove an account | ✓ | ✓ | ✓ |
 | Reorder accounts | ✓ | – | ✓ |
-| Account name, color and picture | ✓ | – | ✓ |
-| Sender name, aliases and signature | ✓ | – | ✓ |
-| Choose which accounts the unified inbox shows | ✓ | – | ✓ |
-| Pause an account | ✓ | – | ✓ |
-| Mute an account | ✓ | – | ✓ |
+| Account name, color and picture | ✓ | ◐ | ✓ |
+| Sender name, aliases and signature | ✓ | ✓ | ✓ |
+| Choose which accounts the unified inbox shows | ✓ | ✓ | ✓ |
+| Pause an account | ✓ | ✓ | ✓ |
+| Mute an account | ✓ | ✓ | ✓ |
 | Proxy per account | ✓ | – | ✓ |
 | Proxy for the whole app | – | – | ✓ |
 | Trust a server's own certificate | ✓ | – | ✓ |
 | Choose whether to keep a copy of sent mail | ✓ | – | ✓ |
-| Load remote images per account | ✓ | – | ✓ |
+| Load remote images per account | ✓ | ✓ | ✓ |
 | Show conversations as formatted mail or plain chat | ✓ | – | ✓ |
 | Chat wallpaper per account | ✓ | – | ✓ |
 | Calendar for accepted invitations | ✓ | – | ✓ |
@@ -220,4 +220,4 @@ belongs to a feature there, or under `infrastructure`.
 
 | | Desktop & Web | GNOME | Mobile |
 |---|:---:|:---:|:---:|
-| Features supported | 120 of 123 | 30 of 123 | 94 of 123 |
+| Features supported | 120 of 123 | 36 of 123 | 94 of 123 |

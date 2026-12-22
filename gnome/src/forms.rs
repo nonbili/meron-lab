@@ -239,6 +239,9 @@ mod tests {
         ("quick reply", "reader.rs"),
         ("task details", "task_editor.rs"),
     ];
+    /// Forms with a field of several lines that Meron's spec doesn't list: the
+    /// account's signature, which the other apps edit as rich text.
+    const OWN_FORMS: &[&str] = &["account_settings.rs"];
     /// The spec's forms this app doesn't have yet.
     const NOT_HERE: &[&str] = &[
         "contact note",
@@ -291,9 +294,14 @@ mod tests {
                 continue;
             }
             let text = source(&file);
+            let own = OWN_FORMS.contains(&file.as_str());
+            assert!(
+                !own || text.contains("forms::submit_on_shortcut("),
+                "{file} finishes on Ctrl+Enter through forms::submit_on_shortcut"
+            );
             let several_lines =
                 text.contains("gtk::TextView::builder()") || text.contains("gtk::TextView::new(");
-            if several_lines && !FORMS.iter().any(|(_, listed)| *listed == file) {
+            if several_lines && !own && !FORMS.iter().any(|(_, listed)| *listed == file) {
                 unlisted.push(file);
             }
         }

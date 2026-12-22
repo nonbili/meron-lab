@@ -8,6 +8,7 @@
 //! avatars, and the conversation as cards you read in place. Every widget is a
 //! stock GTK or libadwaita one; a little CSS only adjusts spacing and tints.
 
+mod account_settings;
 mod accounts;
 mod arrival;
 mod attachments;
@@ -115,6 +116,8 @@ struct Window {
     threads: RefCell<Vec<Value>>,
     /// The signature accounts follow unless they have their own, as HTML.
     app_signature: RefCell<String>,
+    /// Told as the accounts are read again, while Preferences shows them.
+    accounts_changed: RefCell<Option<Rc<dyn Fn()>>>,
     /// What is being written, in the editor and in quick replies.
     writings: RefCell<Vec<drafts::Writing>>,
     /// The drafts shown in open conversations, by Message-ID.
@@ -636,6 +639,7 @@ impl Window {
             accounts: RefCell::default(),
             threads: RefCell::default(),
             app_signature: RefCell::default(),
+            accounts_changed: RefCell::default(),
             writings: RefCell::default(),
             draft_bubbles: RefCell::default(),
             saving: Cell::default(),
@@ -983,6 +987,37 @@ impl Window {
             self.app_signature
                 .replace(str_of(&prefs["prefs"], "signature"));
         }
+        let changed = self.accounts_changed.borrow().clone();
+        if let Some(changed) = changed {
+            changed();
+        }
+    }
+
+    /// Close the conversations of an account that is gone.
+    fn close_tabs_of(&self, account: &str) {
+        let of_account = format!("{account}#");
+        let pages: Vec<adw::TabPage> = (0..self.tabs.n_pages())
+            .map(|at| self.tabs.nth_page(at))
+            .filter(|page| {
+                page.keyword()
+                    .is_some_and(|thread| thread.starts_with(&of_account))
+            })
+            .collect();
+        for page in pages {
+            self.tabs.close_page(&page);
+        }
+    }
+
+    /// Go back to the unified inbox if `account` is the one shown.
+    fn leave_account(self: &Rc<Self>, account: &str) {
+        let shown = matches!(&*self.mailbox.borrow(), Mailbox::Account { id, .. } if id == account);
+        if !shown {
+            return;
+        }
+        self.mailbox.replace(Mailbox::Unified);
+        self.folder.replace(Shown::Role(&FOLDERS[0]));
+        self.account_folders.replace(None);
+        self.render_folders();
     }
 
     /// The mailbox icons, each with its unread count as a badge.
@@ -1878,6 +1913,14 @@ impl Window {
         self.window.add_action(&end);
 
         let w = self.clone();
+        let preferences = gio::SimpleAction::new("preferences", None);
+        preferences.connect_activate(move |_, _| w.preferences());
+        self.window.add_action(&preferences);
+        if let Some(app) = self.window.application() {
+            app.set_accels_for_action("win.preferences", &["<Control>comma"]);
+        }
+
+        let w = self.clone();
         let about = gio::SimpleAction::new("about", None);
         about.connect_activate(move |_, _| about_dialog().present(Some(&w.window)));
         self.window.add_action(&about);
@@ -2522,10 +2565,7 @@ fn main_menu() -> gio::Menu {
         "Command Palette",
         "The command palette isn't available yet",
     ));
-    app.append_item(&notice_item(
-        "Preferences",
-        "Preferences aren't available yet",
-    ));
+    app.append(Some("Preferences"), Some("win.preferences"));
     app.append_item(&notice_item(
         "Keyboard Shortcuts",
         "Keyboard shortcuts aren't available yet",

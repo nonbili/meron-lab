@@ -370,6 +370,18 @@ impl Window {
             .collect()
     }
 
+    /// Whether anything written would go out from `account`, or is kept in
+    /// its Drafts.
+    pub fn writes_from(&self, account: &str) -> bool {
+        self.writings.borrow().iter().any(|writing| {
+            let keeper = writing.keeper();
+            keeper.is_busy()
+                || keeper
+                    .written()
+                    .is_some_and(|written| written.draft.account == account && !written.blank)
+        })
+    }
+
     fn forget(&self, gone: &[Writing]) {
         for writing in gone {
             writing.keeper().close();

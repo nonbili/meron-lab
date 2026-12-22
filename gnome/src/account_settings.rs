@@ -1,0 +1,636 @@
+//! Preferences: the accounts, and each one's settings. A switch or a choice
+//! holds at once; text is saved as it is applied, or as the page is left.
+
+use super::{Window, is_feeds, signature, str_of};
+use adw::prelude::*;
+use gtk::glib;
+use serde_json::{Value, json};
+use std::cell::{Cell, RefCell};
+use std::rc::Rc;
+
+/// How an account signs, as the core names it, and as its row does.
+const SIGNING: [(&str, &str); 3] = [
+    ("global", "Same as Other Accounts"),
+    ("none", "No Signature"),
+    ("custom", "Its Own"),
+];
+
+/// Whether `text` can be an address to send from.
+fn is_address(text: &str) -> bool {
+    let text = text.trim();
+    text.split_once('@').is_some_and(|(name, domain)| {
+        !name.is_empty()
+            && !domain.is_empty()
+            && !domain.contains('@')
+            && !text.contains(|c: char| c.is_whitespace() || "<>,;\"()".contains(c))
+    })
+}
+
+/// The account's aliases with one more, or None if it has that address.
+fn with_alias(account: &Value, name: &str, email: &str) -> Option<Vec<Value>> {
+    let email = email.trim();
+    let mut aliases = account["aliases"].as_array().cloned().unwrap_or_default();
+    let known = str_of(account, "email").eq_ignore_ascii_case(email)
+        || aliases
+            .iter()
+            .any(|alias| str_of(alias, "email").eq_ignore_ascii_case(email));
+    if known {
+        return None;
+    }
+    aliases.push(json!({ "email": email, "name": name.trim() }));
+    Some(aliases)
+}
+
+impl Window {
+    /// The Preferences window: every account, each with a page of its own.
+    pub fn preferences(self: &Rc<Self>) {
+        let dialog = adw::PreferencesDialog::builder()
+            .content_height(680)
+            .build();
+        let page = adw::PreferencesPage::builder()
+            .title("Accounts")
+            .icon_name("system-users-symbolic")
+            .build();
+        let shown: Rc<RefCell<Option<adw::PreferencesGroup>>> = Rc::default();
+        let fill: Rc<dyn Fn()> = {
+            let (w, page, dialog) = (Rc::downgrade(self), page.downgrade(), dialog.downgrade());
+            Rc::new(move || {
+                let (Some(w), Some(page), Some(dialog)) =
+                    (w.upgrade(), page.upgrade(), dialog.upgrade())
+                else {
+                    return;
+                };
+                if let Some(old) = shown.take() {
+                    page.remove(&old);
+                }
+                let group = adw::PreferencesGroup::builder().title("Accounts").build();
+                for account in w.accounts.borrow().iter() {
+                    let row = adw::ActionRow::builder()
+                        .title(str_of(account, "display_name"))
+                        .subtitle(str_of(account, "email"))
+                        .use_markup(false)
+                        .activatable(true)
+                        .build();
+                    row.add_prefix(&adw::Avatar::new(
+                        32,
+                        Some(&str_of(account, "display_name")),
+                        true,
+                    ));
+                    row.add_suffix(&gtk::Image::from_icon_name("go-next-symbolic"));
+                    let (w, id) = (Rc::downgrade(&w), str_of(account, "id"));
+                    let dialog = dialog.downgrade();
+                    row.connect_activated(move |_| {
+                        if let (Some(w), Some(dialog)) = (w.upgrade(), dialog.upgrade()) {
+                            w.show_account_settings(&dialog, &id);
+                        }
+                    });
+                    group.add(&row);
+                }
+                let add = adw::ButtonRow::builder()
+                    .title("Add Account…")
+                    .start_icon_name("list-add-symbolic")
+                    .build();
+                let (w, dialog) = (Rc::downgrade(&w), dialog.downgrade());
+                add.connect_activated(move |_| {
+                    if let Some(dialog) = dialog.upgrade() {
+                        dialog.close();
+                    }
+                    if let Some(w) = w.upgrade() {
+                        w.add_account();
+                    }
+                });
+                group.add(&add);
+                page.add(&group);
+                shown.replace(Some(group));
+            })
+        };
+        fill();
+        dialog.add(&page);
+        // Names may have changed on an account's page.
+        self.accounts_changed.replace(Some(fill));
+        let w = Rc::downgrade(self);
+        dialog.connect_closed(move |_| {
+            if let Some(w) = w.upgrade() {
+                w.accounts_changed.take();
+            }
+        });
+        dialog.present(Some(&self.window));
+    }
+
+    /// Change one of an account's settings, then read the accounts again.
+    /// Whether it took.
+    async fn set_account(self: &Rc<Self>, method: &str, params: Value) -> bool {
+        let result = self.core.call(method, params).await;
+        if let Err(err) = &result {
+            self.say_in_front(&format!("Couldn't change the account: {err}"));
+        }
+        self.read_accounts().await;
+        // The strip shows its name.
+        self.clone().load_badges();
+        result.is_ok()
+    }
+
+    /// Say something over the open dialog, which covers the window's toasts.
+    fn say_in_front(&self, text: &str) {
+        let front = self
+            .window
+            .visible_dialog()
+            .and_downcast::<adw::PreferencesDialog>();
+        let toast = adw::Toast::new(text);
+        toast.set_use_markup(false);
+        match front {
+            Some(dialog) => dialog.add_toast(toast),
+            None => self.toasts.add_toast(toast),
+        }
+    }
+
+    fn account(&self, id: &str) -> Option<Value> {
+        self.accounts
+            .borrow()
+            .iter()
+            .find(|account| str_of(account, "id") == id)
+            .cloned()
+    }
+
+    fn show_account_settings(self: &Rc<Self>, dialog: &adw::PreferencesDialog, id: &str) {
+        let Some(account) = self.account(id) else {
+            return;
+        };
+        let feeds = is_feeds(&account);
+        let mail = !feeds && id != "local";
+        let page = adw::PreferencesPage::new();
+
+        let about = adw::PreferencesGroup::new();
+        about.add(&self.name_row(&account, "Account Name", "display_name", "account.setName"));
+        if mail {
+            about.add(&self.name_row(
+                &account,
+                "Your Name on Mail You Send",
+                "sender_name",
+                "account.setSenderName",
+            ));
+        }
+        page.add(&about);
+
+        if mail {
+            page.add(&self.signature_group(&account));
+            page.add(&self.alias_group(id));
+        }
+
+        let how = adw::PreferencesGroup::new();
+        how.add(&self.switch_row(
+            &account,
+            "Show in the Unified Inbox",
+            "",
+            "included_in_unified",
+            "account.setUnified",
+            false,
+        ));
+        if id != "local" {
+            how.add(&self.switch_row(
+                &account,
+                "Notifications",
+                "Tell you about new messages",
+                "muted",
+                "account.setMuted",
+                true,
+            ));
+            how.add(&self.switch_row(
+                &account,
+                "Check for New Messages",
+                "Turned off, nothing is fetched on its own",
+                "paused",
+                "account.setPaused",
+                true,
+            ));
+        }
+        if !feeds {
+            how.add(&self.switch_row(
+                &account,
+                "Load Remote Images",
+                "They can tell senders when you read a message",
+                "load_remote_images",
+                "account.setImages",
+                false,
+            ));
+        }
+        page.add(&how);
+
+        // Local Folders aren't an account to remove.
+        if id != "local" {
+            let end = adw::PreferencesGroup::new();
+            let remove = adw::ButtonRow::builder().title("Remove Account…").build();
+            remove.add_css_class("destructive-action");
+            let (w, asking, id) = (Rc::downgrade(self), dialog.downgrade(), id.to_string());
+            remove.connect_activated(move |_| {
+                if let (Some(w), Some(dialog)) = (w.upgrade(), asking.upgrade()) {
+                    w.remove_account(&dialog, &id);
+                }
+            });
+            end.add(&remove);
+            page.add(&end);
+        }
+
+        let view = adw::ToolbarView::new();
+        view.add_top_bar(&adw::HeaderBar::new());
+        view.set_content(Some(&page));
+        let subpage = adw::NavigationPage::builder()
+            .title(str_of(&account, "display_name"))
+            .child(&view)
+            .build();
+        dialog.push_subpage(&subpage);
+    }
+
+    /// A name of the account, changed with the row's own button or Enter.
+    fn name_row(
+        self: &Rc<Self>,
+        account: &Value,
+        title: &str,
+        key: &'static str,
+        method: &'static str,
+    ) -> adw::EntryRow {
+        let row = adw::EntryRow::builder()
+            .title(title)
+            .text(str_of(account, key))
+            .show_apply_button(true)
+            .build();
+        let (w, id) = (Rc::downgrade(self), str_of(account, "id"));
+        row.connect_apply(move |row| {
+            let Some(w) = w.upgrade() else { return };
+            let name = row.text().trim().to_string();
+            let old = w.account(&id).map(|now| str_of(&now, key));
+            // An account needs a name to be told by.
+            if name.is_empty() && key == "display_name" {
+                row.set_text(&old.unwrap_or_default());
+                return;
+            }
+            let (row, params) = (row.clone(), json!({ "id": id, "name": name }));
+            glib::spawn_future_local(async move {
+                if !w.set_account(method, params).await {
+                    row.set_text(&old.unwrap_or_default());
+                }
+            });
+        });
+        row
+    }
+
+    /// A switch for one of the account's settings; `inverted` when it is on
+    /// for the setting being off.
+    fn switch_row(
+        self: &Rc<Self>,
+        account: &Value,
+        title: &str,
+        subtitle: &str,
+        key: &str,
+        method: &'static str,
+        inverted: bool,
+    ) -> adw::SwitchRow {
+        let on = account[key].as_bool().unwrap_or(false) != inverted;
+        let row = adw::SwitchRow::builder()
+            .title(title)
+            .subtitle(subtitle)
+            .active(on)
+            .build();
+        let (w, id) = (Rc::downgrade(self), str_of(account, "id"));
+        let putting_back = Rc::new(Cell::new(false));
+        row.connect_active_notify(move |row| {
+            if putting_back.get() {
+                return;
+            }
+            let Some(w) = w.upgrade() else { return };
+            let on = row.is_active();
+            let params = json!({ "id": id, "enabled": on != inverted });
+            let (row, putting_back) = (row.clone(), putting_back.clone());
+            glib::spawn_future_local(async move {
+                // One change at a time, so the last one stands.
+                row.set_sensitive(false);
+                if !w.set_account(method, params).await {
+                    putting_back.set(true);
+                    row.set_active(!on);
+                    putting_back.set(false);
+                }
+                row.set_sensitive(true);
+                w.reload_quiet();
+            });
+        });
+        row
+    }
+
+    /// How the account signs, and its own signature.
+    fn signature_group(self: &Rc<Self>, account: &Value) -> adw::PreferencesGroup {
+        let group = adw::PreferencesGroup::builder().title("Signature").build();
+        let own = signature::own_html(account);
+        let mode = account["signature"]["mode"].as_str().unwrap_or("global");
+        let names: Vec<&str> = SIGNING.iter().map(|(_, name)| *name).collect();
+        let choice = adw::ComboRow::builder()
+            .title("Sign Mail With")
+            .model(&gtk::StringList::new(&names))
+            .selected(
+                SIGNING
+                    .iter()
+                    .position(|(known, _)| *known == mode)
+                    .unwrap_or(0) as u32,
+            )
+            .build();
+        group.add(&choice);
+
+        let text = gtk::TextView::builder()
+            .wrap_mode(gtk::WrapMode::WordChar)
+            .top_margin(12)
+            .bottom_margin(12)
+            .left_margin(12)
+            .right_margin(12)
+            .accepts_tab(false)
+            .build();
+        text.add_css_class("compose-body");
+        text.buffer().set_text(&signature::to_text(&own));
+        let scroll = gtk::ScrolledWindow::builder()
+            .hscrollbar_policy(gtk::PolicyType::Never)
+            .min_content_height(110)
+            .max_content_height(220)
+            .propagate_natural_height(true)
+            .child(&text)
+            .build();
+        scroll.add_css_class("card");
+        let save = gtk::Button::builder()
+            .label("Save Signature")
+            .halign(gtk::Align::End)
+            .sensitive(false)
+            .build();
+        save.add_css_class("suggested-action");
+        let editor = gtk::Box::new(gtk::Orientation::Vertical, 12);
+        editor.set_margin_top(12);
+        if crate::drafts::has_formatting(&own) {
+            let note = gtk::Label::builder()
+                .label("This signature has formatting. Saving a change here keeps only its text.")
+                .wrap(true)
+                .xalign(0.0)
+                .css_classes(["caption", "dim-label"])
+                .build();
+            editor.append(&note);
+        }
+        editor.append(&scroll);
+        editor.append(&save);
+        editor.set_visible(mode == "custom");
+        group.add(&editor);
+        crate::forms::submit_on_shortcut(&editor, &save);
+
+        // What is stored now, to tell a change by.
+        let stored = Rc::new(RefCell::new(own));
+        let written = |text: &gtk::TextView| {
+            let buffer = text.buffer();
+            buffer
+                .text(&buffer.start_iter(), &buffer.end_iter(), false)
+                .trim()
+                .to_string()
+        };
+        let (kept, saving) = (stored.clone(), save.clone());
+        let view = text.downgrade();
+        text.buffer().connect_changed(move |_| {
+            if let Some(text) = view.upgrade() {
+                saving.set_sensitive(written(&text) != signature::to_text(&kept.borrow()));
+            }
+        });
+
+        let store = {
+            let (w, id) = (Rc::downgrade(self), str_of(account, "id"));
+            let (stored, text, save) = (stored.clone(), text.downgrade(), save.downgrade());
+            let choice = choice.downgrade();
+            Rc::new(move || {
+                let (Some(w), Some(text), Some(choice)) =
+                    (w.upgrade(), text.upgrade(), choice.upgrade())
+                else {
+                    return;
+                };
+                let text = written(&text);
+                // Its formatting goes only with a change to its text.
+                let html = if text == signature::to_text(&stored.borrow()) {
+                    stored.borrow().clone()
+                } else {
+                    signature::to_html(&text)
+                };
+                let mode = SIGNING[choice.selected() as usize].0;
+                let params = json!({
+                    "id": id,
+                    "signature": { "mode": mode, "html": html },
+                });
+                let (stored, save) = (stored.clone(), save.clone());
+                glib::spawn_future_local(async move {
+                    if w.set_account("account.setSignature", params).await {
+                        stored.replace(html);
+                        if let Some(save) = save.upgrade() {
+                            save.set_sensitive(false);
+                        }
+                    }
+                });
+            })
+        };
+        let (storing, shown) = (store.clone(), editor.clone());
+        choice.connect_selected_notify(move |choice| {
+            shown.set_visible(SIGNING[choice.selected() as usize].0 == "custom");
+            storing();
+        });
+        let storing = store.clone();
+        save.connect_clicked(move |_| storing());
+        // Left without pressing Save, the text is kept all the same.
+        let unsaved = save.downgrade();
+        editor.connect_unmap(move |editor| {
+            // Hidden with another choice, that stores it too.
+            if editor.is_visible() && unsaved.upgrade().is_some_and(|save| save.is_sensitive()) {
+                store();
+            }
+        });
+        group
+    }
+
+    /// The account's other addresses to send from.
+    fn alias_group(self: &Rc<Self>, id: &str) -> adw::PreferencesGroup {
+        let group = adw::PreferencesGroup::builder()
+            .title("Aliases")
+            .description("Other addresses this account can send from")
+            .build();
+        let rows: Rc<RefCell<Vec<gtk::Widget>>> = Rc::default();
+        type Fill = RefCell<Option<Rc<dyn Fn()>>>;
+        let fill: Rc<Fill> = Rc::default();
+        let refill = {
+            let (w, id, group) = (Rc::downgrade(self), id.to_string(), group.downgrade());
+            let again = Rc::downgrade(&fill);
+            Rc::new(move || {
+                let (Some(w), Some(group)) = (w.upgrade(), group.upgrade()) else {
+                    return;
+                };
+                for row in rows.take() {
+                    group.remove(&row);
+                }
+                let Some(account) = w.account(&id) else {
+                    return;
+                };
+                // Change the list, then draw what the core made of it.
+                let set = {
+                    let (w, id, again) = (Rc::downgrade(&w), id.clone(), again.clone());
+                    Rc::new(move |aliases: Vec<Value>| {
+                        let Some(w) = w.upgrade() else { return };
+                        let params = json!({ "id": id, "aliases": aliases });
+                        let again = again.clone();
+                        glib::spawn_future_local(async move {
+                            w.set_account("account.setAliases", params).await;
+                            let fill = again.upgrade().and_then(|fill| fill.borrow().clone());
+                            if let Some(fill) = fill {
+                                fill();
+                            }
+                        });
+                    })
+                };
+                let aliases = account["aliases"].as_array().cloned().unwrap_or_default();
+                let mut drawn = Vec::new();
+                for (at, alias) in aliases.iter().enumerate() {
+                    let row = adw::ActionRow::builder()
+                        .title(str_of(alias, "email"))
+                        .subtitle(str_of(alias, "name"))
+                        .use_markup(false)
+                        .build();
+                    let remove = gtk::Button::builder()
+                        .icon_name("user-trash-symbolic")
+                        .tooltip_text("Remove Alias")
+                        .valign(gtk::Align::Center)
+                        .css_classes(["flat"])
+                        .build();
+                    let (set, mut left) = (set.clone(), aliases.clone());
+                    left.remove(at);
+                    remove.connect_clicked(move |button| {
+                        button.set_sensitive(false);
+                        set(left.clone());
+                    });
+                    row.add_suffix(&remove);
+                    group.add(&row);
+                    drawn.push(row.upcast::<gtk::Widget>());
+                }
+                let add = adw::ExpanderRow::builder().title("Add Alias").build();
+                let email = adw::EntryRow::builder()
+                    .title("Email Address")
+                    .input_purpose(gtk::InputPurpose::Email)
+                    .build();
+                let name = adw::EntryRow::builder().title("Name (Optional)").build();
+                let done = adw::ButtonRow::builder()
+                    .title("Add")
+                    .sensitive(false)
+                    .build();
+                let ready = done.clone();
+                email.connect_changed(move |email| ready.set_sensitive(is_address(&email.text())));
+                let (typed, named) = (email.clone(), name.clone());
+                let w = Rc::downgrade(&w);
+                let submit = Rc::new(move || {
+                    let email = typed.text().trim().to_string();
+                    if !is_address(&email) {
+                        return;
+                    }
+                    match with_alias(&account, &named.text(), &email) {
+                        Some(aliases) => set(aliases),
+                        None => {
+                            if let Some(w) = w.upgrade() {
+                                w.say_in_front(&format!("{email} is there already"));
+                            }
+                        }
+                    }
+                });
+                let on_done = submit.clone();
+                done.connect_activated(move |_| on_done());
+                for entry in [&email, &name] {
+                    let on_enter = submit.clone();
+                    entry.connect_entry_activated(move |_| on_enter());
+                    add.add_row(entry);
+                }
+                add.add_row(&done);
+                group.add(&add);
+                drawn.push(add.upcast());
+                rows.replace(drawn);
+            })
+        };
+        fill.replace(Some(refill.clone()));
+        refill();
+        // Kept for as long as the group is.
+        group.connect_destroy(move |_| drop(fill.take()));
+        group
+    }
+
+    fn remove_account(self: &Rc<Self>, dialog: &adw::PreferencesDialog, id: &str) {
+        let Some(account) = self.account(id) else {
+            return;
+        };
+        let name = str_of(&account, "display_name");
+        let kept = if is_feeds(&account) {
+            "Its feeds and their articles will be deleted from this computer."
+        } else {
+            "Its mail will be deleted from this computer. What is on the server stays there."
+        };
+        let ask = adw::AlertDialog::new(Some(&format!("Remove {name}?")), Some(kept));
+        ask.add_responses(&[("cancel", "_Cancel"), ("remove", "_Remove")]);
+        ask.set_response_appearance("remove", adw::ResponseAppearance::Destructive);
+        ask.set_close_response("cancel");
+        let (w, dialog, id) = (self.clone(), dialog.clone(), id.to_string());
+        glib::spawn_future_local(async move {
+            if ask.choose_future(Some(&dialog)).await != "remove" {
+                return;
+            }
+            // Mail being written from it couldn't be saved or sent after.
+            if w.writes_from(&id) {
+                w.say_in_front(
+                    "Send or close the messages you are writing from this account first",
+                );
+                return;
+            }
+            match w
+                .core
+                .call("account.remove", json!({ "account": id }))
+                .await
+            {
+                Ok(_) => {
+                    dialog.close();
+                    w.close_tabs_of(&id);
+                    w.say(&format!("{name} removed"));
+                    w.leave_account(&id);
+                    w.load_accounts();
+                }
+                Err(err) => w.say_in_front(&format!("Couldn't remove {name}: {err}")),
+            }
+        });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_alias_needs_an_address() {
+        assert!(is_address(" sales@example.com "));
+        for text in [
+            "",
+            "sales",
+            "@example.com",
+            "sales@",
+            "a b@example.com",
+            "Ann <a@b.c>",
+            "a@b@c",
+        ] {
+            assert!(!is_address(text), "{text}");
+        }
+    }
+
+    #[test]
+    fn an_address_is_added_once() {
+        let account = json!({
+            "email": "ann@example.com",
+            "aliases": [{ "email": "sales@example.com", "send_via": "other@example.com" }],
+        });
+        assert_eq!(with_alias(&account, "", "ANN@example.com"), None);
+        assert_eq!(with_alias(&account, "", "Sales@example.com"), None);
+        let aliases = with_alias(&account, " Desk ", " desk@example.com ").unwrap();
+        // How the others send is kept.
+        assert_eq!(aliases[0]["send_via"], "other@example.com");
+        assert_eq!(
+            aliases[1],
+            json!({ "email": "desk@example.com", "name": "Desk" })
+        );
+    }
+}
