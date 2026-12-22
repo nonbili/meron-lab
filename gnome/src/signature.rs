@@ -113,10 +113,10 @@ pub fn sign_reply(body: &str, signature: &str) -> String {
 
 /// The text with the signature `old`, where this app put it, changed for
 /// `new`, as the message goes to another account. None when it isn't there
-/// as it was: what was edited is the user's.
-pub fn swap(body: &str, old: &str, new: &str) -> Option<String> {
+/// as it was: what was edited is the user's. An unsigned text is signed.
+pub fn swap(body: &str, old: &str, new: &str, forwarded: bool) -> Option<String> {
     if old.is_empty() {
-        return None;
+        return Some(sign(body, new, forwarded));
     }
     let block = format!("\n\n{old}");
     let at = body
@@ -185,12 +185,18 @@ mod tests {
     #[test]
     fn another_accounts_signature_takes_the_place() {
         assert_eq!(
-            swap("Hi\n\nAnn\n\n---", "Ann", "Bob").as_deref(),
+            swap("Hi\n\nAnn\n\n---", "Ann", "Bob", false).as_deref(),
             Some("Hi\n\nBob\n\n---")
         );
-        assert_eq!(swap("Hi\n\nAnn", "Ann", "").as_deref(), Some("Hi"));
+        assert_eq!(swap("Hi\n\nAnn", "Ann", "", false).as_deref(), Some("Hi"));
         // Edited, or only the start of a word: left alone.
-        assert_eq!(swap("Hi\n\nAnna", "Ann", "Bob"), None);
-        assert_eq!(swap("Hi", "Ann", "Bob"), None);
+        assert_eq!(swap("Hi\n\nAnna", "Ann", "Bob", false), None);
+        assert_eq!(swap("Hi", "Ann", "Bob", false), None);
+        // From an account that doesn't sign, to one that does.
+        assert_eq!(swap("Hi", "", "Bob", false).as_deref(), Some("Hi\n\nBob"));
+        assert_eq!(
+            swap("\n\n---", "", "Bob", true).as_deref(),
+            Some("\n\nBob\n\n---")
+        );
     }
 }

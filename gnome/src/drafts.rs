@@ -64,7 +64,7 @@ pub struct Keeper {
     timer: RefCell<Option<glib::SourceId>>,
     /// Sent or thrown away: never saved again.
     ended: Cell<bool>,
-    /// Copies of a reopened draft's files, removed with this.
+    /// Copies of a reopened draft's files, removed as this closes.
     files: RefCell<Vec<PathBuf>>,
     /// Holds one token while a save, a send or a discard goes on.
     turn: (async_channel::Sender<()>, async_channel::Receiver<()>),
@@ -285,15 +285,20 @@ impl Keeper {
         // These hold the fields, which hold this.
         self.read.take();
         self.told.take();
+        self.drop_files();
+    }
+
+    fn drop_files(&self) {
+        // Each is alone in a folder of its own.
+        for dir in self.files.take().iter().filter_map(|file| file.parent()) {
+            let _ = std::fs::remove_dir_all(dir);
+        }
     }
 }
 
 impl Drop for Keeper {
     fn drop(&mut self) {
-        // Each is alone in a folder of its own.
-        for dir in self.files.borrow().iter().filter_map(|file| file.parent()) {
-            let _ = std::fs::remove_dir_all(dir);
-        }
+        self.drop_files();
     }
 }
 
@@ -399,6 +404,13 @@ impl Window {
         if !writings.iter().any(Writing::needs_care) {
             self.forget(&writings);
             return true;
+        }
+        // A conversation picked meanwhile opens in a tab of its own, not in
+        // this one as it goes. Kept after all, it stays as an ordinary tab.
+        if self.preview.page().as_ref() == Some(page) {
+            self.keep_current();
+            self.drop_pick();
+            self.thread_list.unselect_all();
         }
         let (w, page) = (self.clone(), page.clone());
         page.child().set_sensitive(false);

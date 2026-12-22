@@ -568,15 +568,17 @@ impl Window {
             .build();
         actions.pack_start(&note);
 
-        // The signature is part of the text, to edit or take out.
-        let signed = Rc::new(RefCell::new(if opening.signed {
-            String::new()
-        } else {
-            self.signature_of(&senders[chosen].account)
-        }));
+        // The signature is part of the text, to edit or take out. None for a
+        // text that came signed: what it is signed with isn't known.
+        let signed = Rc::new(RefCell::new(
+            (!opening.signed).then(|| self.signature_of(&senders[chosen].account)),
+        ));
         let forwarded = draft.body.contains(FORWARDED_MESSAGE_MARKER);
-        body.buffer()
-            .set_text(&signature::sign(&draft.body, &signed.borrow(), forwarded));
+        body.buffer().set_text(&signature::sign(
+            &draft.body,
+            signed.borrow().as_deref().unwrap_or_default(),
+            forwarded,
+        ));
         // The cursor goes above a forwarded message, not below it.
         body.buffer().place_cursor(&body.buffer().start_iter());
 
@@ -649,7 +651,8 @@ impl Window {
                     .iter()
                     .any(|field| !field.trim().is_empty());
                 // A reply is addressed from the start.
-                let blank = (text.is_empty() || text == signed.borrow().trim())
+                let blank = (text.is_empty()
+                    || text == signed.borrow().as_deref().unwrap_or_default().trim())
                     && draft.attachments.is_empty()
                     && (!addressed || !draft.in_reply_to.is_empty());
                 Written { draft, blank }
@@ -816,10 +819,11 @@ impl Window {
             let next = w.signature_of(&senders[from.selected() as usize].account);
             let text = buffer.text(&buffer.start_iter(), &buffer.end_iter(), false);
             let old = signed.borrow().clone();
-            if old != next
-                && let Some(text) = signature::swap(&text, &old, &next)
+            if let Some(old) = old
+                && old != next
+                && let Some(text) = signature::swap(&text, &old, &next, forwarded)
             {
-                signed.replace(next);
+                signed.replace(Some(next));
                 buffer.set_text(&text);
             }
             changed();

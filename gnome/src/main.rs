@@ -990,8 +990,8 @@ impl Window {
         glib::spawn_future_local(async move {
             self.read_accounts().await;
             self.render_mailboxes(&Value::Null);
-            self.mailboxes
-                .select_row(self.mailboxes.row_at_index(0).as_ref());
+            self.select_shown_mailbox();
+            self.clone().load_badges();
             // Show what is stored right away, then fetch what is new.
             self.clone().load_threads(Load::Show);
             self.load_threads(Load::Fetch);
@@ -1012,9 +1012,55 @@ impl Window {
             self.app_signature
                 .replace(str_of(&prefs["prefs"], "signature"));
         }
+        self.rename_shown();
         let changed = self.accounts_changed.borrow().clone();
         if let Some(changed) = changed {
             changed();
+        }
+    }
+
+    /// Choose in the strip what the window shows.
+    fn select_shown_mailbox(&self) {
+        // While the calendar is open, no mailbox is the chosen one.
+        if self.on_calendar() {
+            return;
+        }
+        let index = match &*self.mailbox.borrow() {
+            _ if self.on_board() => RAIL_BOARD,
+            Mailbox::Unified => RAIL_MAIL,
+            Mailbox::Account { id, .. } => self
+                .accounts
+                .borrow()
+                .iter()
+                .position(|account| str_of(account, "id") == *id)
+                .map_or(RAIL_MAIL, |at| (at + RAIL_FIXED) as i32),
+        };
+        self.mailboxes
+            .select_row(self.mailboxes.row_at_index(index).as_ref());
+    }
+
+    /// Follow a new name of the account shown.
+    fn rename_shown(&self) {
+        let renamed = {
+            let mut mailbox = self.mailbox.borrow_mut();
+            let Mailbox::Account { id, name, .. } = &mut *mailbox else {
+                return;
+            };
+            let accounts = self.accounts.borrow();
+            let now = accounts
+                .iter()
+                .find(|account| str_of(account, "id") == *id)
+                .map(|account| str_of(account, "display_name"));
+            match now {
+                Some(now) if now != *name => {
+                    *name = now;
+                    true
+                }
+                _ => false,
+            }
+        };
+        if renamed {
+            self.show_title();
         }
     }
 
@@ -1134,7 +1180,9 @@ impl Window {
         });
     }
 
-    fn load_threads(self: Rc<Self>, load: Load) {
+    /// Name the mailbox shown above its list. Whether it is of feeds, the
+    /// folder it shows, and its account if it is of one.
+    fn show_title(&self) -> (bool, Shown, Option<String>) {
         let mailbox = self.mailbox.borrow().clone();
         let feeds = matches!(&mailbox, Mailbox::Account { feeds: true, .. });
         // Feeds only have their inbox; the folder picked for mail stays chosen
@@ -1161,6 +1209,12 @@ impl Window {
         self.feeds_title.set_label(&title);
         self.heading
             .set_visible_child_name(if feeds { "feeds" } else { "folders" });
+        (feeds, shown, account)
+    }
+
+    fn load_threads(self: Rc<Self>, load: Load) {
+        let mailbox = self.mailbox.borrow().clone();
+        let (feeds, shown, account) = self.show_title();
         let query = self.search.text().to_string();
         let all_folders = self.search_all.get();
         if load == Load::Show {

@@ -161,7 +161,8 @@ impl Window {
         let page = adw::PreferencesPage::new();
 
         let about = adw::PreferencesGroup::new();
-        about.add(&self.name_row(&account, "Account Name", "display_name", "account.setName"));
+        let naming = self.name_row(&account, "Account Name", "display_name", "account.setName");
+        about.add(&naming);
         if mail {
             about.add(&self.name_row(
                 &account,
@@ -238,6 +239,16 @@ impl Window {
             .title(str_of(&account, "display_name"))
             .child(&view)
             .build();
+        // Renamed, the account has its new name on top too.
+        let titled = subpage.downgrade();
+        naming.connect_apply(move |row| {
+            let name = row.text();
+            if let Some(subpage) = titled.upgrade()
+                && !name.trim().is_empty()
+            {
+                subpage.set_title(name.trim());
+            }
+        });
         dialog.push_subpage(&subpage);
     }
 
@@ -517,9 +528,12 @@ impl Window {
                     .build();
                 let ready = done.clone();
                 email.connect_changed(move |email| ready.set_sensitive(is_address(&email.text())));
-                let (typed, named) = (email.clone(), name.clone());
+                let (typed, named) = (email.downgrade(), name.downgrade());
                 let w = Rc::downgrade(&w);
                 let submit = Rc::new(move || {
+                    let (Some(typed), Some(named)) = (typed.upgrade(), named.upgrade()) else {
+                        return;
+                    };
                     let email = typed.text().trim().to_string();
                     if !is_address(&email) {
                         return;

@@ -909,14 +909,17 @@ impl Window {
                 },
             );
             if opened {
-                let fresh = starting();
-                moving_slot.replace(fresh);
+                // Emptying the box is no change to either draft: the next one
+                // is followed from when it is empty.
+                moving_slot.replace(Keeper::new(&w.core));
                 moving.set_text("");
                 moving_files.clear();
                 // Whom it copied in went with it: the next reply starts plain.
                 if let Some(plain_again) = &moved_plain {
                     plain_again();
                 }
+                let fresh = starting();
+                moving_slot.replace(fresh);
             }
         });
 
