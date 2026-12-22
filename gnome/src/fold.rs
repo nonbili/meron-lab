@@ -19,6 +19,18 @@ pub const FOLD_HEIGHT: i32 = 360;
 /// less room than the button takes.
 const MIN_FOLDED_LINES: i32 = 3;
 const FADE_HEIGHT: f32 = 48.0;
+/// One arrow-key step through a conversation, as in Meron.
+const LINE_STEP: f64 = 40.0;
+/// Share of the visible height a page moves, leaving a few lines of overlap
+/// to keep the reader's place, as in Meron.
+const PAGE_FRACTION: f64 = 0.85;
+
+/// Where a folded body `height` tall, showing `content` of it, has scrolled
+/// to after moving by `delta` from `offset`: never past either end.
+pub fn scrolled_offset(offset: f64, delta: f64, content: i32, height: i32) -> f64 {
+    let end = f64::from((content - height).max(0));
+    (offset + delta).clamp(0.0, end)
+}
 
 /// How many lines of a body `content` tall a fold would hide, or 0 when it
 /// is short enough to show whole.
@@ -352,6 +364,9 @@ mod imp {
         /// Takes the whole width it is offered, as a feed post does, rather
         /// than being as wide as its text, as a bubble is.
         pub fills_width: Cell<bool>,
+        /// How far a folded body has scrolled inside itself, in a
+        /// conversation that fits its view.
+        pub offset: Cell<f64>,
     }
 
     #[glib::object_subclass]
@@ -365,6 +380,26 @@ mod imp {
         fn constructed(&self) {
             self.parent_constructed();
             self.obj().set_overflow(gtk::Overflow::Hidden);
+            // In a conversation that fits its view, the wheel has nothing
+            // else to move: a folded body scrolls inside itself then.
+            let scroll = gtk::EventControllerScroll::new(gtk::EventControllerScrollFlags::VERTICAL);
+            let this = self.obj().downgrade();
+            scroll.connect_scroll(move |controller, _, dy| {
+                let Some(this) = this.upgrade() else {
+                    return glib::Propagation::Proceed;
+                };
+                // A wheel's click moves as far as the conversation's would.
+                let step = match controller.unit() {
+                    gdk::ScrollUnit::Wheel => f64::from(this.height()).powf(2.0 / 3.0),
+                    _ => 1.0,
+                };
+                if this.scroll_inside(dy * step) {
+                    glib::Propagation::Stop
+                } else {
+                    glib::Propagation::Proceed
+                }
+            });
+            self.obj().add_controller(scroll);
             // Unmeasured, a body starts folded, so a long one never shows
             // whole for a moment before it folds.
             self.folded.set(true);
@@ -411,7 +446,14 @@ mod imp {
                 return;
             };
             let (_, natural, _, _) = child.measure(gtk::Orientation::Vertical, width);
-            child.allocate(width, natural.max(height), baseline, None);
+            let offset = if self.folded.get() {
+                scrolled_offset(self.offset.get(), 0.0, natural, height)
+            } else {
+                0.0
+            };
+            self.offset.set(offset);
+            let shift = gsk::Transform::new().translate(&graphene::Point::new(0.0, -offset as f32));
+            child.allocate(width, natural.max(height), baseline, Some(shift));
             if self.content_height.replace(natural) != natural {
                 // Not from within a layout pass: folding changes the layout.
                 let this = self.obj().downgrade();
@@ -429,7 +471,10 @@ mod imp {
             };
             let this = self.obj();
             let (width, height) = (this.width() as f32, this.height() as f32);
-            if !self.folded.get() || self.content_height.get() as f32 <= height {
+            // Scrolled to its end, nothing is cut off.
+            if !self.folded.get()
+                || self.content_height.get() as f32 <= height + self.offset.get() as f32
+            {
                 this.snapshot_child(&child, snapshot);
                 return;
             }
@@ -576,6 +621,35 @@ impl FoldBox {
         }
     }
 
+    /// Whether it is folded with more to show, in a conversation that fits
+    /// its view: then it scrolls inside itself.
+    fn scrolls_inside(&self) -> bool {
+        let imp = self.imp();
+        imp.folded.get()
+            && imp.content_height.get() > self.height()
+            && self.bodies().is_some_and(|bodies| !bodies.scrolls())
+    }
+
+    /// Scrolls a folded body by `delta` inside itself, when its conversation
+    /// fits the view and so has nothing to scroll; false when it leaves the
+    /// wheel to the conversation.
+    fn scroll_inside(&self, delta: f64) -> bool {
+        if !self.scrolls_inside() {
+            return false;
+        }
+        let imp = self.imp();
+        let content = imp.content_height.get();
+        imp.offset.set(scrolled_offset(
+            imp.offset.get(),
+            delta,
+            content,
+            self.height(),
+        ));
+        self.queue_allocate();
+        self.queue_draw();
+        true
+    }
+
     /// The conversation's search is on match `key` in this body, or not.
     pub fn set_search(&self, key: Option<&str>) {
         let imp = self.imp();
@@ -632,6 +706,8 @@ impl FoldBox {
         let measured = imp.content_height.get() > 0;
         let folded = self.fold().folded(hidden > 0 || !measured, None);
         if imp.folded.replace(folded) != folded {
+            // Folded again, it starts at its top.
+            imp.offset.set(0.0);
             self.queue_resize();
         }
         if let (Some(more), Some(less)) = (imp.more.get(), imp.less.get()) {
@@ -643,6 +719,44 @@ impl FoldBox {
             });
             less.set_visible(hidden > 0 && self.fold().is_open());
         }
+    }
+}
+
+/// How far a key moves a conversation, down for positive.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum KeyScroll {
+    Lines(f64),
+    Pages(f64),
+}
+
+/// What `key` does to the conversation while `focus` is in it: an arrow
+/// steps, Page Up/Down and Space page. A field keeps every key for itself,
+/// and a button its Space.
+fn key_scroll(
+    key: gdk::Key,
+    modifiers: gdk::ModifierType,
+    focus: Option<&gtk::Widget>,
+) -> Option<KeyScroll> {
+    let typing =
+        focus.is_some_and(|widget| widget.is::<gtk::Text>() || widget.is::<gtk::TextView>());
+    let pressing =
+        focus.is_some_and(|widget| widget.is::<gtk::Button>() || widget.is::<gtk::CheckButton>());
+    let shift = modifiers.contains(gdk::ModifierType::SHIFT_MASK);
+    let other = modifiers.intersects(
+        gdk::ModifierType::CONTROL_MASK
+            | gdk::ModifierType::ALT_MASK
+            | gdk::ModifierType::SUPER_MASK,
+    );
+    if typing || other {
+        return None;
+    }
+    match key {
+        gdk::Key::Down | gdk::Key::KP_Down if !shift => Some(KeyScroll::Lines(1.0)),
+        gdk::Key::Up | gdk::Key::KP_Up if !shift => Some(KeyScroll::Lines(-1.0)),
+        gdk::Key::Page_Down | gdk::Key::KP_Page_Down if !shift => Some(KeyScroll::Pages(1.0)),
+        gdk::Key::Page_Up | gdk::Key::KP_Page_Up if !shift => Some(KeyScroll::Pages(-1.0)),
+        gdk::Key::space if !pressing => Some(KeyScroll::Pages(if shift { -1.0 } else { 1.0 })),
+        _ => None,
     }
 }
 
@@ -672,6 +786,15 @@ pub struct Bodies {
 }
 
 impl Bodies {
+    /// Whether the conversation is taller than its view, so the wheel moves
+    /// it rather than a folded body inside it.
+    fn scrolls(&self) -> bool {
+        self.scroll.upgrade().is_some_and(|scroll| {
+            let adjustment = scroll.vadjustment();
+            adjustment.upper() - adjustment.page_size() > 1.0
+        })
+    }
+
     /// For the conversation `scroll` shows, kept at its end while
     /// `stays_at_end` (a feed, newest on top, is not); returns the view to put
     /// in its place: `scroll` with the floating "Show less" over it.
@@ -761,11 +884,73 @@ impl Bodies {
             // Scrolling moves nothing in the content: no layout to wait for.
             this.update();
         });
+        // With focus in the conversation, the arrow keys step through it and
+        // Page Up/Down and Space page it, as in Meron. Caught before the
+        // focused text, which would move its cursor and then hand focus on to
+        // the next control: the reply box or the search.
+        let keys = gtk::EventControllerKey::new();
+        keys.set_propagation_phase(gtk::PropagationPhase::Capture);
+        let weak = Rc::downgrade(&this);
+        keys.connect_key_pressed(move |_, key, _, modifiers| {
+            let Some(this) = weak.upgrade() else {
+                return glib::Propagation::Proceed;
+            };
+            let focus = this
+                .scroll
+                .upgrade()
+                .and_then(|scroll| scroll.root()?.focus());
+            match key_scroll(key, modifiers, focus.as_ref()) {
+                Some(by) if this.scroll_by(by, focus.as_ref()) => glib::Propagation::Stop,
+                _ => glib::Propagation::Proceed,
+            }
+        });
+        scroll.add_controller(keys);
         // Lives as long as the view, which holds it: the bodies and signals
         // above only point back to it.
         let held = RefCell::new(Some(this.clone()));
         overlay.connect_destroy(move |_| drop(held.take()));
         (this, overlay)
+    }
+
+    /// Moves the conversation by `by` from the keyboard, or a folded body in
+    /// it when the conversation fits its view: the one with focus, else the
+    /// first. False when there is nothing to move.
+    fn scroll_by(&self, by: KeyScroll, focus: Option<&gtk::Widget>) -> bool {
+        let Some(scroll) = self.scroll.upgrade() else {
+            return false;
+        };
+        if self.scrolls() {
+            let adjustment = scroll.vadjustment();
+            let delta = match by {
+                KeyScroll::Lines(lines) => lines * LINE_STEP,
+                // The reply box floats over the bottom of the view.
+                KeyScroll::Pages(pages) => {
+                    pages
+                        * (adjustment.page_size() - f64::from(self.bottom_covered())).max(0.0)
+                        * PAGE_FRACTION
+                }
+            };
+            adjustment.set_value(adjustment.value() + delta);
+            return true;
+        }
+        let focused = focus
+            .and_then(|widget| widget.ancestor(FoldBox::static_type()))
+            .and_then(|widget| widget.downcast::<FoldBox>().ok());
+        let first = || {
+            self.bodies
+                .borrow()
+                .iter()
+                .filter_map(glib::WeakRef::upgrade)
+                .find(FoldBox::scrolls_inside)
+        };
+        let Some(body) = focused.filter(FoldBox::scrolls_inside).or_else(first) else {
+            return false;
+        };
+        let delta = match by {
+            KeyScroll::Lines(lines) => lines * LINE_STEP,
+            KeyScroll::Pages(pages) => pages * f64::from(body.height()) * PAGE_FRACTION,
+        };
+        body.scroll_inside(delta)
     }
 
     fn add(&self, body: &FoldBox) {
@@ -983,6 +1168,52 @@ mod tests {
     fn leaves_a_body_just_over_the_fold_whole() {
         assert_eq!(folded_line_count(FOLD_HEIGHT + 2 * 20, 20), 0);
         assert_eq!(folded_line_count(FOLD_HEIGHT + 2 * 20 + 1, 20), 3);
+    }
+
+    // As in Meron: arrows step, Page Up/Down and Space page, Shift+Space
+    // pages back; a modifier leaves the key to its shortcut.
+    #[test]
+    fn keys_step_and_page_a_conversation() {
+        let none = gdk::ModifierType::empty();
+        let shift = gdk::ModifierType::SHIFT_MASK;
+        assert_eq!(
+            key_scroll(gdk::Key::Down, none, None),
+            Some(KeyScroll::Lines(1.0))
+        );
+        assert_eq!(
+            key_scroll(gdk::Key::Up, none, None),
+            Some(KeyScroll::Lines(-1.0))
+        );
+        assert_eq!(
+            key_scroll(gdk::Key::Page_Down, none, None),
+            Some(KeyScroll::Pages(1.0))
+        );
+        assert_eq!(
+            key_scroll(gdk::Key::space, none, None),
+            Some(KeyScroll::Pages(1.0))
+        );
+        assert_eq!(
+            key_scroll(gdk::Key::space, shift, None),
+            Some(KeyScroll::Pages(-1.0))
+        );
+        assert_eq!(
+            key_scroll(gdk::Key::Down, gdk::ModifierType::CONTROL_MASK, None),
+            None
+        );
+        assert_eq!(key_scroll(gdk::Key::a, none, None), None);
+    }
+
+    // In a conversation that fits its view, a folded body scrolls inside
+    // itself, from its top to where its end shows, and no further.
+    #[test]
+    fn scrolls_a_folded_body_between_its_ends() {
+        assert_eq!(scrolled_offset(0.0, 50.0, 1000, FOLD_HEIGHT), 50.0);
+        assert_eq!(scrolled_offset(10.0, -50.0, 1000, FOLD_HEIGHT), 0.0);
+        assert_eq!(
+            scrolled_offset(600.0, 100.0, 1000, FOLD_HEIGHT),
+            f64::from(1000 - FOLD_HEIGHT)
+        );
+        assert_eq!(scrolled_offset(0.0, 50.0, 100, FOLD_HEIGHT), 0.0);
     }
 
     /// Meron's spec/long-message-fold.json, from the checkout this is built
