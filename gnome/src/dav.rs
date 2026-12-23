@@ -22,6 +22,12 @@ pub static CALENDARS: Kind = Kind {
     what: "calendar",
 };
 
+pub static CONTACTS: Kind = Kind {
+    method: "carddav",
+    google: "google_contacts",
+    what: "contacts",
+};
+
 /// The mail account that signs in with `login` and a password, which its
 /// provider usually takes for calendars and contacts too.
 fn mail_account_for(accounts: &[Value], login: &str) -> Option<String> {

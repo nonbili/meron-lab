@@ -253,6 +253,9 @@ button.agenda-row {
   border-radius: 0;
   font-weight: normal;
 }
+.panel-choice {
+  margin: 0 12px 6px;
+}
 .calendar-choice {
   padding: 4px 6px;
 }

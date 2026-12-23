@@ -132,6 +132,7 @@ impl Window {
         dialog.add(&self.general_page());
         dialog.add(&self.rules_page(&dialog));
         dialog.add(&self.calendars_page(&dialog));
+        dialog.add(&self.contacts_page(&dialog));
         if !shown_page.is_empty() {
             dialog.set_visible_page_name(shown_page);
         }

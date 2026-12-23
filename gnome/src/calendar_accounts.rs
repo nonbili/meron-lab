@@ -66,11 +66,16 @@ impl Window {
         page
     }
 
-    /// Calendar accounts changed, here or by syncing.
+    /// Calendar or contacts accounts changed, here or by syncing.
     pub fn dav_changed(&self) {
-        let changed = self.calendar_accounts_changed.borrow().clone();
-        if let Some(changed) = changed {
-            changed();
+        for page in [
+            &self.calendar_accounts_changed,
+            &self.contact_accounts_changed,
+        ] {
+            let changed = page.borrow().clone();
+            if let Some(changed) = changed {
+                changed();
+            }
         }
     }
 }

@@ -56,7 +56,7 @@ than the core, so other frontends can't use it as it is
 | Empty a folder | ✓ | ✓ | ✓ |
 | Check for new mail now | ✓ | ✓ | ✓ |
 | Tags | ✓ | ✓ | ✓ |
-| Conversations with a contact | ✓ | – | ✓ |
+| Conversations with a contact | ✓ | ✓ | ✓ |
 | Open attachments | ✓ | ✓ | ✓ |
 | Save attachments ⚙ | ✓ | ✓ | – |
 | Drag attachments out of the app ⚙ | ✓ | ✓ | – |
@@ -140,14 +140,14 @@ than the core, so other frontends can't use it as it is
 
 | Feature | Desktop & Web | GNOME | Mobile |
 |---|:---:|:---:|:---:|
-| Address book | ✓ | – | ✓ |
-| Contact card for a sender | ✓ | – | ✓ |
-| Create, change and delete contacts | ✓ | – | ✓ |
-| CardDAV accounts | ✓ | – | ✓ |
+| Address book | ✓ | ✓ | ✓ |
+| Contact card for a sender | ✓ | ✓ | ✓ |
+| Create, change and delete contacts | ✓ | ✓ | ✓ |
+| CardDAV accounts | ✓ | ◐ | ✓ |
 | Google Contacts | ✓ | – | ✓ |
-| Import and export .vcf files | ✓ | – | ✓ |
-| Notes on contacts | ✓ | – | ✓ |
-| Contact pictures | ✓ | – | ✓ |
+| Import and export .vcf files | ✓ | ✓ | ✓ |
+| Notes on contacts | ✓ | ✓ | ✓ |
+| Contact pictures | ✓ | ✓ | ✓ |
 
 ## Encryption
 
@@ -223,4 +223,4 @@ belongs to a feature there, or under `infrastructure`.
 
 | | Desktop & Web | GNOME | Mobile |
 |---|:---:|:---:|:---:|
-| Features supported | 120 of 123 | 87 of 123 | 94 of 123 |
+| Features supported | 120 of 123 | 94 of 123 | 94 of 123 |

@@ -1419,6 +1419,7 @@ impl Window {
         });
         if !outgoing {
             let avatar = adw::Avatar::new(32, Some(&sender_name(message)), true);
+            self.picture(&avatar, &str_of(message, "from_addr"));
             avatar.set_valign(gtk::Align::End);
             row.append(&avatar);
         }

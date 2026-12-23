@@ -21,6 +21,8 @@ mod calendar_accounts;
 mod calendars;
 mod compose;
 mod connection;
+mod contact_accounts;
+mod contacts;
 mod core;
 mod dav;
 mod details;
@@ -39,6 +41,7 @@ mod mailto;
 mod message_window;
 mod outbox;
 mod panels;
+mod pictures;
 mod readable;
 mod reader;
 mod recipients;
@@ -191,6 +194,8 @@ struct Window {
     accounts_changed: RefCell<Option<Rc<dyn Fn()>>>,
     /// Shows the calendar accounts anew, while Preferences is open.
     calendar_accounts_changed: RefCell<Option<Rc<dyn Fn()>>>,
+    contact_accounts_changed: RefCell<Option<Rc<dyn Fn()>>>,
+    pictures: pictures::Pictures,
     /// What is being written, in the editor and in quick replies.
     writings: RefCell<Vec<drafts::Writing>>,
     /// The drafts shown in open conversations, by Message-ID.
@@ -746,6 +751,8 @@ impl Window {
             app_signature: RefCell::default(),
             accounts_changed: RefCell::default(),
             calendar_accounts_changed: RefCell::default(),
+            contact_accounts_changed: RefCell::default(),
+            pictures: pictures::Pictures::default(),
             writings: RefCell::default(),
             draft_bubbles: RefCell::default(),
             saving: Cell::default(),
@@ -868,6 +875,12 @@ impl Window {
                             w.dav_changed();
                             w.calendar_changed();
                             w.tasks_changed();
+                        }
+                    }
+                    "carddav.changed" => {
+                        if let Some(w) = w.upgrade() {
+                            w.dav_changed();
+                            w.contacts_changed();
                         }
                     }
                     "scheduled.changed" => {
@@ -1130,6 +1143,7 @@ impl Window {
             self.app_signature
                 .replace(str_of(&prefs["prefs"], "signature"));
         }
+        self.read_pictures_pref().await;
         self.rename_shown();
         let changed = self.accounts_changed.borrow().clone();
         if let Some(changed) = changed {
@@ -1817,6 +1831,9 @@ impl Window {
         let bold: &[&str] = if unread > 0 { &["unread"] } else { &[] };
 
         let avatar = adw::Avatar::new(44, Some(&sender), true);
+        if !is_feed_thread(thread) {
+            self.picture(&avatar, &str_of(thread, "from_addr"));
+        }
         avatar.set_valign(gtk::Align::Start);
 
         let name = label(&sender, bold);
@@ -2126,6 +2143,18 @@ impl Window {
         let new_event = gio::SimpleAction::new("new-event", None);
         new_event.connect_activate(move |_, _| w.new_event(None));
         self.window.add_action(&new_event);
+
+        let w = self.clone();
+        let new_contact = gio::SimpleAction::new("new-contact", None);
+        new_contact.connect_activate(move |_, _| {
+            w.edit_contact(None, contacts::Start::default(), Rc::new(|| {}));
+        });
+        self.window.add_action(&new_contact);
+
+        let w = self.clone();
+        let books = gio::SimpleAction::new("address-books", None);
+        books.connect_activate(move |_, _| w.preferences_on("contacts"));
+        self.window.add_action(&books);
 
         let w = self.clone();
         let add_account = gio::SimpleAction::new("add-account", None);

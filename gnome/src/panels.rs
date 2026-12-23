@@ -3,6 +3,7 @@
 //! opened from the strip's calendar button, which can go back to the panel.
 
 use super::calendars::dot;
+use super::contacts::Book;
 use super::{Window, label, scrolled, str_of};
 use crate::task_editor::{self, Fields};
 use crate::task_notice::{self, Notice};
@@ -24,9 +25,14 @@ const CELL_EVENTS: usize = 3;
 
 pub struct Panels {
     pub stack: gtk::Stack,
-    contacts_search: gtk::SearchEntry,
-    contacts_list: gtk::ListBox,
-    contacts: RefCell<Vec<Value>>,
+    pub contacts_search: gtk::SearchEntry,
+    pub contacts_list: gtk::ListBox,
+    pub contacts: RefCell<Vec<Value>>,
+    /// The address books to list, and the one listed; empty for everyone.
+    pub contacts_books: gtk::DropDown,
+    pub contacts_books_quiet: Cell<bool>,
+    pub contact_books: RefCell<Vec<Book>>,
+    pub contacts_book: RefCell<String>,
     pub mini: gtk::Calendar,
     /// What else the calendar's header offers, filled in by the window.
     calendar_actions: gtk::Box,
@@ -85,15 +91,22 @@ impl Panels {
         contacts_list.add_css_class("navigation-sidebar");
         let contacts_box = gtk::Box::new(gtk::Orientation::Vertical, 0);
         contacts_box.append(&contacts_search);
+        let contacts_books = gtk::DropDown::builder()
+            .model(&gtk::StringList::new(&["All Contacts"]))
+            .tooltip_text("Address Book")
+            .factory(&super::contacts::short_names())
+            .css_classes(["panel-choice"])
+            .build();
+        contacts_box.append(&contacts_books);
         contacts_box.append(&scrolled(&contacts_list));
         let new_contact = icon_button("list-add-symbolic", "New Contact");
-        new_contact.set_action_name(Some("win.notice"));
-        new_contact
-            .set_action_target_value(Some(&"Editing contacts isn't available yet".to_variant()));
+        new_contact.set_action_name(Some("win.new-contact"));
+        let manage = icon_button("emblem-system-symbolic", "Address Books");
+        manage.set_action_name(Some("win.address-books"));
         let contacts = panel_page(
             "system-users-symbolic",
             &label("Contacts", &["heading"]),
-            &[new_contact.upcast()],
+            &[new_contact.upcast(), manage.upcast()],
             &contacts_box,
         );
 
@@ -272,6 +285,10 @@ impl Panels {
             contacts_search,
             contacts_list,
             contacts: RefCell::default(),
+            contacts_books,
+            contacts_books_quiet: Cell::new(false),
+            contact_books: RefCell::default(),
+            contacts_book: RefCell::default(),
             mini,
             calendar_actions,
             calendars: RefCell::default(),
@@ -326,10 +343,16 @@ impl Window {
                 .get(row.index() as usize)
                 .cloned();
             if let Some(contact) = contact {
-                w.compose(crate::compose::Draft::to(&address_line(&contact)));
+                w.contact_pressed(&contact);
             }
         });
 
+        let w = Rc::downgrade(self);
+        panels.contacts_books.connect_selected_notify(move |_| {
+            if let Some(w) = w.upgrade() {
+                w.book_chosen();
+            }
+        });
         panels.calendar_actions.append(&self.calendars_button());
         panels.full_actions.insert_child_after(
             &self.calendars_button(),
@@ -462,10 +485,9 @@ impl Window {
         }
     }
 
-    /// Opens the contacts at the side, showing `address`.
+    /// Shows the contact at `address`.
     pub fn show_contact(self: &Rc<Self>, address: &str) {
-        self.panels.contacts_search.set_text(address);
-        self.set_panel("contacts");
+        self.contact_card(address, "");
     }
 
     /// Searches the mail for messages with `address`, where the list or
@@ -514,68 +536,6 @@ impl Window {
     pub fn leave_full_calendar(&self) {
         let before = self.before_calendar.borrow().clone();
         self.views.set_visible_child_name(&before);
-    }
-
-    fn load_contacts(self: Rc<Self>) {
-        let query = self.panels.contacts_search.text().to_string();
-        glib::spawn_future_local(async move {
-            let result = self
-                .core
-                .call(
-                    "mail.suggestContacts",
-                    json!({ "query": query, "limit": 100, "directory": true }),
-                )
-                .await;
-            if self.panels.contacts_search.text() != query {
-                return;
-            }
-            let contacts = match result {
-                Ok(result) => result["contacts"].as_array().cloned().unwrap_or_default(),
-                Err(err) => {
-                    self.toasts.add_toast(adw::Toast::new(&err));
-                    return;
-                }
-            };
-            let list = &self.panels.contacts_list;
-            list.remove_all();
-            for contact in &contacts {
-                let addr = str_of(contact, "addr");
-                let name = str_of(contact, "name");
-                let shown = if name.is_empty() { addr.clone() } else { name };
-                let text = gtk::Box::new(gtk::Orientation::Vertical, 0);
-                text.set_valign(gtk::Align::Center);
-                text.append(&label(&shown, &[]));
-                text.append(&label(&addr, &["caption", "dim-label"]));
-                let row_box = gtk::Box::new(gtk::Orientation::Horizontal, 12);
-                row_box.append(&adw::Avatar::new(32, Some(&shown), true));
-                row_box.append(&text);
-                let row = gtk::ListBoxRow::builder()
-                    .child(&row_box)
-                    .tooltip_text(format!("Write to {shown}"))
-                    .build();
-                list.append(&row);
-            }
-            if contacts.is_empty() {
-                let none = label(
-                    if query.is_empty() {
-                        "No contacts yet"
-                    } else {
-                        "No matches"
-                    },
-                    &["dim-label"],
-                );
-                none.set_xalign(0.5);
-                none.set_margin_top(24);
-                list.append(
-                    &gtk::ListBoxRow::builder()
-                        .child(&none)
-                        .activatable(false)
-                        .selectable(false)
-                        .build(),
-                );
-            }
-            *self.panels.contacts.borrow_mut() = contacts;
-        });
     }
 
     /// Everything on the calendar from `from` up to `to`, tasks due included.
@@ -1244,7 +1204,7 @@ fn icon_button(icon: &str, tooltip: &str) -> gtk::Button {
 }
 
 /// "Name <addr>" for the To field.
-fn address_line(contact: &Value) -> String {
+pub fn address_line(contact: &Value) -> String {
     crate::compose::named_address(&str_of(contact, "name"), &str_of(contact, "addr"))
 }
 
