@@ -18,6 +18,7 @@ mod assistants;
 mod attachments;
 mod backup;
 mod board;
+mod boards;
 mod browser_sign_in;
 mod calendar_accounts;
 mod calendars;
@@ -277,10 +278,10 @@ struct Window {
     side: adw::OverlaySplitView,
     panels: panels::Panels,
     panel_action: gio::SimpleAction,
-    /// The view the full calendar took the place of, and its row in the
-    /// strip.
+    /// The unread mail the strip shows, by account.
+    unreads: RefCell<Value>,
+    /// The view the full calendar took the place of.
     before_calendar: RefCell<String>,
-    before_calendar_row: Cell<i32>,
     calendar_button: gtk::ToggleButton,
     /// Thread list loads started, and the latest one shown: a load that
     /// comes back after a later one was shown has older mail.
@@ -300,8 +301,6 @@ struct Window {
 
 /// Rows of the icon strip before the account avatars.
 const RAIL_MAIL: i32 = 0;
-const RAIL_BOARD: i32 = 1;
-const RAIL_FIXED: usize = 2;
 
 /// More folders than this, and the switcher offers a filter.
 const FOLDER_FILTER_FROM: usize = 8;
@@ -824,7 +823,7 @@ impl Window {
             panels,
             panel_action,
             before_calendar: RefCell::new("mail".into()),
-            before_calendar_row: Cell::new(RAIL_MAIL),
+            unreads: RefCell::new(Value::Null),
             calendar_button: calendar.clone(),
             loads_started: Cell::new(0),
             fetch_started: Cell::new(0),
@@ -969,14 +968,18 @@ impl Window {
         let w = this.clone();
         this.mailboxes.connect_row_activated(move |_, row| {
             let mailbox = match row.index() {
-                RAIL_BOARD => {
-                    w.show_board(true);
-                    return;
-                }
                 RAIL_MAIL => Mailbox::Unified,
                 index => {
+                    // The boards, then the accounts.
+                    let at = index as usize - 1;
+                    let board = w.board.boards.borrow().get(at).cloned();
+                    if let Some(board) = board {
+                        w.show_board_of(&str_of(&board, "id"));
+                        return;
+                    }
+                    let at = at - w.board.boards.borrow().len();
                     let accounts = w.accounts.borrow();
-                    let Some(account) = accounts.get(index as usize - RAIL_FIXED) else {
+                    let Some(account) = accounts.get(at) else {
                         return;
                     };
                     Mailbox::Account {
@@ -1192,6 +1195,14 @@ impl Window {
         self.render_mailboxes(&Value::Null);
         self.select_shown_mailbox();
         self.clone().load_badges();
+        // An account it had columns of may be gone, or a board come.
+        if self.on_board() {
+            if self.board.boards.borrow().is_empty() {
+                self.show_board(false);
+            } else {
+                self.open_board();
+            }
+        }
         // Show what is stored right away, then fetch what is new.
         self.clone().load_threads(Load::Show);
         self.load_threads(Load::Fetch);
@@ -1213,6 +1224,7 @@ impl Window {
         }
         self.read_pictures_pref().await;
         self.read_lock_pref().await;
+        self.read_boards().await;
         self.rename_shown();
         let changed = self.accounts_changed.borrow().clone();
         if let Some(changed) = changed {
@@ -1236,15 +1248,20 @@ impl Window {
         if self.on_calendar() {
             return;
         }
+        let boards = self.board.boards.borrow();
+        let shown = self.board.shown.borrow();
         let index = match &*self.mailbox.borrow() {
-            _ if self.on_board() => RAIL_BOARD,
+            _ if self.on_board() => boards
+                .iter()
+                .position(|board| str_of(board, "id") == *shown)
+                .map_or(RAIL_MAIL, |at| at as i32 + 1),
             Mailbox::Unified => RAIL_MAIL,
             Mailbox::Account { id, .. } => self
                 .accounts
                 .borrow()
                 .iter()
                 .position(|account| str_of(account, "id") == *id)
-                .map_or(RAIL_MAIL, |at| (at + RAIL_FIXED) as i32),
+                .map_or(RAIL_MAIL, |at| (at + 1 + boards.len()) as i32),
         };
         self.mailboxes
             .select_row(self.mailboxes.row_at_index(index).as_ref());
@@ -1308,11 +1325,7 @@ impl Window {
     /// `unreads` holds each account's unread count in its inbox, as
     /// `messages.unifiedRecent` reports it.
     fn render_mailboxes(&self, unreads: &Value) {
-        let selected = self
-            .mailboxes
-            .selected_row()
-            .map(|row| row.index())
-            .unwrap_or(0);
+        self.unreads.replace(unreads.clone());
         let focused = self
             .mailboxes
             .focus_child()
@@ -1332,10 +1345,24 @@ impl Window {
         inbox_icon.set_pixel_size(20);
         self.mailboxes
             .append(&mailbox_row(&inbox_icon, "Unified inbox", unread_in(None)));
-        let board_icon = gtk::Image::from_icon_name("view-dual-symbolic");
-        board_icon.set_pixel_size(20);
-        self.mailboxes
-            .append(&mailbox_row(&board_icon, "Kanban board", 0));
+        for board in self.board.boards.borrow().iter() {
+            let icon: gtk::Widget = match self.board_picture(board) {
+                Some(picture) => {
+                    let avatar = adw::Avatar::new(36, None, false);
+                    avatar.set_custom_image(Some(&picture));
+                    avatar.upcast()
+                }
+                None => {
+                    let icon = gtk::Image::from_icon_name("view-dual-symbolic");
+                    icon.set_pixel_size(20);
+                    icon.upcast()
+                }
+            };
+            let counted = self.board.unreads.borrow();
+            let unread = counted.get(&str_of(board, "id")).copied().unwrap_or(0);
+            self.mailboxes
+                .append(&mailbox_row(&icon, &str_of(board, "name"), unread));
+        }
         for account in self.accounts.borrow().iter() {
             let name = str_of(account, "display_name");
             let avatar = self.account_avatar(account, 36);
@@ -1345,14 +1372,16 @@ impl Window {
                 unread_in(Some(&str_of(account, "id"))),
             ));
         }
-        // While the calendar is open, no mailbox is the chosen one.
-        if !self.on_calendar() {
-            self.mailboxes
-                .select_row(self.mailboxes.row_at_index(selected).as_ref());
-        }
+        self.select_shown_mailbox();
         if let Some(row) = focused.and_then(|index| self.mailboxes.row_at_index(index)) {
             row.grab_focus();
         }
+    }
+
+    /// Draw the strip again with the counts it has.
+    fn redraw_strip(&self) {
+        let unreads = self.unreads.borrow().clone();
+        self.render_mailboxes(&unreads);
     }
 
     /// Fill the middle pane.
@@ -1680,7 +1709,7 @@ impl Window {
         });
         // The folder on screen may not be an inbox.
         if self.on_board() {
-            self.clone().load_board();
+            self.clone().fetch_board();
         } else {
             self.clone().load_threads(Load::Fetch);
         }
@@ -2148,6 +2177,8 @@ impl Window {
     /// Switch between the mail view and the board. The tabbed reading pane
     /// moves along, so open tabs and drafts follow.
     fn show_board(self: &Rc<Self>, board: bool) {
+        // The user may have deleted every board.
+        let board = board && !self.board.boards.borrow().is_empty();
         let in_board = self.board.reader_slot.child().is_some();
         if board && !in_board {
             self.reader_page.set_child(None::<&gtk::Widget>);
@@ -2161,7 +2192,11 @@ impl Window {
             self.views.set_visible_child_name("board");
             self.open_board();
         } else if !board {
+            let left = self.on_board();
             self.views.set_visible_child_name("mail");
+            if left {
+                self.watch_columns();
+            }
         }
     }
 
@@ -2224,6 +2259,7 @@ impl Window {
         self.window.add_action(&self.panel_action);
         self.wire_task_lists();
         self.action("add-feed", |w| w.add_feed());
+        self.action("new-board", |w| w.new_board());
         self.action("open-eml", |w| w.pick_eml());
 
         let w = self.clone();
@@ -2376,18 +2412,9 @@ impl Window {
         let calendar = self.on_calendar();
         self.calendar_button.set_active(calendar);
         if calendar {
-            if let Some(row) = self.mailboxes.selected_row() {
-                self.before_calendar_row.set(row.index());
-            }
             self.mailboxes.unselect_all();
-        } else if self.mailboxes.selected_row().is_none() {
-            let row = if self.on_board() {
-                RAIL_BOARD
-            } else {
-                self.before_calendar_row.get()
-            };
-            self.mailboxes
-                .select_row(self.mailboxes.row_at_index(row).as_ref());
+        } else {
+            self.select_shown_mailbox();
         }
     }
 
@@ -2484,10 +2511,11 @@ impl Window {
     }
 
     /// Show counts asked for as `seq`, unless later ones are already shown.
-    fn show_badges(&self, seq: u64, unreads: &Value) {
+    fn show_badges(self: &Rc<Self>, seq: u64, unreads: &Value) {
         if seq > self.badges_shown.get() {
             self.badges_shown.set(seq);
             self.render_mailboxes(unreads);
+            self.count_boards();
         }
     }
 
@@ -2986,10 +3014,7 @@ fn main_menu() -> gio::Menu {
     use panels::notice_item;
     let add = gio::Menu::new();
     add.append(Some("Add Account…"), Some("win.add-account"));
-    add.append_item(&notice_item(
-        "New Board…",
-        "New boards aren't available yet",
-    ));
+    add.append(Some("New Board…"), Some("win.new-board"));
     add.append(Some("Open Message File…"), Some("win.open-eml"));
     add.append(Some("Sync Mailboxes"), Some("win.sync"));
     let app = gio::Menu::new();

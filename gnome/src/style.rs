@@ -213,6 +213,15 @@ entry.with-options {
 .kanban-column.dragging {
   opacity: 0.4;
 }
+.kanban-column:drop(active) {
+  box-shadow: none;
+}
+.kanban-column.drop-here {
+  box-shadow: inset 0 0 0 2px var(--accent-bg-color);
+}
+.kanban-list > row.dragging {
+  opacity: 0.4;
+}
 .kanban-column.drop-before {
   box-shadow: inset 3px 0 0 var(--accent-bg-color);
 }

@@ -327,6 +327,7 @@ impl Window {
             let params = json!({ "account": account, "folder": wire, "name": name });
             match w.core.call("folders.rename", params).await {
                 Ok(result) => {
+                    w.follow_renames(&account, &result["renamed"]);
                     let shown = match &*w.folder.borrow() {
                         Shown::Own { name, .. } => Some(name.clone()),
                         _ => None,
@@ -388,6 +389,7 @@ impl Window {
             let params = json!({ "account": account, "folder": wire });
             match w.core.call("folders.delete", params).await {
                 Ok(result) => {
+                    w.follow_removals(&account, &result["removed"]);
                     let gone = |name: &str| {
                         result["removed"]
                             .as_array()

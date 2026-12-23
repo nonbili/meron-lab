@@ -1,0 +1,998 @@
+//! The user's kanban boards, as Meron's settings keep them: which there are,
+//! what each shows and looks like, and what dropping a card on a column does.
+
+use super::{FOLDERS, Folder, Window, ask, folders, is_feeds, str_of};
+use adw::prelude::*;
+use gtk::glib;
+use serde_json::{Map, Value, json};
+use std::collections::BTreeSet;
+use std::rc::Rc;
+
+const BOARDS: &str = "kanban_boards";
+const COLUMN_WIDTH: &str = "kanban_column_width";
+const LOCK_SCROLL: &str = "kanban_lock_scroll";
+const MINIMIZED: &str = "kanban_minimized_columns";
+
+/// What a board is called until it is named.
+const NAME: &str = "Kanban board";
+
+/// The account of a column that spans every account.
+const UNIFIED: &str = "unified";
+
+/// Which threads a column shows, as the setting keeps it: a folder of an
+/// account, or a role's folder in every account.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ColumnSpec {
+    pub account: String,
+    pub folder: String,
+    /// A saved search: the column shows what it finds, and is named after it.
+    pub query: Option<String>,
+}
+
+/// A saved search on one line, as a column's key takes no line breaks.
+pub fn one_line(query: &str) -> String {
+    query.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+impl ColumnSpec {
+    pub fn new(account: &str, folder: &str) -> ColumnSpec {
+        ColumnSpec {
+            account: account.to_string(),
+            folder: folder.to_string(),
+            query: None,
+        }
+    }
+
+    pub fn everywhere(role: &str) -> ColumnSpec {
+        ColumnSpec::new(UNIFIED, role)
+    }
+
+    fn read(column: &Value) -> Option<ColumnSpec> {
+        let (account, folder) = (str_of(column, "accountId"), str_of(column, "folderId"));
+        let query = one_line(&str_of(column, "query"));
+        (!account.is_empty() && !folder.is_empty()).then(|| ColumnSpec {
+            account,
+            folder,
+            query: (!query.is_empty()).then_some(query),
+        })
+    }
+
+    fn value(&self) -> Value {
+        let mut value = json!({ "accountId": self.account, "folderId": self.folder });
+        if let Some(query) = &self.query {
+            value["query"] = json!(query);
+        }
+        value
+    }
+
+    /// What tells it from the board's other columns, as Meron's settings
+    /// name it.
+    fn key(&self) -> String {
+        let query = self.query.as_ref().map(|query| format!("\n{query}"));
+        format!(
+            "{}\n{}{}",
+            self.account,
+            self.folder,
+            query.unwrap_or_default()
+        )
+    }
+
+    pub fn unified(&self) -> bool {
+        self.account == UNIFIED
+    }
+
+    /// The folder every account has that a unified column shows.
+    pub fn role(&self) -> Option<&'static Folder> {
+        let role = self.folder.to_lowercase();
+        self.unified()
+            .then(|| FOLDERS.iter().find(|folder| folder.role == role))?
+    }
+
+    pub fn starred(&self) -> bool {
+        self.unified() && self.folder.eq_ignore_ascii_case("starred")
+    }
+
+    pub fn inbox(&self) -> bool {
+        self.folder.eq_ignore_ascii_case("inbox")
+    }
+
+    /// The tag it lists, when its saved search is just that.
+    fn tag(&self) -> Option<String> {
+        if self.starred() {
+            return None;
+        }
+        let tag = self.query.as_deref()?.strip_prefix("tag:")?;
+        let plain = !tag.is_empty() && !tag.contains(|c: char| c.is_whitespace() || c == '"');
+        plain.then(|| tag.to_lowercase())
+    }
+}
+
+/// The columns of a stored board.
+pub fn columns(board: &Value) -> Vec<ColumnSpec> {
+    board["columns"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(ColumnSpec::read)
+        .collect()
+}
+
+fn set_columns(board: &mut Value, columns: &[ColumnSpec]) {
+    board["columns"] = columns.iter().map(ColumnSpec::value).collect();
+}
+
+/// The boards as stored, without what can't be shown. None when nothing was
+/// stored; an empty list means the user deleted them all.
+fn known(stored: &Value) -> Option<Vec<Value>> {
+    let mut seen = BTreeSet::new();
+    let boards = stored.as_array()?.iter().filter_map(|board| {
+        let id = str_of(board, "id");
+        if id.is_empty() || !seen.insert(id) {
+            return None;
+        }
+        let mut board = board.clone();
+        let name = str_of(&board, "name");
+        let name = name.trim();
+        board["name"] = json!(if name.is_empty() { NAME } else { name });
+        let mut kept: Vec<ColumnSpec> = Vec::new();
+        for column in columns(&board) {
+            if !kept.contains(&column) {
+                kept.push(column);
+            }
+        }
+        set_columns(&mut board, &kept);
+        Some(board)
+    });
+    Some(boards.collect())
+}
+
+fn new_board(name: &str, columns: &[ColumnSpec]) -> Value {
+    let mut board = json!({ "id": format!("kb-{}", glib::uuid_string_random()), "name": name });
+    set_columns(&mut board, columns);
+    board
+}
+
+/// `folder` after the renames, given as `[old, new]` pairs.
+fn renamed<'a>(renames: &'a Value, folder: &str) -> Option<&'a str> {
+    let pairs = renames.as_array()?;
+    pairs.iter().find(|pair| pair[0].as_str() == Some(folder))?[1].as_str()
+}
+
+fn same_folder(one: &str, other: &str) -> bool {
+    one == other || (one.eq_ignore_ascii_case("inbox") && other.eq_ignore_ascii_case("inbox"))
+}
+
+/// The card being dropped: where its conversation really is.
+#[derive(Clone, Debug, Default)]
+pub struct Card {
+    pub thread: String,
+    pub account: String,
+    pub folder: String,
+    pub role: String,
+}
+
+impl Card {
+    /// None for what can't be carried: all of an account's feeds as one.
+    pub fn of(thread: &Value) -> Option<Card> {
+        (thread["all_feeds"] != true).then(|| Card {
+            thread: str_of(thread, "thread_id"),
+            account: str_of(thread, "account_id"),
+            folder: str_of(thread, "folder_id"),
+            role: str_of(thread, "folder_role"),
+        })
+    }
+}
+
+/// What dropping a card on a column does.
+#[derive(Debug, PartialEq)]
+pub enum Dropped {
+    /// The conversation moves, losing the tag of the column it leaves.
+    Move {
+        untag: Option<String>,
+    },
+    Copy,
+    /// The mail stays where it is: a column of a tag is a state, not a place.
+    Tag {
+        add: Option<String>,
+        remove: Option<String>,
+    },
+    Nothing,
+    Refused(&'static str),
+}
+
+const NO_SEARCH: &str = "This column only shows what its search finds. Drop on a folder's column";
+
+/// As Meron decides it. `copy` is a drag with Ctrl held; feeds have no
+/// copies, so theirs moves all the same.
+pub fn dropped(
+    source: &ColumnSpec,
+    target: &ColumnSpec,
+    card: &Card,
+    accounts: &[Value],
+    copy: bool,
+) -> Dropped {
+    if source == target {
+        return Dropped::Nothing;
+    }
+    let account = |id: &str| accounts.iter().find(|account| str_of(account, "id") == id);
+    let feeds = |id: &str| account(id).is_some_and(is_feeds);
+    let there = target.account == card.account && same_folder(&target.folder, &card.folder);
+    let source_tag = source.tag();
+    if let Some(tag) = target.tag() {
+        if source_tag.as_ref() == Some(&tag) {
+            return Dropped::Nothing;
+        }
+        if feeds(&card.account) {
+            return Dropped::Refused("Feeds can only move to another feed account");
+        }
+        // Where the column would never list it: a tag search skips mail
+        // thrown away.
+        let listed = if target.unified() {
+            account(&card.account).is_none_or(|account| account["included_in_unified"] != false)
+        } else {
+            target.account == card.account
+        };
+        if !listed || card.role == "trash" || card.role == "junk" {
+            return Dropped::Refused(NO_SEARCH);
+        }
+        return Dropped::Tag {
+            add: Some(tag),
+            remove: source_tag.filter(|_| !copy),
+        };
+    }
+    if target.unified() {
+        return Dropped::Refused("This column spans every account. Drop on one account's column");
+    }
+    if target.query.is_some() {
+        return Dropped::Refused(NO_SEARCH);
+    }
+    if there {
+        return match source_tag {
+            Some(tag) if !copy => Dropped::Tag {
+                add: None,
+                remove: Some(tag),
+            },
+            _ => Dropped::Nothing,
+        };
+    }
+    match (feeds(&card.account), feeds(&target.account)) {
+        (true, false) => Dropped::Refused("Feeds can only move to another feed account"),
+        (false, true) => Dropped::Refused("Mail can't move to a feed account"),
+        (false, false) if copy => Dropped::Copy,
+        _ => Dropped::Move { untag: source_tag },
+    }
+}
+
+/// The unread mail in the folders a board's columns show, each folder counted
+/// once. `listed` gives an account's folders; `unified` are the accounts the
+/// unified columns span.
+fn unread_on<'a>(
+    board: &Value,
+    unified: &[String],
+    listed: impl Fn(&str) -> Option<&'a Vec<Value>>,
+) -> u64 {
+    let mut counted: BTreeSet<(String, String)> = BTreeSet::new();
+    for column in columns(board) {
+        if column.query.is_some() || column.starred() {
+            continue;
+        }
+        if let Some(role) = column.role() {
+            for id in unified {
+                let name = listed(id).and_then(|listed| folders::for_role(listed, role.role));
+                counted.extend(name.map(|name| (id.clone(), name)));
+            }
+        } else {
+            let name = if column.inbox() {
+                "INBOX".to_string()
+            } else {
+                column.folder
+            };
+            counted.insert((column.account, name));
+        }
+    }
+    let unread = |(id, name): &(String, String)| {
+        listed(id)?
+            .iter()
+            .find(|folder| same_folder(&str_of(folder, "name"), name))?["unread"]
+            .as_u64()
+    };
+    counted.iter().filter_map(unread).sum()
+}
+
+impl Window {
+    /// Read the boards and how they are laid out, as another of the user's
+    /// devices may have changed them.
+    pub async fn read_boards(self: &Rc<Self>) {
+        let saves = self.board.saves.get();
+        let wanted = json!({ "keys": [BOARDS, COLUMN_WIDTH, LOCK_SCROLL, MINIMIZED] });
+        let prefs = match self.core.call("app.prefsGet", wanted).await {
+            Ok(prefs) => prefs["prefs"].clone(),
+            Err(err) => return eprintln!("meron-gnome: boards: {err}"),
+        };
+        // Changed here meanwhile: what was read is older.
+        if self.board.saves.get() != saves {
+            return;
+        }
+        match known(&prefs[BOARDS]) {
+            Some(boards) => {
+                self.board.stored.set(true);
+                self.board.boards.replace(boards);
+            }
+            None if !self.board.stored.get() => self.start_board(),
+            None => {}
+        }
+        if let Some(width) = prefs[COLUMN_WIDTH].as_f64() {
+            self.show_column_width(width as i32);
+        }
+        self.show_lock_scroll(prefs[LOCK_SCROLL] == true);
+        self.board
+            .minimized
+            .replace(prefs[MINIMIZED].as_object().cloned().unwrap_or_default());
+    }
+
+    /// The board there is until the user changes it: the unified inbox, then
+    /// each account's.
+    fn start_board(&self) {
+        let mut shown = vec![ColumnSpec::everywhere("inbox")];
+        let accounts = self.accounts.borrow();
+        // Local folders have no inbox.
+        for account in accounts.iter().filter(|account| account["id"] != "local") {
+            let inbox = if is_feeds(account) { "inbox" } else { "INBOX" };
+            shown.push(ColumnSpec::new(&str_of(account, "id"), inbox));
+        }
+        let mut boards = self.board.boards.borrow_mut();
+        if boards.is_empty() {
+            boards.push(new_board(NAME, &shown));
+        } else {
+            set_columns(&mut boards[0], &shown);
+        }
+    }
+
+    fn save_boards(self: &Rc<Self>) {
+        self.board.stored.set(true);
+        let boards = json!(*self.board.boards.borrow());
+        self.save_board_pref(BOARDS, boards);
+    }
+
+    fn save_board_pref(self: &Rc<Self>, key: &'static str, value: Value) {
+        self.board.saves.set(self.board.saves.get() + 1);
+        let w = self.clone();
+        glib::spawn_future_local(async move { w.set_pref(key, value).await });
+    }
+
+    pub fn save_column_width(self: &Rc<Self>, width: i32) {
+        self.save_board_pref(COLUMN_WIDTH, json!(width));
+    }
+
+    pub fn save_lock_scroll(self: &Rc<Self>, on: bool) {
+        self.save_board_pref(LOCK_SCROLL, json!(on));
+    }
+
+    fn minimized_key(&self, column: &ColumnSpec) -> String {
+        format!("{}\n{}", self.board.shown.borrow(), column.key())
+    }
+
+    pub fn is_minimized(&self, column: &ColumnSpec) -> bool {
+        self.board
+            .minimized
+            .borrow()
+            .get(&self.minimized_key(column))
+            == Some(&Value::Bool(true))
+    }
+
+    pub fn save_minimized(self: &Rc<Self>, column: &ColumnSpec, on: bool) {
+        let key = self.minimized_key(column);
+        let all: Map<String, Value> = {
+            let mut all = self.board.minimized.borrow_mut();
+            if on {
+                all.insert(key, json!(true));
+            } else {
+                all.remove(&key);
+            }
+            all.clone()
+        };
+        self.save_board_pref(MINIMIZED, Value::Object(all));
+    }
+
+    pub fn board_of(&self, id: &str) -> Option<Value> {
+        let boards = self.board.boards.borrow();
+        boards
+            .iter()
+            .find(|board| str_of(board, "id") == id)
+            .cloned()
+    }
+
+    /// The board on screen, or the one the board view would show.
+    pub fn shown_board(&self) -> Option<Value> {
+        let shown = self.board_of(&self.board.shown.borrow());
+        shown.or_else(|| self.board.boards.borrow().first().cloned())
+    }
+
+    /// Change a board, keep it, and show it so in the strip.
+    fn change_board(self: &Rc<Self>, id: &str, change: impl FnOnce(&mut Value)) {
+        {
+            let mut boards = self.board.boards.borrow_mut();
+            let Some(board) = boards.iter_mut().find(|board| str_of(board, "id") == id) else {
+                return;
+            };
+            change(board);
+        }
+        self.save_boards();
+        self.redraw_strip();
+    }
+
+    /// Change which columns the board on screen has, and in what order.
+    pub fn change_columns(self: &Rc<Self>, change: impl FnOnce(&mut Vec<ColumnSpec>)) {
+        let id = self.board.shown.borrow().clone();
+        self.change_board(&id, |board| {
+            let mut now = columns(board);
+            change(&mut now);
+            set_columns(board, &now);
+        });
+    }
+
+    /// Ask for a name, and start a board with the unified inbox.
+    pub fn new_board(self: &Rc<Self>) {
+        let w = self.clone();
+        glib::spawn_future_local(async move {
+            let Some(name) = ask::text(&w.window, "New Board", "", "Name", NAME, "Create").await
+            else {
+                return;
+            };
+            let board = new_board(&name, &[ColumnSpec::everywhere("inbox")]);
+            let id = str_of(&board, "id");
+            w.board.boards.borrow_mut().push(board);
+            w.save_boards();
+            w.show_board_of(&id);
+            w.redraw_strip();
+        });
+    }
+
+    /// Show a board, in place of whatever the window shows.
+    pub fn show_board_of(self: &Rc<Self>, id: &str) {
+        let other = *self.board.shown.borrow() != id;
+        self.board.shown.replace(id.to_string());
+        let open = self.on_board();
+        self.show_board(true);
+        if open && other {
+            self.open_board();
+        }
+        self.select_shown_mailbox();
+    }
+
+    fn delete_board(self: &Rc<Self>, id: &str) {
+        let shown = self.on_board() && *self.board.shown.borrow() == id;
+        let next = {
+            let mut boards = self.board.boards.borrow_mut();
+            let Some(at) = boards.iter().position(|board| str_of(board, "id") == id) else {
+                return;
+            };
+            boards.remove(at);
+            boards
+                .get(at.saturating_sub(1))
+                .map(|board| str_of(board, "id"))
+        };
+        self.save_boards();
+        if shown {
+            match next {
+                Some(next) => self.show_board_of(&next),
+                None => self.show_board(false),
+            }
+        }
+        self.redraw_strip();
+    }
+
+    fn move_board(self: &Rc<Self>, id: &str, step: i32) {
+        {
+            let mut boards = self.board.boards.borrow_mut();
+            let Some(at) = boards.iter().position(|board| str_of(board, "id") == id) else {
+                return;
+            };
+            let to = at as i32 + step;
+            if to < 0 || to as usize >= boards.len() {
+                return;
+            }
+            boards.swap(at, to as usize);
+        }
+        self.save_boards();
+        self.redraw_strip();
+    }
+
+    /// Columns of folders that were renamed show them under their new names.
+    pub fn follow_renames(self: &Rc<Self>, account: &str, renames: &Value) {
+        self.change_folders_shown(account, |folder| {
+            Some(renamed(renames, folder).unwrap_or(folder).to_string())
+        });
+    }
+
+    /// Columns of folders that were deleted go.
+    pub fn follow_removals(self: &Rc<Self>, account: &str, removed: &Value) {
+        let gone = |folder: &str| {
+            let removed = removed.as_array();
+            removed.is_some_and(|all| all.iter().any(|one| one.as_str() == Some(folder)))
+        };
+        self.change_folders_shown(account, |folder| {
+            (!gone(folder)).then(|| folder.to_string())
+        });
+    }
+
+    fn change_folders_shown(self: &Rc<Self>, account: &str, now: impl Fn(&str) -> Option<String>) {
+        let mut changed = false;
+        for board in self.board.boards.borrow_mut().iter_mut() {
+            let old = columns(board);
+            let mut new: Vec<ColumnSpec> = Vec::new();
+            for mut column in old.iter().cloned() {
+                if column.account == account {
+                    match now(&column.folder) {
+                        Some(folder) => column.folder = folder,
+                        None => continue,
+                    }
+                }
+                if !new.contains(&column) {
+                    new.push(column);
+                }
+            }
+            if new != old {
+                set_columns(board, &new);
+                changed = true;
+            }
+        }
+        if changed {
+            self.save_boards();
+            if self.on_board() {
+                self.open_board();
+            }
+        }
+    }
+
+    /// Count again the unread mail for the boards that show it.
+    pub fn count_boards(self: &Rc<Self>) {
+        let counting = |board: &Value| board["showUnreadBadge"] == true;
+        let counted: Vec<Value> = {
+            let boards = self.board.boards.borrow();
+            boards
+                .iter()
+                .filter(|board| counting(board))
+                .cloned()
+                .collect()
+        };
+        let before = self.board.unreads.borrow().clone();
+        if counted.is_empty() && before.is_empty() {
+            return;
+        }
+        let w = self.clone();
+        glib::spawn_future_local(async move {
+            let unified: Vec<String> = {
+                let accounts = w.accounts.borrow();
+                let spanned = accounts
+                    .iter()
+                    .filter(|account| account["included_in_unified"] != false);
+                spanned.map(|account| str_of(account, "id")).collect()
+            };
+            if !counted.is_empty() {
+                w.list_folders().await;
+            }
+            let now = {
+                let listed = w.board.listed.borrow();
+                counted
+                    .iter()
+                    .map(|board| {
+                        let unread = unread_on(board, &unified, |id| listed.get(id));
+                        (str_of(board, "id"), unread)
+                    })
+                    .collect()
+            };
+            if now != before {
+                w.board.unreads.replace(now);
+                w.redraw_strip();
+            }
+        });
+    }
+
+    /// Read every account's folders, as stored, for the columns' names, the
+    /// choice of columns and the boards' counts.
+    pub async fn list_folders(self: &Rc<Self>) {
+        let ids: Vec<String> = {
+            let accounts = self.accounts.borrow();
+            accounts
+                .iter()
+                .map(|account| str_of(account, "id"))
+                .collect()
+        };
+        let mut all = std::collections::BTreeMap::new();
+        for id in ids {
+            let params = json!({ "account": id, "refresh": false });
+            if let Ok(listed) = self.core.call("folders.list", params).await {
+                let listed = listed["folders"].as_array().cloned().unwrap_or_default();
+                all.insert(id, listed);
+            }
+        }
+        self.board.listed.replace(all);
+    }
+
+    /// A board's picture, or None for the plain tile.
+    pub fn board_picture(&self, board: &Value) -> Option<gtk::gdk::Texture> {
+        self.kept_picture(&str_of(board, "avatarUrl"))
+    }
+
+    /// How the board looks, its name and place, and deleting it.
+    pub fn board_settings(self: &Rc<Self>) {
+        let Some(board) = self.shown_board() else {
+            return;
+        };
+        let id = str_of(&board, "id");
+        let dialog = adw::PreferencesDialog::builder()
+            .title("Board Settings")
+            .search_enabled(false)
+            .content_width(480)
+            .build();
+        let group = adw::PreferencesGroup::new();
+
+        let name = adw::EntryRow::builder()
+            .title("Name")
+            .text(str_of(&board, "name"))
+            .show_apply_button(true)
+            .build();
+        let (w, of) = (Rc::downgrade(self), id.clone());
+        name.connect_apply(move |row| {
+            let Some(w) = w.upgrade() else { return };
+            let typed = row.text().trim().to_string();
+            if typed.is_empty() {
+                // A board has a name: it keeps the one it had.
+                if let Some(board) = w.board_of(&of) {
+                    row.set_text(&str_of(&board, "name"));
+                }
+                return;
+            }
+            w.change_board(&of, |board| board["name"] = json!(typed));
+            w.show_board_look();
+        });
+        group.add(&name);
+
+        // Kept at once, so whoever asks hears it took.
+        let look = |key: &'static str| {
+            let (w, id) = (Rc::downgrade(self), id.clone());
+            move |value: Value| {
+                if let Some(w) = w.upgrade() {
+                    w.change_board(&id, |board| {
+                        if let Some(board) = board.as_object_mut() {
+                            if value.is_null() || value == "" || value == false {
+                                board.remove(key);
+                            } else {
+                                board.insert(key.to_string(), value);
+                            }
+                        }
+                    });
+                    w.show_board_look();
+                }
+            }
+        };
+        let avatar = adw::Avatar::new(40, None, false);
+        avatar.set_icon_name(Some("view-dual-symbolic"));
+        avatar.set_custom_image(self.board_picture(&board).as_ref());
+        let set = look("avatarUrl");
+        group.add(&self.picture_choice(&id, &avatar, move |url| {
+            set(json!(url));
+            async { true }
+        }));
+        let set = look("wallpaper");
+        group.add(
+            &self.wallpaper_choice("Background", &id, &board["wallpaper"], move |chosen| {
+                set(chosen);
+                async { true }
+            }),
+        );
+        let badge = adw::SwitchRow::builder()
+            .title("Show Unread Count")
+            .subtitle("On the board's icon, for the folders it shows")
+            .active(board["showUnreadBadge"] == true)
+            .build();
+        let (set, w) = (look("showUnreadBadge"), Rc::downgrade(self));
+        badge.connect_active_notify(move |row| {
+            set(json!(row.is_active()));
+            if let Some(w) = w.upgrade() {
+                w.count_boards();
+            }
+        });
+        group.add(&badge);
+
+        let place = adw::ActionRow::builder()
+            .title("Place Among the Boards")
+            .build();
+        for (icon, tooltip, step) in [
+            ("go-up-symbolic", "Move Up", -1),
+            ("go-down-symbolic", "Move Down", 1),
+        ] {
+            let button = gtk::Button::builder()
+                .icon_name(icon)
+                .tooltip_text(tooltip)
+                .valign(gtk::Align::Center)
+                .css_classes(["flat"])
+                .build();
+            let (w, id) = (Rc::downgrade(self), id.clone());
+            button.connect_clicked(move |_| {
+                if let Some(w) = w.upgrade() {
+                    w.move_board(&id, step);
+                }
+            });
+            place.add_suffix(&button);
+        }
+        place.set_visible(self.board.boards.borrow().len() > 1);
+        group.add(&place);
+
+        let end = adw::PreferencesGroup::new();
+        let delete = adw::ButtonRow::builder().title("Delete Board…").build();
+        delete.add_css_class("destructive-action");
+        let (w, closing) = (Rc::downgrade(self), dialog.downgrade());
+        delete.connect_activated(move |_| {
+            let (Some(w), Some(dialog)) = (w.upgrade(), closing.upgrade()) else {
+                return;
+            };
+            let id = id.clone();
+            glib::spawn_future_local(async move {
+                let name = w.board_of(&id).map(|board| str_of(&board, "name"));
+                let title = format!("Delete {}?", name.unwrap_or_default());
+                let body = "Its columns go with it. No mail is deleted.";
+                if ask::confirm(&dialog, &title, body, "_Delete", true).await {
+                    dialog.close();
+                    w.delete_board(&id);
+                }
+            });
+        });
+        end.add(&delete);
+
+        let page = adw::PreferencesPage::new();
+        page.add(&group);
+        page.add(&end);
+        dialog.add(&page);
+        dialog.present(Some(&self.window));
+    }
+
+    /// Carry out what dropping a card on a column does, and say so.
+    pub async fn drop_card(
+        self: Rc<Self>,
+        card: Card,
+        to: ColumnSpec,
+        name: String,
+        what: Dropped,
+    ) {
+        let feeds = self
+            .account(&card.account)
+            .is_some_and(|account| is_feeds(&account));
+        let tags = |add: &Option<String>, remove: &Option<String>| {
+            json!({
+                "thread_id": card.thread,
+                "folder": card.folder,
+                "add": add.iter().collect::<Vec<_>>(),
+                "remove": remove.iter().collect::<Vec<_>>(),
+            })
+        };
+        let place = json!({
+            "thread_id": card.thread,
+            "target_account_id": to.account,
+            "target_folder_id": to.folder,
+        });
+        // Nothing found to move is told as an answer, not as an error.
+        let some = |result: Value, key: &str| match result[key].as_i64() {
+            Some(..=0) => Err("its messages weren't found".to_string()),
+            _ => Ok(()),
+        };
+        let done = match &what {
+            Dropped::Nothing | Dropped::Refused(_) => return,
+            Dropped::Tag { add, remove } => {
+                let result = self.core.call("mail.setTags", tags(add, remove)).await;
+                result.map(|_| String::new())
+            }
+            Dropped::Copy => match self.core.call("mail.copy", place).await {
+                Ok(result) => some(result, "copied").map(|()| format!("Copied to {name}")),
+                Err(err) => Err(err),
+            },
+            Dropped::Move { .. } if feeds => {
+                let folder = if to.inbox() { "" } else { &to.folder };
+                let params = json!({
+                    "thread_id": card.thread,
+                    "target_account_id": to.account,
+                    "folder": folder,
+                });
+                let result = self.core.call("rss.moveFeed", params).await;
+                result.map(|_| format!("Moved to {name}"))
+            }
+            Dropped::Move { untag } => {
+                // First, while the conversation still has this ID.
+                let untagged = match untag {
+                    Some(_) => self.core.call("mail.setTags", tags(&None, untag)).await,
+                    None => Ok(Value::Null),
+                };
+                let moved = match untagged {
+                    Ok(_) => match self.core.call("mail.move", place).await {
+                        Ok(result) => some(result, "moved"),
+                        Err(err) => Err(err),
+                    },
+                    Err(err) => Err(err),
+                };
+                if moved.is_err() && untag.is_some() {
+                    let _ = self.core.call("mail.setTags", tags(untag, &None)).await;
+                }
+                moved.map(|()| format!("Moved to {name}"))
+            }
+        };
+        match done {
+            Ok(text) => {
+                if matches!(what, Dropped::Move { .. }) {
+                    // It has another ID where it is now.
+                    self.close_tabs(|open| open == card.thread);
+                }
+                if !text.is_empty() {
+                    self.say(&text);
+                }
+            }
+            Err(err) => self.say(&format!("Couldn't drop it there: {err}")),
+        }
+        self.reload_quiet();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn boards_are_read_as_meron_stores_them() {
+        assert_eq!(known(&Value::Null), None);
+        assert_eq!(known(&json!([])), Some(vec![]));
+        let stored = json!([
+            { "id": "a", "name": " ", "columns": [
+                { "accountId": "unified", "folderId": "inbox" },
+                { "accountId": "unified", "folderId": "inbox" },
+                { "accountId": "", "folderId": "inbox" },
+                { "accountId": "x", "folderId": "INBOX", "query": "from:bob\n is:unread " },
+            ], "later": 1 },
+            { "id": "a", "name": "Again" },
+            { "name": "No ID" },
+        ]);
+        let boards = known(&stored).unwrap();
+        assert_eq!(boards.len(), 1);
+        assert_eq!(boards[0]["name"], NAME);
+        // What another version keeps in it stays.
+        assert_eq!(boards[0]["later"], 1);
+        let shown = columns(&boards[0]);
+        assert_eq!(shown.len(), 2);
+        assert_eq!(shown[1].query.as_deref(), Some("from:bob is:unread"));
+        assert_eq!(shown[1].key(), "x\nINBOX\nfrom:bob is:unread");
+    }
+
+    fn accounts() -> Vec<Value> {
+        vec![
+            json!({ "id": "a" }),
+            json!({ "id": "b", "included_in_unified": false }),
+            json!({ "id": "f", "provider": "rss" }),
+            json!({ "id": "g", "provider": "rss" }),
+        ]
+    }
+
+    fn tagged(account: &str, tag: &str) -> ColumnSpec {
+        let mut column = ColumnSpec::new(account, "inbox");
+        column.query = Some(format!("tag:{tag}"));
+        column
+    }
+
+    fn card(account: &str, folder: &str) -> Card {
+        Card {
+            account: account.into(),
+            folder: folder.into(),
+            ..Card::default()
+        }
+    }
+
+    #[test]
+    fn a_card_moves_or_is_copied_to_a_folder() {
+        let (all, accounts) = (ColumnSpec::everywhere("inbox"), accounts());
+        let to = |folder: &str, copy| {
+            let target = ColumnSpec::new("a", folder);
+            dropped(&all, &target, &card("a", "INBOX"), &accounts, copy)
+        };
+        assert_eq!(to("Work", false), Dropped::Move { untag: None });
+        assert_eq!(to("Work", true), Dropped::Copy);
+        // It is there already.
+        assert_eq!(to("inbox", false), Dropped::Nothing);
+    }
+
+    #[test]
+    fn a_card_is_refused_where_it_cant_go() {
+        let (source, accounts) = (ColumnSpec::new("a", "INBOX"), accounts());
+        let mail = card("a", "INBOX");
+        let refused = |target: &ColumnSpec, card: &Card| {
+            matches!(
+                dropped(&source, target, card, &accounts, false),
+                Dropped::Refused(_)
+            )
+        };
+        assert!(refused(&ColumnSpec::everywhere("archive"), &mail));
+        assert!(refused(&ColumnSpec::new("f", "inbox"), &mail));
+        assert!(refused(&ColumnSpec::new("a", "Work"), &card("f", "inbox")));
+        let mut search = ColumnSpec::new("a", "INBOX");
+        search.query = Some("from:bob".into());
+        assert!(refused(&search, &mail));
+        assert!(!refused(&ColumnSpec::new("g", "News"), &card("f", "inbox")));
+        // A tag column that would never list it.
+        assert!(refused(&tagged("unified", "x"), &card("b", "INBOX")));
+        let trashed = Card {
+            role: "trash".into(),
+            ..mail
+        };
+        assert!(refused(&tagged("a", "x"), &trashed));
+    }
+
+    #[test]
+    fn a_tag_column_changes_tags() {
+        let accounts = accounts();
+        let (todo, done) = (tagged("a", "Todo"), tagged("a", "done"));
+        let mail = card("a", "INBOX");
+        assert_eq!(
+            dropped(&todo, &done, &mail, &accounts, false),
+            Dropped::Tag {
+                add: Some("done".into()),
+                remove: Some("todo".into())
+            }
+        );
+        assert_eq!(
+            dropped(&todo, &done, &mail, &accounts, true),
+            Dropped::Tag {
+                add: Some("done".into()),
+                remove: None
+            }
+        );
+        // Dropped on its own folder, it only leaves the column.
+        assert_eq!(
+            dropped(
+                &todo,
+                &ColumnSpec::new("a", "INBOX"),
+                &mail,
+                &accounts,
+                false
+            ),
+            Dropped::Tag {
+                add: None,
+                remove: Some("todo".into())
+            }
+        );
+        assert_eq!(
+            dropped(
+                &todo,
+                &ColumnSpec::new("a", "Work"),
+                &mail,
+                &accounts,
+                false
+            ),
+            Dropped::Move {
+                untag: Some("todo".into())
+            }
+        );
+    }
+
+    #[test]
+    fn a_folder_on_a_board_twice_counts_once() {
+        let a = vec![
+            json!({ "name": "INBOX", "role": "inbox", "unread": 3 }),
+            json!({ "name": "Work", "role": "folder", "unread": 2 }),
+        ];
+        let b = vec![json!({ "name": "INBOX", "role": "inbox", "unread": 5 })];
+        let listed = |id: &str| match id {
+            "a" => Some(&a),
+            "b" => Some(&b),
+            _ => None,
+        };
+        let board = new_board(
+            "x",
+            &[
+                ColumnSpec::everywhere("inbox"),
+                ColumnSpec::new("a", "inbox"),
+                ColumnSpec::new("a", "Work"),
+                tagged("a", "x"),
+            ],
+        );
+        let unified = ["a".to_string(), "b".to_string()];
+        // The inbox has two spellings here, and one folder behind them.
+        assert_eq!(unread_on(&board, &unified, listed), 10);
+    }
+}

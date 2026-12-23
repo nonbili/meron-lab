@@ -73,12 +73,8 @@ impl Window {
     /// The account's picture, or its initials.
     pub fn account_avatar(&self, account: &Value, size: i32) -> adw::Avatar {
         let avatar = adw::Avatar::new(size, Some(&str_of(account, "display_name")), true);
-        let picture = str_of(account, "avatar_url");
-        let texture = picture
-            .strip_prefix("/media/")
-            .and_then(|key| self.core.profile.media_file(key))
-            .and_then(|file| gdk::Texture::from_filename(file).ok());
-        avatar.set_custom_image(texture.as_ref());
+        let picture = self.kept_picture(&str_of(account, "avatar_url"));
+        avatar.set_custom_image(picture.as_ref());
         avatar
     }
 
@@ -99,11 +95,41 @@ impl Window {
         Some(mark)
     }
 
+    /// The picture at an address Meron keeps its own pictures by.
+    pub fn kept_picture(&self, url: &str) -> Option<gdk::Texture> {
+        let file = self.core.profile.media_file(url.strip_prefix("/media/")?)?;
+        gdk::Texture::from_filename(file).ok()
+    }
+
     // feature: accounts.appearance
     pub fn picture_row(self: &Rc<Self>, account: &Value) -> adw::ActionRow {
+        let (w, id) = (Rc::downgrade(self), str_of(account, "id"));
+        self.picture_choice(
+            &str_of(account, "id"),
+            &self.account_avatar(account, 40),
+            move |url| {
+                let params = json!({ "account": id, "avatar_url": url });
+                let w = w.upgrade();
+                async move {
+                    match w {
+                        Some(w) => w.set_account("account.setAvatar", params).await,
+                        None => false,
+                    }
+                }
+            },
+        )
+    }
+
+    /// The picture something has, to choose another or take it away. `set`
+    /// takes its address, empty for none, and says whether it took.
+    pub fn picture_choice<F: Future<Output = bool> + 'static>(
+        self: &Rc<Self>,
+        id: &str,
+        avatar: &adw::Avatar,
+        set: impl Fn(String) -> F + 'static,
+    ) -> adw::ActionRow {
         let row = adw::ActionRow::builder().title("Picture").build();
-        let avatar = self.account_avatar(account, 40);
-        row.add_prefix(&avatar);
+        row.add_prefix(avatar);
         let choose = gtk::Button::builder()
             .label("Choose…")
             .valign(gtk::Align::Center)
@@ -113,26 +139,24 @@ impl Window {
             .tooltip_text("Remove Picture")
             .valign(gtk::Align::Center)
             .css_classes(["flat"])
-            .visible(!str_of(account, "avatar_url").is_empty())
+            .visible(avatar.custom_image().is_some())
             .build();
         row.add_suffix(&remove);
         row.add_suffix(&choose);
         let set = {
-            let (w, id) = (Rc::downgrade(self), str_of(account, "id"));
+            let w = Rc::downgrade(self);
             let (avatar, remove) = (avatar.downgrade(), remove.downgrade());
             Rc::new(move |url: String| {
-                let Some(w) = w.upgrade() else { return };
-                let (id, avatar, remove) = (id.clone(), avatar.clone(), remove.clone());
+                let (held, w) = (set(url.clone()), w.clone());
+                let (avatar, remove) = (avatar.clone(), remove.clone());
                 glib::spawn_future_local(async move {
-                    let params = json!({ "account": id, "avatar_url": url });
-                    if !w.set_account("account.setAvatar", params).await {
+                    if !held.await {
                         return;
                     }
-                    if let (Some(avatar), Some(remove), Some(account)) =
-                        (avatar.upgrade(), remove.upgrade(), w.account(&id))
+                    if let (Some(w), Some(avatar), Some(remove)) =
+                        (w.upgrade(), avatar.upgrade(), remove.upgrade())
                     {
-                        let now = w.account_avatar(&account, 40);
-                        avatar.set_custom_image(now.custom_image().as_ref());
+                        avatar.set_custom_image(w.kept_picture(&url).as_ref());
                         remove.set_visible(!url.is_empty());
                     }
                 });
@@ -140,7 +164,7 @@ impl Window {
         };
         let clearing = set.clone();
         remove.connect_clicked(move |_| clearing(String::new()));
-        let (w, id) = (Rc::downgrade(self), str_of(account, "id"));
+        let (w, id) = (Rc::downgrade(self), id.to_string());
         choose.connect_clicked(move |_| {
             let Some(w) = w.upgrade() else { return };
             let (id, set) = (id.clone(), set.clone());
@@ -302,11 +326,37 @@ impl Window {
 
     // feature: accounts.wallpaper
     pub fn wallpaper_row(self: &Rc<Self>, account: &Value) -> adw::ComboRow {
+        let (w, id) = (Rc::downgrade(self), str_of(account, "id"));
+        self.wallpaper_choice(
+            "Conversation Background",
+            &str_of(account, "id"),
+            &account["chat_wallpaper"],
+            move |wallpaper| {
+                let params = json!({ "id": id, "wallpaper": wallpaper });
+                let w = w.upgrade();
+                async move {
+                    match w {
+                        Some(w) => w.set_account("account.setChatWallpaper", params).await,
+                        None => false,
+                    }
+                }
+            },
+        )
+    }
+
+    /// The background something has, among Meron's or a picture of the
+    /// user's. `set` takes it as Meron stores it, null for none.
+    pub fn wallpaper_choice<F: Future<Output = bool> + 'static>(
+        self: &Rc<Self>,
+        title: &str,
+        id: &str,
+        current: &Value,
+        set: impl Fn(Value) -> F + 'static,
+    ) -> adw::ComboRow {
         let mut names = vec!["Plain".to_string()];
         names.extend(WALLPAPERS.iter().map(|(_, name)| name.to_string()));
         names.push("Your Picture…".to_string());
         let last = names.len() - 1;
-        let current = &account["chat_wallpaper"];
         let at = match current["kind"].as_str() {
             Some("custom") => last,
             Some("preset") => WALLPAPERS
@@ -315,9 +365,9 @@ impl Window {
                 .map_or(0, |at| at + 1),
             _ => 0,
         };
-        let (w, id) = (Rc::downgrade(self), str_of(account, "id"));
-        ask::combo("Conversation Background", "", &names, at, move |picked| {
-            let (w, id) = (w.upgrade(), id.clone());
+        let (w, id, set) = (Rc::downgrade(self), id.to_string(), Rc::new(set));
+        ask::combo(title, "", &names, at, move |picked| {
+            let (w, id, set) = (w.upgrade(), id.clone(), set.clone());
             async move {
                 let Some(w) = w else { return false };
                 let wallpaper = if picked == 0 {
@@ -330,22 +380,20 @@ impl Window {
                 } else {
                     json!({ "kind": "preset", "presetId": WALLPAPERS[picked - 1].0 })
                 };
-                let params = json!({ "id": id, "wallpaper": wallpaper });
-                w.set_account("account.setChatWallpaper", params).await
+                set(wallpaper).await
             }
         })
     }
 
     /// The picture behind an account's conversations, if it has one.
     pub fn wallpaper(&self, account: &str) -> Option<gtk::Picture> {
-        let account = self.account(account)?;
-        let chosen = &account["chat_wallpaper"];
+        self.background(&self.account(account)?["chat_wallpaper"])
+    }
+
+    /// The picture of a background, as Meron stores which one was chosen.
+    pub fn background(&self, chosen: &Value) -> Option<gtk::Picture> {
         let texture = match chosen["kind"].as_str()? {
-            "custom" => {
-                let url = str_of(chosen, "url");
-                let file = self.core.profile.media_file(url.strip_prefix("/media/")?)?;
-                gdk::Texture::from_filename(file).ok()?
-            }
+            "custom" => self.kept_picture(&str_of(chosen, "url"))?,
             _ => {
                 let id = str_of(chosen, "presetId");
                 WALLPAPERS.iter().find(|(known, _)| *known == id)?;
