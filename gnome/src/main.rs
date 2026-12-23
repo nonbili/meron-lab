@@ -36,6 +36,7 @@ mod panels;
 mod readable;
 mod reader;
 mod recipients;
+mod rules;
 mod search;
 mod sign_in;
 mod signature;

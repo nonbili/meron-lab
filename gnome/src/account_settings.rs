@@ -129,6 +129,7 @@ impl Window {
         fill();
         dialog.add(&page);
         dialog.add(&self.general_page());
+        dialog.add(&self.rules_page(&dialog));
         // Names may have changed on an account's page.
         self.accounts_changed.replace(Some(fill));
         let w = Rc::downgrade(self);

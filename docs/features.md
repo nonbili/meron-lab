@@ -86,9 +86,9 @@ than the core, so other frontends can't use it as it is
 | Feature | Desktop & Web | GNOME | Mobile |
 |---|:---:|:---:|:---:|
 | Search with options | ✓ | ✓ | ✓ |
-| Mail rules | ✓ | – | ✓ |
-| Run rules on existing mail | ✓ | – | ✓ |
-| Delete rules | ✓ | – | ✓ |
+| Mail rules | ✓ | ✓ | ✓ |
+| Run rules on existing mail | ✓ | ✓ | ✓ |
+| Delete rules | ✓ | ✓ | ✓ |
 
 ## Feeds
 
@@ -223,4 +223,4 @@ belongs to a feature there, or under `infrastructure`.
 
 | | Desktop & Web | GNOME | Mobile |
 |---|:---:|:---:|:---:|
-| Features supported | 120 of 123 | 75 of 123 | 94 of 123 |
+| Features supported | 120 of 123 | 78 of 123 | 94 of 123 |

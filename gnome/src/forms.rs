@@ -238,6 +238,7 @@ mod tests {
         ("new mail", "compose.rs"),
         ("quick reply", "reader.rs"),
         ("task details", "task_editor.rs"),
+        ("rule import", "rules.rs"),
     ];
     /// Forms with a field of several lines that Meron's spec doesn't list: the
     /// account's signature, which the other apps edit as rich text.
@@ -247,7 +248,6 @@ mod tests {
         "contact note",
         "contact",
         "calendar event",
-        "rule import",
         "sync join code",
     ];
 
