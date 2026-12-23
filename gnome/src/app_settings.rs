@@ -64,6 +64,7 @@ impl Window {
                 // Shown without values, a change would replace unseen ones.
                 Err(err) => w.say_in_front(&format!("Couldn't read the settings: {err}")),
             }
+            page.add(&w.assistants_group());
             page.add(&w.backup_group());
             page.add(&w.storage_group());
             page.add(&w.log_group());

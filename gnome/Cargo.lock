@@ -661,6 +661,7 @@ dependencies = [
  "libadwaita",
  "qrcode",
  "serde_json",
+ "soup3",
  "webkit6",
 ]
 

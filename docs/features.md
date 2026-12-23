@@ -186,7 +186,7 @@ than the core, so other frontends can't use it as it is
 | Choose the app icon ⚙ | ✓ | – | – |
 | Choose the title bar style ⚙ | ✓ | – | – |
 | Light and dark appearance ⚙ | ✓ | ✓ | – |
-| Let AI assistants work with your mail (MCP) ⚙ | ✓ | – | – |
+| Let AI assistants work with your mail (MCP) ⚙ | ✓ | ✓ | – |
 
 ## Not yet listed
 
@@ -203,7 +203,9 @@ belongs to a feature there, or under `infrastructure`.
 | `mail.react` | ✓ | – | ✓ |
 | `mail.readAttachment` | – | – | ✓ |
 | `mail.search` | ✓ | – | ✓ |
+| `mcp.prepareDelete` | – | ✓ | – |
 | `messages.saveRaw` | – | ✓ | – |
+| `messages.setTags` | – | ✓ | – |
 | `oauth.gmailBegin` | ✓ | – | ✓ |
 | `oauth.gmailPollProfile` | ✓ | – | – |
 | `oauth.outlookBegin` | ✓ | – | ✓ |
@@ -215,6 +217,7 @@ belongs to a feature there, or under `infrastructure`.
 | `profile.serverInfo` | ✓ | – | – |
 | `profile.switch` | ✓ | – | – |
 | `system.openURL` | ✓ | – | – |
+| `tags.list` | – | ✓ | – |
 | `tasks.listReorder` | ✓ | – | ✓ |
 | `translate.html` | ✓ | – | – |
 | `window.close` | – | ✓ | – |
@@ -223,4 +226,4 @@ belongs to a feature there, or under `infrastructure`.
 
 | | Desktop & Web | GNOME | Mobile |
 |---|:---:|:---:|:---:|
-| Features supported | 120 of 123 | 113 of 123 | 94 of 123 |
+| Features supported | 120 of 123 | 114 of 123 | 94 of 123 |

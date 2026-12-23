@@ -14,6 +14,7 @@ mod accounts;
 mod app_settings;
 mod arrival;
 mod ask;
+mod assistants;
 mod attachments;
 mod backup;
 mod board;
@@ -44,6 +45,7 @@ mod lock;
 mod logs;
 mod mail_actions;
 mod mailto;
+mod mcp;
 mod message_window;
 mod outbox;
 mod panels;
@@ -211,6 +213,7 @@ struct Window {
     key_watches: keys::Watches,
     syncing: sync::Syncing,
     here: here::Here,
+    assistants: mcp::Assistants,
     /// Quitting for good, not only closing the window.
     quitting: Cell<bool>,
     /// Another Meron app has the accounts, so there is nothing to go on with.
@@ -780,6 +783,7 @@ impl Window {
             key_watches: keys::Watches::default(),
             syncing: sync::Syncing::default(),
             here,
+            assistants: mcp::Assistants::default(),
             quitting: Cell::new(false),
             blocked: Cell::new(false),
             locks_when_possible: Cell::new(true),
@@ -878,6 +882,7 @@ impl Window {
                         screens.set_visible_child_name("waiting");
                         if let Some(w) = w.upgrade() {
                             w.blocked.set(true);
+                            w.stop_assistants();
                         }
                     }
                     // Another Meron app waits for the accounts, and was told
@@ -891,6 +896,9 @@ impl Window {
                         screens.set_visible_child_name("app");
                         if let Some(w) = w.upgrade() {
                             w.blocked.set(false);
+                            if event == "ready" {
+                                w.start_assistants();
+                            }
                         }
                     }
                     "mail.newMessages" => {

@@ -367,6 +367,9 @@ impl Window {
         for gone in before.iter().filter(|id| !left.contains(id)) {
             self.close_tabs_of(gone);
             self.leave_account(gone);
+            if let Err(err) = self.ungrant_account(gone) {
+                self.say(&err);
+            }
         }
         self.clone().show_accounts();
     }

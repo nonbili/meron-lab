@@ -678,6 +678,9 @@ impl Window {
             {
                 return w.say_in_front(&format!("Couldn't remove {name}: {err}"));
             }
+            if let Err(err) = w.ungrant_account(&id) {
+                return w.say_in_front(&format!("Couldn't remove {name}: {err}"));
+            }
             match w
                 .core
                 .call("account.remove", json!({ "account": id }))
