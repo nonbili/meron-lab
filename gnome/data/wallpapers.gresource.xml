@@ -1,0 +1,20 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- Meron's conversation backgrounds that are pictures. -->
+<gresources>
+  <gresource prefix="/jp/nonbili/meron/wallpapers">
+    <file>aurora.png</file>
+    <file>breeze.png</file>
+    <file>desert.png</file>
+    <file>forest.png</file>
+    <file>galaxy.png</file>
+    <file>marble.png</file>
+    <file>mountain.png</file>
+    <file>nebula.png</file>
+    <file>ocean.png</file>
+    <file>raindrops.png</file>
+    <file>sakura.png</file>
+    <file>shapes.png</file>
+    <file>sunset.png</file>
+    <file>vintage.png</file>
+  </gresource>
+</gresources>

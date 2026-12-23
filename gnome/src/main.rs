@@ -8,20 +8,26 @@
 //! avatars, and the conversation as cards you read in place. Every widget is a
 //! stock GTK or libadwaita one; a little CSS only adjusts spacing and tints.
 
+mod account_look;
 mod account_settings;
 mod accounts;
+mod app_settings;
 mod arrival;
+mod ask;
 mod attachments;
 mod board;
 mod compose;
+mod connection;
 mod core;
 mod details;
 mod drafts;
+mod feeds;
 mod files;
 mod fold;
 mod folder_actions;
 mod folders;
 mod forms;
+mod local_folders;
 mod panels;
 mod readable;
 mod reader;
@@ -31,6 +37,7 @@ mod signature;
 mod style;
 mod tabs;
 mod task_editor;
+mod task_lists;
 mod task_notice;
 mod thread_search;
 mod window_state;
@@ -72,6 +79,7 @@ const SEARCH_WIDTH: i32 = 576;
 
 fn main() -> glib::ExitCode {
     gio::resources_register_include!("meron.gresource").expect("bundled resources register");
+    gio::resources_register_include!("wallpapers.gresource").expect("bundled resources register");
     // GNOME Shell takes GTK's own notifications only from apps it finds a
     // desktop entry for; run from a build, there is none, so go through the
     // freedesktop service, which needs no entry.
@@ -135,8 +143,8 @@ struct Window {
 
     mailboxes: gtk::ListBox,
     mailbox_title: gtk::Label,
-    heading: gtk::Stack,
-    feeds_title: gtk::Label,
+    /// Subscribes to one more feed, in a feed account.
+    add_feed: gtk::Button,
     /// What of the mailbox is shown, and the switcher's rows: a folder or,
     /// for a path step no folder stands at, a heading.
     folder: RefCell<Shown>,
@@ -440,15 +448,19 @@ impl Window {
             .build();
         folder_button.add_css_class("flat");
         folder_button.add_css_class("mailbox-title");
-        // A feed account has no folders, so its heading is just its name.
-        let feeds_title = label("", &["title-4"]);
-        feeds_title.add_css_class("feeds-title");
-        let heading = gtk::Stack::builder()
-            .hhomogeneous(false)
-            .vhomogeneous(false)
+        folder_button.set_hexpand(true);
+        let add_feed = gtk::Button::builder()
+            .icon_name("list-add-symbolic")
+            .tooltip_text("Add Feed")
+            .action_name("win.add-feed")
+            .css_classes(["flat"])
+            .valign(gtk::Align::Center)
+            .margin_end(6)
+            .visible(false)
             .build();
-        heading.add_named(&folder_button, Some("folders"));
-        heading.add_named(&feeds_title, Some("feeds"));
+        let heading = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+        heading.append(&folder_button);
+        heading.append(&add_feed);
         let thread_column = gtk::Box::new(gtk::Orientation::Vertical, 0);
         thread_column.add_css_class("thread-pane");
         thread_column.append(&heading);
@@ -666,8 +678,7 @@ impl Window {
             pane_closes: Cell::default(),
             mailboxes,
             mailbox_title,
-            heading,
-            feeds_title,
+            add_feed,
             folder: RefCell::new(Shown::Role(&FOLDERS[0])),
             folder_list: folder_list.clone(),
             folder_filter,
@@ -1019,6 +1030,16 @@ impl Window {
         }
     }
 
+    /// Change one of the app's own settings. Whether it took.
+    pub async fn set_pref(self: &Rc<Self>, key: &str, value: Value) -> bool {
+        let params = json!({ "key": key, "value": value });
+        let result = self.core.call("app.prefsSet", params).await;
+        if let Err(err) = &result {
+            self.say_in_front(&format!("Couldn't change the setting: {err}"));
+        }
+        result.is_ok()
+    }
+
     /// Choose in the strip what the window shows.
     fn select_shown_mailbox(&self) {
         // While the calendar is open, no mailbox is the chosen one.
@@ -1067,12 +1088,14 @@ impl Window {
     /// Close the conversations of an account that is gone.
     fn close_tabs_of(&self, account: &str) {
         let of_account = format!("{account}#");
+        self.close_tabs(|thread| thread.starts_with(&of_account));
+    }
+
+    /// Close the tabs showing a conversation that `gone` says is no more.
+    fn close_tabs(&self, gone: impl Fn(&str) -> bool) {
         let pages: Vec<adw::TabPage> = (0..self.tabs.n_pages())
             .map(|at| self.tabs.nth_page(at))
-            .filter(|page| {
-                page.keyword()
-                    .is_some_and(|thread| thread.starts_with(&of_account))
-            })
+            .filter(|page| page.keyword().is_some_and(|thread| gone(&thread)))
             .collect();
         for page in pages {
             self.tabs.close_page(&page);
@@ -1125,16 +1148,7 @@ impl Window {
             .append(&mailbox_row(&board_icon, "Kanban board", 0));
         for account in self.accounts.borrow().iter() {
             let name = str_of(account, "display_name");
-            let avatar = adw::Avatar::new(36, Some(&name), true);
-            // The account's photo, where it has one.
-            let photo = str_of(account, "avatar_url");
-            if let Some(texture) = photo
-                .strip_prefix("/media/")
-                .and_then(|key| self.core.profile.media_file(key))
-                .and_then(|file| gtk::gdk::Texture::from_filename(file).ok())
-            {
-                avatar.set_custom_image(Some(&texture));
-            }
+            let avatar = self.account_avatar(account, 36);
             self.mailboxes.append(&mailbox_row(
                 &avatar,
                 &name,
@@ -1180,17 +1194,17 @@ impl Window {
         });
     }
 
-    /// Name the mailbox shown above its list. Whether it is of feeds, the
-    /// folder it shows, and its account if it is of one.
-    fn show_title(&self) -> (bool, Shown, Option<String>) {
+    /// Name the mailbox shown above its list. The folder it shows, and its
+    /// account if it is of one.
+    fn show_title(&self) -> (Shown, Option<String>) {
         let mailbox = self.mailbox.borrow().clone();
         let feeds = matches!(&mailbox, Mailbox::Account { feeds: true, .. });
-        // Feeds only have their inbox; the folder picked for mail stays chosen
-        // for when the user comes back to it.
-        let shown = if feeds {
-            Shown::Role(&FOLDERS[0])
-        } else {
-            self.folder.borrow().clone()
+        self.add_feed.set_visible(feeds);
+        // A folder picked for mail (Sent, say) stays chosen for when the user
+        // comes back to it: feeds have their inbox, and folders of their own.
+        let shown = match self.folder.borrow().clone() {
+            Shown::Role(_) if feeds => Shown::Role(&FOLDERS[0]),
+            shown => shown,
         };
         let (title, account) = match &mailbox {
             Mailbox::Unified => (format!("Unified {}", shown.label().to_lowercase()), None),
@@ -1198,23 +1212,18 @@ impl Window {
                 id,
                 name,
                 feeds: true,
-            } => (name.clone(), Some(id.clone())),
-            Mailbox::Account {
-                id,
-                name,
-                feeds: false,
-            } => (format!("{name} · {}", shown.label()), Some(id.clone())),
+            } if shown.is_inbox() => (name.clone(), Some(id.clone())),
+            Mailbox::Account { id, name, .. } => {
+                (format!("{name} · {}", shown.label()), Some(id.clone()))
+            }
         };
         self.mailbox_title.set_label(&title);
-        self.feeds_title.set_label(&title);
-        self.heading
-            .set_visible_child_name(if feeds { "feeds" } else { "folders" });
-        (feeds, shown, account)
+        (shown, account)
     }
 
     fn load_threads(self: Rc<Self>, load: Load) {
         let mailbox = self.mailbox.borrow().clone();
-        let (feeds, shown, account) = self.show_title();
+        let (shown, account) = self.show_title();
         let query = self.search.text().to_string();
         let all_folders = self.search_all.get();
         if load == Load::Show {
@@ -1238,11 +1247,9 @@ impl Window {
                 "query": query,
                 "scope": if all_folders { "all" } else { "folder" },
             });
-            // A mail account's folder is read from the account itself; the
-            // unified view, and a feed account's only inbox, from every
-            // account's at once.
-            let mail_account = account.as_ref().filter(|_| !feeds);
-            let result = match mail_account {
+            // An account's folder is read from the account itself, the unified
+            // view from every account's at once.
+            let result = match account.as_ref() {
                 Some(id) => self.clone().load_account(id, &shown, load, params).await,
                 None => {
                     let role = match &shown {
@@ -1268,11 +1275,11 @@ impl Window {
             if *self.mailbox.borrow() != mailbox
                 || self.search.text() != query
                 || self.search_all.get() != all_folders
-                || !(feeds || *self.folder.borrow() == shown)
+                || self.show_title().0 != shown
             {
                 return;
             }
-            let paused = mail_account.is_some_and(|id| {
+            let paused = account.as_ref().is_some_and(|id| {
                 self.accounts
                     .borrow()
                     .iter()
@@ -1355,6 +1362,7 @@ impl Window {
                 "{account_name} has no {} folder",
                 shown.label().to_lowercase()
             );
+            let feeds = matches!(&mailbox, Mailbox::Account { feeds: true, .. });
             let (title, description) = if missing {
                 (
                     format!("No {} Folder", shown.label()),
@@ -1367,8 +1375,15 @@ impl Window {
                 )
             } else if !query.is_empty() {
                 ("No Results".to_string(), Some("Try different words"))
+            } else if feeds && shown.is_inbox() {
+                ("No Feeds".to_string(), Some("Add a feed to start reading"))
             } else if shown.is_inbox() {
                 ("Inbox Zero".to_string(), None)
+            } else if feeds {
+                (
+                    "No Feeds".to_string(),
+                    Some("File feeds here from their menu"),
+                )
             } else {
                 ("No Messages".to_string(), None)
             };
@@ -1440,12 +1455,38 @@ impl Window {
         Ok(with_param(page, "folder_name", json!(name)))
     }
 
+    /// Check every account's inbox and feeds now.
+    fn sync_now(self: &Rc<Self>) {
+        let ids: Vec<String> = self
+            .accounts
+            .borrow()
+            .iter()
+            .filter(|account| account["paused"] != true)
+            .map(|account| str_of(account, "id"))
+            .collect();
+        let w = self.clone();
+        glib::spawn_future_local(async move {
+            // Each answers at once; what arrives is told as it does.
+            for id in ids {
+                let params = json!({ "account_id": id });
+                if let Err(err) = w.core.call("mail.sync", params).await {
+                    w.say(&format!("Couldn't check for messages: {err}"));
+                    return;
+                }
+            }
+            w.say("Checking for new messages…");
+        });
+        // The folder on screen may not be an inbox.
+        if self.on_board() {
+            self.clone().load_board();
+        } else {
+            self.clone().load_threads(Load::Fetch);
+        }
+    }
+
     /// Read the shown account's folders again for the switcher, as stored.
     fn reload_folders(self: Rc<Self>) {
-        let Mailbox::Account {
-            id, feeds: false, ..
-        } = self.mailbox.borrow().clone()
-        else {
+        let Mailbox::Account { id, .. } = self.mailbox.borrow().clone() else {
             return;
         };
         glib::spawn_future_local(async move {
@@ -1477,10 +1518,8 @@ impl Window {
     /// shown is the selected row.
     fn render_folders(self: &Rc<Self>) {
         let mut rows = Vec::new();
-        self.new_folder.set_visible(matches!(
-            &*self.mailbox.borrow(),
-            Mailbox::Account { feeds: false, .. }
-        ));
+        self.new_folder
+            .set_visible(matches!(&*self.mailbox.borrow(), Mailbox::Account { .. }));
         match &*self.mailbox.borrow() {
             Mailbox::Unified => {
                 for folder in &FOLDERS {
@@ -1640,12 +1679,7 @@ impl Window {
     }
 
     fn thread_row(self: Rc<Self>, thread: &Value) -> gtk::ListBoxRow {
-        let sender = str_of(thread, "from_name");
-        let sender = if sender.is_empty() {
-            str_of(thread, "from_addr")
-        } else {
-            sender
-        };
+        let sender = thread_name(thread);
         let unread = thread["unread_count"].as_u64().unwrap_or(0);
         // Mail marks a starred thread with "starred"; a feed with
         // "has_starred_items" (any of its posts).
@@ -1659,6 +1693,12 @@ impl Window {
         let name = label(&sender, bold);
         name.set_hexpand(true);
         let subject_line = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+        // In a list of several accounts, whose it is.
+        if (self.on_board() || *self.mailbox.borrow() == Mailbox::Unified)
+            && let Some(mark) = self.account_mark(&str_of(thread, "account_id"))
+        {
+            subject_line.append(&mark);
+        }
         if starred {
             let star = gtk::Image::from_icon_name("starred-symbolic");
             star.add_css_class("star");
@@ -1666,10 +1706,10 @@ impl Window {
         }
         // The second line is the subject, as in Meron. A feed thread's subject
         // is the feed's name, so it shows its latest post's title instead.
-        let line = if str_of(thread, "feed_url").is_empty() {
-            "subject"
-        } else {
+        let line = if is_feed_thread(thread) {
             "preview"
+        } else {
+            "subject"
         };
         let subject = label(&str_of(thread, line), bold);
         subject.set_hexpand(true);
@@ -1689,7 +1729,7 @@ impl Window {
         if unread > 0 {
             date.add_css_class("accent");
         }
-        let is_feed = !str_of(thread, "feed_url").is_empty();
+        let is_feed = is_feed_thread(thread);
         let actions = gtk::Box::new(gtk::Orientation::Horizontal, 0);
         if is_feed {
             let thread_id = str_of(thread, "thread_id");
@@ -1816,8 +1856,8 @@ impl Window {
             self.preview.drop_pending(&overtaken);
         }
         let opened = self.pane_closes.get();
-        let title = str_of(&thread, "from_name");
-        if str_of(&thread, "feed_url").is_empty() {
+        let title = thread_name(&thread);
+        if !is_feed_thread(&thread) {
             self.open_mail(thread, target, opened);
             return;
         }
@@ -1839,14 +1879,22 @@ impl Window {
             // The conversation's own header, then its messages as cards.
             let avatar = adw::Avatar::new(40, Some(&title), true);
             let heading = label(&title, &["title-3"]);
-            let count = label(&format!("{} posts", posts.len()), &["caption", "dim-label"]);
+            let count = match posts.len() {
+                1 => "1 post".to_string(),
+                n => format!("{n} posts"),
+            };
+            let count = label(&count, &["caption", "dim-label"]);
             let names = gtk::Box::new(gtk::Orientation::Vertical, 0);
             names.set_valign(gtk::Align::Center);
             names.append(&heading);
             names.append(&count);
             let header = gtk::Box::new(gtk::Orientation::Horizontal, 12);
             header.append(&avatar);
+            names.set_hexpand(true);
             header.append(&names);
+            if thread["all_feeds"] != true {
+                header.append(&self.feed_menu(&thread));
+            }
             let cards = gtk::Box::new(gtk::Orientation::Vertical, 14);
             cards.append(&header);
             // The same column as a mail conversation's, on the left, and its
@@ -1896,6 +1944,18 @@ impl Window {
         }
     }
 
+    /// A window action without a target.
+    fn action(self: &Rc<Self>, name: &str, run: impl Fn(&Rc<Self>) + 'static) {
+        let action = gio::SimpleAction::new(name, None);
+        let w = Rc::downgrade(self);
+        action.connect_activate(move |_, _| {
+            if let Some(w) = w.upgrade() {
+                run(&w);
+            }
+        });
+        self.window.add_action(&action);
+    }
+
     /// The window's actions: the side panel, the full calendar, and what the
     /// main menu offers.
     fn add_actions(self: &Rc<Self>) {
@@ -1913,6 +1973,8 @@ impl Window {
             w.set_panel(&next);
         });
         self.window.add_action(&self.panel_action);
+        self.wire_task_lists();
+        self.action("add-feed", |w| w.add_feed());
 
         let w = self.clone();
         let full = gio::SimpleAction::new("calendar-full", None);
@@ -1980,13 +2042,7 @@ impl Window {
 
         let w = self.clone();
         let sync = gio::SimpleAction::new("sync", None);
-        sync.connect_activate(move |_, _| {
-            if w.on_board() {
-                w.clone().load_board();
-            } else {
-                w.clone().load_threads(Load::Fetch);
-            }
-        });
+        sync.connect_activate(move |_, _| w.sync_now());
         self.window.add_action(&sync);
 
         // The session is ending: what is written gets a few seconds to be
@@ -2728,6 +2784,25 @@ fn scrolled(child: &impl IsA<gtk::Widget>) -> gtk::ScrolledWindow {
         .vexpand(true)
         .child(child)
         .build()
+}
+
+/// Whether a thread is a feed, or all of an account's feeds as one.
+fn is_feed_thread(thread: &Value) -> bool {
+    // Mail has no such field; all feeds as one have it empty.
+    thread["feed_url"].is_string()
+}
+
+/// Whom a thread is with, or the feed it is.
+fn thread_name(thread: &Value) -> String {
+    if thread["all_feeds"] == true {
+        return "All Articles".to_string();
+    }
+    let name = str_of(thread, "from_name");
+    if name.is_empty() {
+        str_of(thread, "from_addr")
+    } else {
+        name
+    }
 }
 
 /// Whether an account is an RSS account, which has feeds instead of folders.

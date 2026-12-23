@@ -63,10 +63,6 @@ const CSS: &str = r#"
   margin: 8px 8px 0;
 }
 /* Lined up with the text of the folder button it stands in for. */
-.feeds-title {
-  margin: 8px 8px 0;
-  padding: 5px 10px;
-}
 
 /* Threads sit on the bright view surface, with roomy rounded rows. */
 .thread-pane {
@@ -101,6 +97,10 @@ const CSS: &str = r#"
   padding: 1px 7px;
 }
 
+/* A picture behind a conversation is toned down, so what lies on it reads. */
+.wallpaper {
+  opacity: 0.35;
+}
 /* The conversation: message cards on the window's softer background. */
 .conversation {
   margin: 18px 12px 24px;

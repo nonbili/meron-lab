@@ -1,0 +1,409 @@
+//! The small questions the app asks: whether to go on, what to call
+//! something, and which file. Each waits for its answer.
+
+use super::Window;
+use adw::prelude::*;
+use gtk::{gio, glib};
+use std::cell::Cell;
+use std::path::{Path, PathBuf};
+use std::rc::Rc;
+
+/// The largest file read whole: a backup or an address book, not a disk image.
+const MAX_READ: u64 = 64 * 1024 * 1024;
+
+/// Whether to go on with `action`. Red when it can't be taken back.
+pub async fn confirm(
+    parent: &impl IsA<gtk::Widget>,
+    title: &str,
+    body: &str,
+    action: &str,
+    destructive: bool,
+) -> bool {
+    let ask = adw::AlertDialog::new(Some(title), (!body.is_empty()).then_some(body));
+    ask.add_responses(&[("cancel", "_Cancel"), ("go", action)]);
+    ask.set_response_appearance(
+        "go",
+        if destructive {
+            adw::ResponseAppearance::Destructive
+        } else {
+            adw::ResponseAppearance::Suggested
+        },
+    );
+    ask.set_close_response("cancel");
+    ask.choose_future(Some(parent)).await == "go"
+}
+
+/// One line of text, starting from `old`. None when canceled or left empty.
+pub async fn text(
+    parent: &impl IsA<gtk::Widget>,
+    title: &str,
+    hint: &str,
+    placeholder: &str,
+    old: &str,
+    action: &str,
+) -> Option<String> {
+    let entry = gtk::Entry::builder()
+        .text(old)
+        .placeholder_text(placeholder)
+        .activates_default(true)
+        .build();
+    let answer = with_field(parent, title, hint, &entry, action, false).await?;
+    Some(answer).filter(|text| !text.is_empty())
+}
+
+/// A password or a passphrase. None when canceled; empty only if `optional`.
+pub async fn secret(
+    parent: &impl IsA<gtk::Widget>,
+    title: &str,
+    hint: &str,
+    placeholder: &str,
+    action: &str,
+    optional: bool,
+) -> Option<String> {
+    let entry = gtk::PasswordEntry::builder()
+        .placeholder_text(placeholder)
+        .show_peek_icon(true)
+        .activates_default(true)
+        .build();
+    with_field(parent, title, hint, &entry, action, optional).await
+}
+
+async fn with_field(
+    parent: &impl IsA<gtk::Widget>,
+    title: &str,
+    hint: &str,
+    entry: &(impl IsA<gtk::Editable> + IsA<gtk::Widget>),
+    action: &str,
+    optional: bool,
+) -> Option<String> {
+    let ask = adw::AlertDialog::new(Some(title), (!hint.is_empty()).then_some(hint));
+    ask.set_extra_child(Some(entry));
+    ask.add_responses(&[("cancel", "_Cancel"), ("done", action)]);
+    ask.set_response_appearance("done", adw::ResponseAppearance::Suggested);
+    ask.set_default_response(Some("done"));
+    ask.set_close_response("cancel");
+    ask.set_response_enabled("done", optional || !entry.text().trim().is_empty());
+    let asking = ask.downgrade();
+    entry.connect_changed(move |entry| {
+        if let Some(ask) = asking.upgrade() {
+            ask.set_response_enabled("done", optional || !entry.text().trim().is_empty());
+        }
+    });
+    ask.set_focus(Some(entry));
+    let done = ask.choose_future(Some(parent)).await == "done";
+    done.then(|| entry.text().trim().to_string())
+}
+
+/// One of `names`, starting at `at`. None when canceled.
+pub async fn choose(
+    parent: &impl IsA<gtk::Widget>,
+    title: &str,
+    hint: &str,
+    names: &[String],
+    at: Option<usize>,
+    action: &str,
+) -> Option<usize> {
+    let list = gtk::ListBox::builder()
+        .selection_mode(gtk::SelectionMode::None)
+        .css_classes(["boxed-list"])
+        .build();
+    let ask = adw::AlertDialog::new(Some(title), (!hint.is_empty()).then_some(hint));
+    let picked = Rc::new(Cell::new(at));
+    let mut first: Option<gtk::CheckButton> = None;
+    for (index, name) in names.iter().enumerate() {
+        let check = gtk::CheckButton::builder()
+            .active(at == Some(index))
+            .valign(gtk::Align::Center)
+            .build();
+        check.set_group(first.as_ref());
+        let row = adw::ActionRow::builder()
+            .title(name)
+            .use_markup(false)
+            .activatable_widget(&check)
+            .build();
+        row.add_prefix(&check);
+        list.append(&row);
+        let (asking, picked) = (ask.downgrade(), picked.clone());
+        check.connect_toggled(move |check| {
+            if check.is_active() {
+                picked.set(Some(index));
+                if let Some(ask) = asking.upgrade() {
+                    ask.set_response_enabled("done", true);
+                }
+            }
+        });
+        first.get_or_insert(check);
+    }
+    let scroll = gtk::ScrolledWindow::builder()
+        .hscrollbar_policy(gtk::PolicyType::Never)
+        .propagate_natural_height(true)
+        .max_content_height(360)
+        .child(&list)
+        .build();
+    ask.set_extra_child(Some(&scroll));
+    ask.add_responses(&[("cancel", "_Cancel"), ("done", action)]);
+    ask.set_response_appearance("done", adw::ResponseAppearance::Suggested);
+    ask.set_default_response(Some("done"));
+    ask.set_close_response("cancel");
+    ask.set_response_enabled("done", at.is_some());
+    let done = ask.choose_future(Some(parent)).await == "done";
+    picked.get().filter(|_| done)
+}
+
+/// A row to choose among `names`, starting at `at`. `run` hears which was
+/// picked and says whether it holds: if not, the row goes back to the one
+/// before.
+pub fn combo<F: Future<Output = bool> + 'static>(
+    title: &str,
+    subtitle: &str,
+    names: &[String],
+    at: usize,
+    run: impl Fn(usize) -> F + 'static,
+) -> adw::ComboRow {
+    let names: Vec<&str> = names.iter().map(String::as_str).collect();
+    let row = adw::ComboRow::builder()
+        .title(title)
+        .subtitle(subtitle)
+        .model(&gtk::StringList::new(&names))
+        .selected(at as u32)
+        .build();
+    let kept = Rc::new(Cell::new(at as u32));
+    row.connect_selected_notify(move |row| {
+        let picked = row.selected();
+        if picked == kept.get() {
+            return;
+        }
+        let (held, row, kept) = (run(picked as usize), row.downgrade(), kept.clone());
+        glib::spawn_future_local(async move {
+            if held.await {
+                kept.set(picked);
+            } else if let Some(row) = row.upgrade() {
+                row.set_selected(kept.get());
+            }
+        });
+    });
+    row
+}
+
+/// A passphrase typed twice, for a file nothing opens without it.
+pub async fn new_passphrase(
+    parent: &impl IsA<gtk::Widget>,
+    title: &str,
+    hint: &str,
+    action: &str,
+) -> Option<String> {
+    let field = |placeholder: &str| {
+        gtk::PasswordEntry::builder()
+            .placeholder_text(placeholder)
+            .show_peek_icon(true)
+            .activates_default(true)
+            .build()
+    };
+    let (first, again) = (field("Passphrase"), field("Passphrase Again"));
+    let fields = gtk::Box::new(gtk::Orientation::Vertical, 6);
+    fields.append(&first);
+    fields.append(&again);
+    let ask = adw::AlertDialog::new(Some(title), Some(hint));
+    ask.set_extra_child(Some(&fields));
+    ask.add_responses(&[("cancel", "_Cancel"), ("done", action)]);
+    ask.set_response_appearance("done", adw::ResponseAppearance::Suggested);
+    ask.set_default_response(Some("done"));
+    ask.set_close_response("cancel");
+    ask.set_response_enabled("done", false);
+    for entry in [&first, &again] {
+        let (asking, one, other) = (ask.downgrade(), first.downgrade(), again.downgrade());
+        entry.connect_changed(move |_| {
+            if let (Some(ask), Some(one), Some(other)) =
+                (asking.upgrade(), one.upgrade(), other.upgrade())
+            {
+                let same = !one.text().is_empty() && one.text() == other.text();
+                ask.set_response_enabled("done", same);
+            }
+        });
+    }
+    ask.set_focus(Some(&first));
+    let done = ask.choose_future(Some(parent)).await == "done";
+    done.then(|| first.text().to_string())
+}
+
+/// A file to open, of the types `kinds` names ("*.ics") under `kind`, or any
+/// when it names none. None when canceled.
+pub async fn open_file(
+    window: &impl IsA<gtk::Window>,
+    title: &str,
+    kind: &str,
+    kinds: &[&str],
+) -> Option<PathBuf> {
+    let dialog = gtk::FileDialog::builder().title(title).modal(true).build();
+    if !kinds.is_empty() {
+        let filter = gtk::FileFilter::new();
+        filter.set_name(Some(kind));
+        for pattern in kinds {
+            filter.add_suffix(pattern);
+        }
+        let all = gtk::FileFilter::new();
+        all.set_name(Some("All Files"));
+        all.add_pattern("*");
+        let filters = gio::ListStore::new::<gtk::FileFilter>();
+        filters.append(&filter);
+        filters.append(&all);
+        dialog.set_filters(Some(&filters));
+    }
+    dialog.open_future(Some(window)).await.ok()?.path()
+}
+
+/// Where to save a file, `name` offered. None when canceled.
+pub async fn save_as(window: &impl IsA<gtk::Window>, title: &str, name: &str) -> Option<PathBuf> {
+    let dialog = gtk::FileDialog::builder()
+        .title(title)
+        .initial_name(name)
+        .modal(true)
+        .build();
+    dialog.save_future(Some(window)).await.ok()?.path()
+}
+
+/// The bytes of a picked file, away from the main loop.
+pub async fn read_bytes(path: &Path) -> Result<Vec<u8>, String> {
+    let path = path.to_path_buf();
+    gio::spawn_blocking(move || {
+        let size = std::fs::metadata(&path)
+            .map_err(|err| err.to_string())?
+            .len();
+        if size > MAX_READ {
+            return Err("the file is too large".to_string());
+        }
+        std::fs::read(&path).map_err(|err| err.to_string())
+    })
+    .await
+    .unwrap_or_else(|_| Err("something went wrong".into()))
+}
+
+/// The text of a picked file.
+pub async fn read_text(path: &Path) -> Result<String, String> {
+    String::from_utf8(read_bytes(path).await?).map_err(|_| "it isn't a text file".to_string())
+}
+
+/// Write a picked file whole, so a failure leaves what was there. `private`
+/// for one only its owner should read.
+pub async fn write_file(path: &Path, data: Vec<u8>, private: bool) -> Result<(), String> {
+    let path = path.to_path_buf();
+    gio::spawn_blocking(move || write_whole(&path, &data, private).map_err(|err| err.to_string()))
+        .await
+        .unwrap_or_else(|_| Err("something went wrong".into()))
+}
+
+fn write_whole(path: &Path, data: &[u8], private: bool) -> std::io::Result<()> {
+    use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
+    let name = path
+        .file_name()
+        .map(|name| name.to_string_lossy().to_string())
+        .unwrap_or_default();
+    let beside = path.with_file_name(format!(".{name}.{}.part", std::process::id()));
+    let written = (|| {
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(if private { 0o600 } else { 0o666 })
+            .open(&beside)?;
+        file.write_all(data)?;
+        file.sync_all()?;
+        std::fs::rename(&beside, path)
+    })();
+    if written.is_err() {
+        let _ = std::fs::remove_file(&beside);
+    }
+    written
+}
+
+/// A name offered for a file, made from what a user or a mail called it.
+pub fn file_name(name: &str, extension: &str) -> String {
+    let name: String = name
+        .chars()
+        .map(|c| {
+            if c.is_control() || "/\\:*?\"<>|".contains(c) {
+                ' '
+            } else {
+                c
+            }
+        })
+        .take(80)
+        .collect();
+    let name = name.split_whitespace().collect::<Vec<_>>().join(" ");
+    let name = name.trim_matches('.').trim();
+    let name = if name.is_empty() { "Untitled" } else { name };
+    format!("{name}.{extension}")
+}
+
+/// Something a menu offers: what it says, and what it does.
+pub type Choice<'a> = (&'a str, Rc<dyn Fn()>);
+
+/// A "More" button whose popover lists what can be done.
+pub fn menu(icon: &str, tooltip: &str, items: Vec<Choice>) -> gtk::MenuButton {
+    let choices = gtk::Box::new(gtk::Orientation::Vertical, 0);
+    let popover = gtk::Popover::builder()
+        .child(&choices)
+        .has_arrow(false)
+        .build();
+    let button = gtk::MenuButton::builder()
+        .icon_name(icon)
+        .tooltip_text(tooltip)
+        .valign(gtk::Align::Center)
+        .popover(&popover)
+        .css_classes(["flat", "circular"])
+        .build();
+    for (text, run) in items {
+        let item = gtk::Button::builder()
+            .child(&super::label(text, &[]))
+            .css_classes(["flat"])
+            .build();
+        let closing = popover.downgrade();
+        item.connect_clicked(move |_| {
+            if let Some(popover) = closing.upgrade() {
+                popover.popdown();
+            }
+            run();
+        });
+        choices.append(&item);
+    }
+    button
+}
+
+impl Window {
+    /// What a question goes over: the dialog in front, else the window.
+    pub fn front(&self) -> gtk::Widget {
+        match self.window.visible_dialog() {
+            Some(dialog) => dialog.upcast(),
+            None => self.window.clone().upcast(),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_file_is_named_after_what_it_holds() {
+        assert_eq!(file_name("Re: a/b", "eml"), "Re a b.eml");
+        assert_eq!(file_name(" ../ ", "ics"), "Untitled.ics");
+        assert!(file_name(&"é".repeat(300), "eml").len() < 200);
+    }
+
+    #[test]
+    fn a_file_is_written_whole_and_private() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("meron-gnome-ask-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("key.asc");
+        write_whole(&path, b"one", true).unwrap();
+        write_whole(&path, b"two", true).unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), b"two");
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600);
+        // Nothing half-written is left beside it.
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
+        assert!(write_whole(&dir.join("no/key.asc"), b"x", true).is_err());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+}

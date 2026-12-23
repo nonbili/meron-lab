@@ -180,9 +180,7 @@ impl Window {
     /// The account whose own folders the switcher shows.
     fn folder_account(&self) -> Option<String> {
         match &*self.mailbox.borrow() {
-            Mailbox::Account {
-                id, feeds: false, ..
-            } => Some(id.clone()),
+            Mailbox::Account { id, .. } => Some(id.clone()),
             _ => None,
         }
     }
@@ -300,6 +298,10 @@ impl Window {
             .as_ref()
             .map_or(0, |(_, listed)| nested(listed, folder));
         let (w, shown, wire) = (self.clone(), shown_name(folder), str_of(folder, "name"));
+        let feeds = matches!(
+            &*self.mailbox.borrow(),
+            Mailbox::Account { feeds: true, .. }
+        );
         glib::spawn_future_local(async move {
             let what = match under {
                 0 => format!("{shown} and every message in it"),
@@ -311,10 +313,12 @@ impl Window {
             } else {
                 "deleted from the server for good"
             };
-            let ask = adw::AlertDialog::new(
-                Some(&format!("Delete {shown}?")),
-                Some(&format!("{what} will be {place}. This can't be undone.")),
-            );
+            let body = if feeds {
+                "Its feeds stay, in no folder.".to_string()
+            } else {
+                format!("{what} will be {place}. This can't be undone.")
+            };
+            let ask = adw::AlertDialog::new(Some(&format!("Delete {shown}?")), Some(&body));
             ask.add_responses(&[("cancel", "_Cancel"), ("delete", "_Delete")]);
             ask.set_response_appearance("delete", adw::ResponseAppearance::Destructive);
             ask.set_close_response("cancel");

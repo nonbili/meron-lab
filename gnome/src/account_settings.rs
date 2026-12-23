@@ -71,10 +71,19 @@ impl Window {
                         .use_markup(false)
                         .activatable(true)
                         .build();
-                    row.add_prefix(&adw::Avatar::new(
-                        32,
-                        Some(&str_of(account, "display_name")),
-                        true,
+                    row.add_prefix(&w.account_avatar(account, 32));
+                    let step = |step: i32| -> Rc<dyn Fn()> {
+                        let (w, id) = (Rc::downgrade(&w), str_of(account, "id"));
+                        Rc::new(move || {
+                            if let Some(w) = w.upgrade() {
+                                w.move_account(&id, step);
+                            }
+                        })
+                    };
+                    row.add_suffix(&crate::ask::menu(
+                        "view-more-symbolic",
+                        "Account Order",
+                        vec![("Move Up", step(-1)), ("Move Down", step(1))],
                     ));
                     row.add_suffix(&gtk::Image::from_icon_name("go-next-symbolic"));
                     let (w, id) = (Rc::downgrade(&w), str_of(account, "id"));
@@ -90,22 +99,36 @@ impl Window {
                     .title("Add Account…")
                     .start_icon_name("list-add-symbolic")
                     .build();
-                let (w, dialog) = (Rc::downgrade(&w), dialog.downgrade());
+                let (weak, dialog) = (Rc::downgrade(&w), dialog.downgrade());
                 add.connect_activated(move |_| {
                     if let Some(dialog) = dialog.upgrade() {
                         dialog.close();
                     }
-                    if let Some(w) = w.upgrade() {
+                    if let Some(w) = weak.upgrade() {
                         w.add_account();
                     }
                 });
                 group.add(&add);
+                if !w.has_local_folders() {
+                    let local = adw::ButtonRow::builder()
+                        .title("Add Local Folders")
+                        .start_icon_name("folder-new-symbolic")
+                        .build();
+                    let w = Rc::downgrade(&w);
+                    local.connect_activated(move |_| {
+                        if let Some(w) = w.upgrade() {
+                            w.add_local_folders();
+                        }
+                    });
+                    group.add(&local);
+                }
                 page.add(&group);
                 shown.replace(Some(group));
             })
         };
         fill();
         dialog.add(&page);
+        dialog.add(&self.general_page());
         // Names may have changed on an account's page.
         self.accounts_changed.replace(Some(fill));
         let w = Rc::downgrade(self);
@@ -119,7 +142,7 @@ impl Window {
 
     /// Change one of an account's settings, then read the accounts again.
     /// Whether it took.
-    async fn set_account(self: &Rc<Self>, method: &str, params: Value) -> bool {
+    pub async fn set_account(self: &Rc<Self>, method: &str, params: Value) -> bool {
         let result = self.core.call(method, params).await;
         if let Err(err) = &result {
             self.say_in_front(&format!("Couldn't change the account: {err}"));
@@ -131,7 +154,7 @@ impl Window {
     }
 
     /// Say something over the open dialog, which covers the window's toasts.
-    fn say_in_front(&self, text: &str) {
+    pub fn say_in_front(&self, text: &str) {
         let front = self
             .window
             .visible_dialog()
@@ -144,7 +167,7 @@ impl Window {
         }
     }
 
-    fn account(&self, id: &str) -> Option<Value> {
+    pub fn account(&self, id: &str) -> Option<Value> {
         self.accounts
             .borrow()
             .iter()
@@ -170,6 +193,8 @@ impl Window {
                 "account.setSenderName",
             ));
         }
+        about.add(&self.picture_row(&account));
+        about.add(&self.color_row(&account));
         page.add(&about);
 
         if mail {
@@ -214,12 +239,34 @@ impl Window {
                 false,
             ));
         }
+        if mail {
+            how.add(&self.sent_copy_row(&account));
+            how.add(&self.invite_calendar_row(&account));
+        }
         page.add(&how);
+        if !feeds {
+            page.add(&self.look_group(&account));
+        }
+        if mail {
+            page.add(&self.account_proxy_group(&account));
+            page.add(&self.certificate_group(&account));
+        }
+        if feeds {
+            page.add(&self.feeds_group(&account));
+        }
+        if id == "local" {
+            page.add(&self.local_group());
+        }
 
-        // Local Folders aren't an account to remove.
-        if id != "local" {
+        {
             let end = adw::PreferencesGroup::new();
-            let remove = adw::ButtonRow::builder().title("Remove Account…").build();
+            let remove = adw::ButtonRow::builder()
+                .title(if id == "local" {
+                    "Delete Local Folders…"
+                } else {
+                    "Remove Account…"
+                })
+                .build();
             remove.add_css_class("destructive-action");
             let (w, asking, id) = (Rc::downgrade(self), dialog.downgrade(), id.to_string());
             remove.connect_activated(move |_| {
@@ -286,7 +333,7 @@ impl Window {
 
     /// A switch for one of the account's settings; `inverted` when it is on
     /// for the setting being off.
-    fn switch_row(
+    pub fn switch_row(
         self: &Rc<Self>,
         account: &Value,
         title: &str,
@@ -571,7 +618,9 @@ impl Window {
             return;
         };
         let name = str_of(&account, "display_name");
-        let kept = if is_feeds(&account) {
+        let kept = if id == "local" {
+            "Every folder and message in them will be deleted from this computer for good. This can't be undone."
+        } else if is_feeds(&account) {
             "Its feeds and their articles will be deleted from this computer."
         } else {
             "Its mail will be deleted from this computer. What is on the server stays there."

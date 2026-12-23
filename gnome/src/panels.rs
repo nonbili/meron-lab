@@ -28,7 +28,13 @@ pub struct Panels {
     contacts: RefCell<Vec<Value>>,
     mini: gtk::Calendar,
     agenda: gtk::Box,
-    tasks_title: gtk::Label,
+    pub tasks_title: gtk::Label,
+    /// The title opens the lists to choose from.
+    pub tasks_switch: gtk::MenuButton,
+    pub task_list_action: gio::SimpleAction,
+    /// The list picked there, and the open tasks shown, in order.
+    pub picked_list: RefCell<String>,
+    pub open_tasks: RefCell<Vec<String>>,
     tasks_entry: gtk::Entry,
     tasks_list: gtk::ListBox,
     done_list: gtk::ListBox,
@@ -43,8 +49,8 @@ pub struct Panels {
     /// Whether the list keeps only due days, not times (Google Tasks).
     date_only: Cell<bool>,
     /// Whether the server lets this device change the list (CalDAV).
-    read_only: Cell<bool>,
-    list_id: RefCell<String>,
+    pub read_only: Cell<bool>,
+    pub list_id: RefCell<String>,
 
     /// The full calendar: a month at a time.
     pub full: adw::ToolbarView,
@@ -169,15 +175,9 @@ impl Panels {
             .connect_page_size_notify(move |_| on_resize());
         done_expander.connect_expanded_notify(move |_| later());
         let list_menu = gio::Menu::new();
-        list_menu.append_item(&notice_item("New List…", "Task lists aren't available yet"));
-        list_menu.append_item(&notice_item(
-            "Rename List…",
-            "Task lists aren't available yet",
-        ));
-        list_menu.append_item(&notice_item(
-            "Clear Completed",
-            "Clearing tasks isn't available yet",
-        ));
+        list_menu.append(Some("Rename List…"), Some("win.task-list-rename"));
+        list_menu.append(Some("Clear Completed"), Some("win.task-list-clear"));
+        list_menu.append(Some("Delete List"), Some("win.task-list-delete"));
         let list_button = gtk::MenuButton::builder()
             .icon_name("view-more-symbolic")
             .tooltip_text("List Actions")
@@ -187,9 +187,17 @@ impl Panels {
         let tasks_toasts = adw::ToastOverlay::new();
         tasks_toasts.set_child(Some(&tasks_box));
         let tasks_title = label("Tasks", &["heading"]);
+        let title_line = gtk::Box::new(gtk::Orientation::Horizontal, 4);
+        title_line.append(&tasks_title);
+        title_line.append(&gtk::Image::from_icon_name("pan-down-symbolic"));
+        let tasks_switch = gtk::MenuButton::builder()
+            .child(&title_line)
+            .tooltip_text("Switch List")
+            .css_classes(["flat"])
+            .build();
         let tasks = panel_page(
             "checkbox-checked-symbolic",
-            &tasks_title,
+            &tasks_switch,
             &[list_button.upcast()],
             &tasks_toasts,
         );
@@ -256,6 +264,14 @@ impl Panels {
             mini,
             agenda,
             tasks_title,
+            tasks_switch,
+            task_list_action: gio::SimpleAction::new_stateful(
+                "task-list",
+                Some(glib::VariantTy::STRING),
+                &"".to_variant(),
+            ),
+            picked_list: RefCell::default(),
+            open_tasks: RefCell::default(),
             tasks_entry,
             tasks_list,
             done_list,
@@ -671,7 +687,7 @@ impl Window {
         });
     }
 
-    fn load_tasks(self: Rc<Self>) {
+    pub fn load_tasks(self: Rc<Self>) {
         glib::spawn_future_local(async move {
             let lists = match self.core.call("tasks.lists", json!({})).await {
                 Ok(lists) => lists,
@@ -680,7 +696,7 @@ impl Window {
                     return;
                 }
             };
-            let list_id = str_of(&lists, "default_list_id");
+            let list_id = crate::task_lists::shown_list(&lists, &self.panels.picked_list.borrow());
             let list = lists["lists"]
                 .as_array()
                 .and_then(|lists| lists.iter().find(|list| str_of(list, "id") == list_id));
@@ -731,6 +747,7 @@ impl Window {
             self.panels.tasks_list.remove_all();
             self.panels.done_list.remove_all();
             let mut done = 0;
+            let mut open = Vec::new();
             for task in &tasks {
                 let finished = task["done"].as_bool().unwrap_or(false);
                 let row = self.clone().task_row(task, &mut previous);
@@ -738,9 +755,19 @@ impl Window {
                     done += 1;
                     self.panels.done_list.append(&row);
                 } else {
+                    open.push(str_of(task, "id"));
+                    if !self.panels.read_only.get() {
+                        self.sortable_task(&row, &str_of(task, "id"));
+                    }
                     self.panels.tasks_list.append(&row);
                 }
             }
+            self.panels.open_tasks.replace(open);
+            self.show_task_lists(
+                lists["lists"].as_array().map_or(&[], Vec::as_slice),
+                &list_id,
+                done > 0,
+            );
             self.panels
                 .done_expander
                 .set_label(Some(&format!("Completed ({done})")));
@@ -763,7 +790,7 @@ impl Window {
 
     /// Says a task call failed: over My Tasks while it is shown, else over
     /// the window, so a save that failed after leaving it is not missed.
-    fn task_error(&self, err: &str) {
+    pub fn task_error(&self, err: &str) {
         let toasts = if self.side.shows_sidebar() && self.panel() == "tasks" {
             &self.panels.tasks_toasts
         } else {
@@ -774,7 +801,7 @@ impl Window {
 
     /// Shows a notice over My Tasks, with an Undo when the change can be
     /// taken back. Undone, the core's "tasks.changed" redraws the list.
-    fn notify(self: &Rc<Self>, notice: Notice) {
+    pub fn notify(self: &Rc<Self>, notice: Notice) {
         let toast = adw::Toast::new(notice.text);
         if let Some((method, params)) = notice.undo {
             toast.set_button_label(Some("Undo"));
@@ -1051,7 +1078,7 @@ impl Window {
 /// it is open beside the rest.
 fn panel_page(
     icon: &str,
-    title: &gtk::Label,
+    title: &impl IsA<gtk::Widget>,
     end: &[gtk::Widget],
     content: &impl IsA<gtk::Widget>,
 ) -> adw::ToolbarView {

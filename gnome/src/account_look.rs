@@ -1,0 +1,443 @@
+//! How an account looks and what it keeps: its color and picture, the
+//! background and formatting of its conversations, its place in the list, and
+//! where its sent mail and accepted invitations go.
+
+use super::{Window, ask, is_feeds, str_of};
+use adw::prelude::*;
+use gtk::{gdk, gio, glib};
+use serde_json::{Value, json};
+use std::rc::Rc;
+
+/// The largest pictures taken, as on desktop.
+const AVATAR_MAX: usize = 5 * 1024 * 1024;
+const WALLPAPER_MAX: usize = 10 * 1024 * 1024;
+
+const PICTURES: &[&str] = &["png", "jpg", "jpeg", "gif", "webp"];
+
+/// Meron's backgrounds that are pictures, by the ID it stores. Its drawn
+/// patterns are the other apps' own; an account set to one shows plain here.
+const WALLPAPERS: [(&str, &str); 14] = [
+    ("aurora", "Aurora"),
+    ("breeze", "Soft Breeze"),
+    ("desert", "Desert Dunes"),
+    ("forest", "Forest Mist"),
+    ("galaxy", "Spiral Galaxy"),
+    ("marble", "Sleek Marble"),
+    ("mountain", "Mountain Range"),
+    ("nebula", "Nebula"),
+    ("ocean", "Tranquil Ocean"),
+    ("raindrops", "Raindrops"),
+    ("sakura", "Sakura Watercolor"),
+    ("shapes", "Abstract Shapes"),
+    ("sunset", "Sunset Glow"),
+    ("vintage", "Vintage Parchment"),
+];
+
+/// What a picture is by its first bytes, whatever its name says.
+pub fn picture_type(bytes: &[u8]) -> Option<&'static str> {
+    if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+        Some("png")
+    } else if bytes.starts_with(b"\xff\xd8\xff") {
+        Some("jpg")
+    } else if bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a") {
+        Some("gif")
+    } else if bytes.len() > 12 && bytes.starts_with(b"RIFF") && &bytes[8..12] == b"WEBP" {
+        Some("webp")
+    } else {
+        None
+    }
+}
+
+fn hex(color: &gdk::RGBA) -> String {
+    let part = |value: f32| (value.clamp(0.0, 1.0) * 255.0).round() as u8;
+    format!(
+        "#{:02x}{:02x}{:02x}",
+        part(color.red()),
+        part(color.green()),
+        part(color.blue())
+    )
+}
+
+/// `ids` with `id` one place up or down. None at the ends.
+fn shifted(ids: &[String], id: &str, step: i32) -> Option<Vec<String>> {
+    let at = ids.iter().position(|known| known == id)?;
+    let to = usize::try_from(at as i32 + step)
+        .ok()
+        .filter(|to| *to < ids.len())?;
+    let mut ids = ids.to_vec();
+    ids.swap(at, to);
+    Some(ids)
+}
+
+impl Window {
+    /// The account's picture, or its initials.
+    pub fn account_avatar(&self, account: &Value, size: i32) -> adw::Avatar {
+        let avatar = adw::Avatar::new(size, Some(&str_of(account, "display_name")), true);
+        let picture = str_of(account, "avatar_url");
+        let texture = picture
+            .strip_prefix("/media/")
+            .and_then(|key| self.core.profile.media_file(key))
+            .and_then(|file| gdk::Texture::from_filename(file).ok());
+        avatar.set_custom_image(texture.as_ref());
+        avatar
+    }
+
+    /// The color marking an account's rows in lists that mix accounts.
+    pub fn account_mark(&self, id: &str) -> Option<gtk::Label> {
+        let color = self
+            .account(id)
+            .and_then(|account| account["color"].as_str().map(str::to_string))
+            .filter(|color| gdk::RGBA::parse(color.as_str()).is_ok())?;
+        let mark = gtk::Label::builder()
+            .use_markup(true)
+            .label(format!("<span foreground=\"{color}\">●</span>"))
+            .valign(gtk::Align::Center)
+            .build();
+        mark.add_css_class("caption");
+        // Said by the row already, which names who wrote.
+        mark.set_accessible_role(gtk::AccessibleRole::Presentation);
+        Some(mark)
+    }
+
+    // feature: accounts.appearance
+    pub fn picture_row(self: &Rc<Self>, account: &Value) -> adw::ActionRow {
+        let row = adw::ActionRow::builder().title("Picture").build();
+        let avatar = self.account_avatar(account, 40);
+        row.add_prefix(&avatar);
+        let choose = gtk::Button::builder()
+            .label("Choose…")
+            .valign(gtk::Align::Center)
+            .build();
+        let remove = gtk::Button::builder()
+            .icon_name("user-trash-symbolic")
+            .tooltip_text("Remove Picture")
+            .valign(gtk::Align::Center)
+            .css_classes(["flat"])
+            .visible(!str_of(account, "avatar_url").is_empty())
+            .build();
+        row.add_suffix(&remove);
+        row.add_suffix(&choose);
+        let set = {
+            let (w, id) = (Rc::downgrade(self), str_of(account, "id"));
+            let (avatar, remove) = (avatar.downgrade(), remove.downgrade());
+            Rc::new(move |url: String| {
+                let Some(w) = w.upgrade() else { return };
+                let (id, avatar, remove) = (id.clone(), avatar.clone(), remove.clone());
+                glib::spawn_future_local(async move {
+                    let params = json!({ "account": id, "avatar_url": url });
+                    if !w.set_account("account.setAvatar", params).await {
+                        return;
+                    }
+                    if let (Some(avatar), Some(remove), Some(account)) =
+                        (avatar.upgrade(), remove.upgrade(), w.account(&id))
+                    {
+                        let now = w.account_avatar(&account, 40);
+                        avatar.set_custom_image(now.custom_image().as_ref());
+                        remove.set_visible(!url.is_empty());
+                    }
+                });
+            })
+        };
+        let clearing = set.clone();
+        remove.connect_clicked(move |_| clearing(String::new()));
+        let (w, id) = (Rc::downgrade(self), str_of(account, "id"));
+        choose.connect_clicked(move |_| {
+            let Some(w) = w.upgrade() else { return };
+            let (id, set) = (id.clone(), set.clone());
+            glib::spawn_future_local(async move {
+                if let Some(url) = w.pick_picture(&id, "avatars", AVATAR_MAX).await {
+                    set(url);
+                }
+            });
+        });
+        row
+    }
+
+    /// Have the user pick a picture, and keep it with the account's others.
+    /// The address the account refers to it by.
+    async fn pick_picture(&self, account: &str, kind: &str, most: usize) -> Option<String> {
+        let path = ask::open_file(&self.window, "Choose a Picture", "Pictures", PICTURES).await?;
+        let kept = match ask::read_bytes(&path).await {
+            Ok(bytes) if bytes.len() > most => {
+                Err(format!("choose one of {} MB or less", most / 1024 / 1024))
+            }
+            Ok(bytes) => match picture_type(&bytes) {
+                Some(ext) => self
+                    .core
+                    .profile
+                    .keep_picture(kind, account, &bytes, ext)
+                    .map_err(|err| err.to_string()),
+                None => Err("choose a PNG, JPEG, GIF or WebP picture".to_string()),
+            },
+            Err(err) => Err(err),
+        };
+        match kept {
+            Ok(url) => Some(url),
+            Err(err) => {
+                self.say_in_front(&format!("Couldn't use this picture: {err}"));
+                None
+            }
+        }
+    }
+
+    pub fn color_row(self: &Rc<Self>, account: &Value) -> adw::ActionRow {
+        let row = adw::ActionRow::builder()
+            .title("Color")
+            .subtitle("Marks its messages in lists of several accounts")
+            .build();
+        let current = account["color"].as_str().unwrap_or_default().to_string();
+        let button = gtk::ColorDialogButton::new(Some(
+            gtk::ColorDialog::builder().with_alpha(false).build(),
+        ));
+        button.set_valign(gtk::Align::Center);
+        button.set_rgba(
+            &gdk::RGBA::parse(current.as_str()).unwrap_or(gdk::RGBA::new(0.5, 0.5, 0.5, 1.0)),
+        );
+        let clear = gtk::Button::builder()
+            .icon_name("edit-clear-symbolic")
+            .tooltip_text("No Color")
+            .valign(gtk::Align::Center)
+            .css_classes(["flat"])
+            .visible(!current.is_empty())
+            .build();
+        row.add_suffix(&clear);
+        row.add_suffix(&button);
+        let set = {
+            let (w, id, clear) = (
+                Rc::downgrade(self),
+                str_of(account, "id"),
+                clear.downgrade(),
+            );
+            Rc::new(move |color: String| {
+                let Some(w) = w.upgrade() else { return };
+                let params = json!({ "id": id, "color": color });
+                if let Some(clear) = clear.upgrade() {
+                    clear.set_visible(!color.is_empty());
+                }
+                glib::spawn_future_local(async move {
+                    w.set_account("account.setColor", params).await;
+                    w.reload_quiet();
+                });
+            })
+        };
+        let picking = set.clone();
+        button.connect_rgba_notify(move |button| picking(hex(&button.rgba())));
+        clear.connect_clicked(move |_| set(String::new()));
+        row
+    }
+
+    /// Whether a copy of sent mail is saved to the Sent folder.
+    pub fn sent_copy_row(self: &Rc<Self>, account: &Value) -> adw::ComboRow {
+        let values = [Value::Null, json!(true), json!(false)];
+        let at = values
+            .iter()
+            .position(|value| *value == account["save_sent_copy"])
+            .unwrap_or(0);
+        let (w, id) = (Rc::downgrade(self), str_of(account, "id"));
+        ask::combo(
+            "Keep a Copy of Sent Mail",
+            "Some providers keep one themselves",
+            &["Provider's Default", "Always", "Never"].map(String::from),
+            at,
+            move |picked| {
+                let params = json!({ "id": id, "value": values[picked] });
+                let w = w.upgrade();
+                async move {
+                    match w {
+                        Some(w) => w.set_account("account.setSaveSentCopy", params).await,
+                        None => false,
+                    }
+                }
+            },
+        )
+    }
+
+    /// The calendar accepted invitations go in, filled in as the calendars
+    /// are read.
+    pub fn invite_calendar_row(self: &Rc<Self>, account: &Value) -> adw::ActionRow {
+        let slot = adw::ActionRow::builder()
+            .title("Calendar for Accepted Invitations")
+            .build();
+        let (w, account, row) = (Rc::downgrade(self), account.clone(), slot.downgrade());
+        glib::spawn_future_local(async move {
+            let Some(w) = w.upgrade() else { return };
+            let known = w.core.call("caldav.calendars", json!({})).await;
+            let known = known.unwrap_or_default();
+            let mut names = vec!["Default".to_string(), "This Computer".to_string()];
+            let mut values = vec![Value::Null, json!("")];
+            for calendar in known["calendars"].as_array().into_iter().flatten() {
+                if calendar["writable"] == true {
+                    names.push(format!(
+                        "{} — {}",
+                        str_of(calendar, "name"),
+                        str_of(calendar, "account_name")
+                    ));
+                    values.push(calendar["id"].clone());
+                }
+            }
+            let Some(row) = row.upgrade() else { return };
+            let model = gtk::StringList::new(&names.iter().map(String::as_str).collect::<Vec<_>>());
+            let at = values
+                .iter()
+                .position(|value| *value == account["invite_calendar"])
+                .unwrap_or(0);
+            let choice = gtk::DropDown::builder()
+                .model(&model)
+                .selected(at as u32)
+                .valign(gtk::Align::Center)
+                .build();
+            let id = str_of(&account, "id");
+            let weak = Rc::downgrade(&w);
+            choice.connect_selected_notify(move |choice| {
+                let Some(w) = weak.upgrade() else { return };
+                let params = json!({ "id": id, "value": values[choice.selected() as usize] });
+                glib::spawn_future_local(async move {
+                    w.set_account("account.setInviteCalendar", params).await;
+                });
+            });
+            row.add_suffix(&choice);
+        });
+        slot
+    }
+
+    // feature: accounts.wallpaper
+    pub fn wallpaper_row(self: &Rc<Self>, account: &Value) -> adw::ComboRow {
+        let mut names = vec!["Plain".to_string()];
+        names.extend(WALLPAPERS.iter().map(|(_, name)| name.to_string()));
+        names.push("Your Picture…".to_string());
+        let last = names.len() - 1;
+        let current = &account["chat_wallpaper"];
+        let at = match current["kind"].as_str() {
+            Some("custom") => last,
+            Some("preset") => WALLPAPERS
+                .iter()
+                .position(|(id, _)| current["presetId"].as_str() == Some(id))
+                .map_or(0, |at| at + 1),
+            _ => 0,
+        };
+        let (w, id) = (Rc::downgrade(self), str_of(account, "id"));
+        ask::combo("Conversation Background", "", &names, at, move |picked| {
+            let (w, id) = (w.upgrade(), id.clone());
+            async move {
+                let Some(w) = w else { return false };
+                let wallpaper = if picked == 0 {
+                    Value::Null
+                } else if picked == last {
+                    match w.pick_picture(&id, "wallpapers", WALLPAPER_MAX).await {
+                        Some(url) => json!({ "kind": "custom", "url": url }),
+                        None => return false,
+                    }
+                } else {
+                    json!({ "kind": "preset", "presetId": WALLPAPERS[picked - 1].0 })
+                };
+                let params = json!({ "id": id, "wallpaper": wallpaper });
+                w.set_account("account.setChatWallpaper", params).await
+            }
+        })
+    }
+
+    /// The picture behind an account's conversations, if it has one.
+    pub fn wallpaper(&self, account: &str) -> Option<gtk::Picture> {
+        let account = self.account(account)?;
+        let chosen = &account["chat_wallpaper"];
+        let texture = match chosen["kind"].as_str()? {
+            "custom" => {
+                let url = str_of(chosen, "url");
+                let file = self.core.profile.media_file(url.strip_prefix("/media/")?)?;
+                gdk::Texture::from_filename(file).ok()?
+            }
+            _ => {
+                let id = str_of(chosen, "presetId");
+                WALLPAPERS.iter().find(|(known, _)| *known == id)?;
+                let path = format!("/jp/nonbili/meron/wallpapers/{id}.png");
+                // Checked first: a missing resource is a crash.
+                gio::resources_get_info(&path, gio::ResourceLookupFlags::NONE).ok()?;
+                gdk::Texture::from_resource(&path)
+            }
+        };
+        let picture = gtk::Picture::builder()
+            .paintable(&texture)
+            .content_fit(gtk::ContentFit::Cover)
+            .can_shrink(true)
+            .can_target(false)
+            .accessible_role(gtk::AccessibleRole::Presentation)
+            .build();
+        picture.add_css_class("wallpaper");
+        Some(picture)
+    }
+
+    /// Whether the account's conversations open with their own formatting.
+    pub fn shows_formatting(&self, account: &str) -> bool {
+        self.account(account)
+            .and_then(|account| account["conversation_html"].as_bool())
+            .unwrap_or(false)
+    }
+
+    /// Move an account up or down the strip.
+    pub fn move_account(self: &Rc<Self>, id: &str, step: i32) {
+        let ids: Vec<String> = self
+            .accounts
+            .borrow()
+            .iter()
+            .map(|account| str_of(account, "id"))
+            .collect();
+        let Some(ids) = shifted(&ids, id, step) else {
+            return;
+        };
+        let w = self.clone();
+        glib::spawn_future_local(async move {
+            w.set_account("account.reorder", json!({ "accounts": ids }))
+                .await;
+            w.select_shown_mailbox();
+        });
+    }
+
+    /// The group of how the account's conversations look.
+    pub fn look_group(self: &Rc<Self>, account: &Value) -> adw::PreferencesGroup {
+        let group = adw::PreferencesGroup::builder()
+            .title("Conversations")
+            .build();
+        if !is_feeds(account) {
+            group.add(&self.switch_row(
+                account,
+                "Show Original Formatting",
+                "Turned off, messages show as plain text",
+                "conversation_html",
+                "account.setConversationHtml",
+                false,
+            ));
+        }
+        group.add(&self.wallpaper_row(account));
+        group
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_picture_is_known_by_its_bytes() {
+        assert_eq!(picture_type(b"\x89PNG\r\n\x1a\nrest"), Some("png"));
+        assert_eq!(picture_type(b"\xff\xd8\xff\xe0"), Some("jpg"));
+        assert_eq!(picture_type(b"RIFF0000WEBPVP8 "), Some("webp"));
+        assert_eq!(picture_type(b"RIFF0000WAVEfmt "), None);
+        assert_eq!(picture_type(b"<svg></svg>"), None);
+    }
+
+    #[test]
+    fn a_color_is_written_as_the_core_takes_it() {
+        assert_eq!(hex(&gdk::RGBA::new(1.0, 0.5, 0.0, 1.0)), "#ff8000");
+        assert_eq!(hex(&gdk::RGBA::parse("#0ea5b7").unwrap()), "#0ea5b7");
+    }
+
+    #[test]
+    fn an_account_moves_one_place() {
+        let ids = ["a", "b", "c"].map(String::from);
+        assert_eq!(shifted(&ids, "b", -1).unwrap(), ["b", "a", "c"]);
+        assert_eq!(shifted(&ids, "b", 1).unwrap(), ["a", "c", "b"]);
+        assert_eq!(shifted(&ids, "a", -1), None);
+        assert_eq!(shifted(&ids, "c", 1), None);
+        assert_eq!(shifted(&ids, "gone", 1), None);
+    }
+}

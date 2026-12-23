@@ -153,6 +153,13 @@ impl Window {
             })
             .collect();
 
+        let feeds = adw::ActionRow::builder()
+            .title("Subscribe to Feeds")
+            .subtitle("Read websites here, over RSS or Atom")
+            .activatable(true)
+            .build();
+        feeds.add_suffix(&gtk::Image::from_icon_name("go-next-symbolic"));
+        providers.add(&feeds);
         let page = adw::PreferencesPage::new();
         page.add(&providers);
         page.add(&sign_in);
@@ -235,6 +242,13 @@ impl Window {
         });
         let going_back = to_form.clone();
         back.connect_clicked(move |_| going_back());
+        let (w, closing) = (self.clone(), dialog.downgrade());
+        feeds.connect_activated(move |_| {
+            if let Some(dialog) = closing.upgrade() {
+                dialog.close();
+            }
+            w.add_feed_account();
+        });
         let (reopen, window) = (sign_in_url.clone(), self.window.clone());
         open_again.connect_clicked(move |_| open_uri(&window, &reopen.borrow()));
 
@@ -410,7 +424,7 @@ impl Window {
                     {
                         connect.extend(account.clone());
                     }
-                    match w.core.call("account.connect", connect).await {
+                    match w.connect_account(connect).await {
                         Ok(_) => w.account_added(&dialog, &address),
                         Err(err) => failed(format!("Couldn't add the account: {err}")),
                     }
@@ -542,7 +556,7 @@ impl Window {
                     "sender_name": sender,
                     "provider": "custom",
                 });
-                match w.core.call("account.connect", connect).await {
+                match w.connect_account(connect).await {
                     Ok(_) => w.account_added(&dialog, &address),
                     Err(err) => {
                         add.set_label("Add");

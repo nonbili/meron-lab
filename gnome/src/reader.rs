@@ -242,7 +242,8 @@ impl Window {
                 search.run();
             })
         };
-        fill(false);
+        let formatted_first = self.shows_formatting(&ids.account);
+        fill(formatted_first);
         // Only offered when a message has formatting of its own.
         let formatting = messages
             .borrow()
@@ -451,7 +452,19 @@ impl Window {
         revealer.set_transition_duration(250);
         conversation.set_hexpand(true);
         let page = gtk::Box::new(gtk::Orientation::Horizontal, 0);
-        page.append(&conversation);
+        // The account's background, still behind the scrolling messages.
+        match self.wallpaper(&ids.account) {
+            Some(picture) => {
+                let behind = gtk::Overlay::builder()
+                    .child(&picture)
+                    .hexpand(true)
+                    .build();
+                behind.add_overlay(&conversation);
+                behind.set_measure_overlay(&conversation, true);
+                page.append(&behind);
+            }
+            None => page.append(&conversation),
+        }
         page.append(&revealer);
         page
     }
@@ -694,6 +707,8 @@ impl Window {
                 )
                 .build();
             toggle.add_css_class("flat");
+            // As the account's conversations open.
+            toggle.set_active(self.shows_formatting(&ids.account));
             toggle.connect_toggled(move |toggle| show(toggle.is_active()));
             more_box.append(&toggle);
         }

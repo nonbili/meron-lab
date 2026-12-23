@@ -204,9 +204,25 @@ impl Profile {
         self.media.with_file_name(folder)
     }
 
+    /// The folder of the profile's databases.
+    pub fn folder(&self) -> &Path {
+        self.db.parent().unwrap_or(Path::new("/"))
+    }
+
     /// Keeps an account's photo as the desktop app does, and returns the
     /// address the account refers to it by.
     pub fn keep_avatar(&self, account: &str, bytes: &[u8], ext: &str) -> std::io::Result<String> {
+        self.keep_picture("avatars", account, bytes, ext)
+    }
+
+    /// The same for any of its pictures; `kind` is one of USER_MEDIA_KINDS.
+    pub fn keep_picture(
+        &self,
+        kind: &str,
+        account: &str,
+        bytes: &[u8],
+        ext: &str,
+    ) -> std::io::Result<String> {
         let folder: String = account
             .chars()
             .map(|c| {
@@ -218,10 +234,10 @@ impl Profile {
             })
             .collect();
         let name = format!("{}.{ext}", gtk::glib::uuid_string_random());
-        let dir = self.user_media.join("avatars").join(&folder);
+        let dir = self.user_media.join(kind).join(&folder);
         std::fs::create_dir_all(&dir)?;
         std::fs::write(dir.join(&name), bytes)?;
-        Ok(format!("/media/avatars/{folder}/{name}"))
+        Ok(format!("/media/{kind}/{folder}/{name}"))
     }
 }
 

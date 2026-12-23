@@ -14,4 +14,9 @@ fn main() {
         "data/meron.gresource.xml",
         "meron.gresource",
     );
+    glib_build_tools::compile_resources(
+        &[root.join("desktop/frontend/src/assets/wallpapers")],
+        "data/wallpapers.gresource.xml",
+        "wallpapers.gresource",
+    );
 }

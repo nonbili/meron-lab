@@ -19,23 +19,23 @@ than the core, so other frontends can't use it as it is
 | Find server settings automatically | ✓ | ✓ | ✓ |
 | Sign in with Google or Microsoft | ✓ | ✓ | ✓ |
 | Finish signing in with Google or Microsoft from another computer ⚙ | ✓ | – | ◐ |
-| Local account without a server | ✓ | – | – |
-| Back up and restore a local account | ✓ | – | – |
+| Local account without a server | ✓ | ✓ | – |
+| Back up and restore a local account | ✓ | ✓ | – |
 | Remove an account | ✓ | ✓ | ✓ |
-| Reorder accounts | ✓ | – | ✓ |
-| Account name, color and picture | ✓ | ◐ | ✓ |
+| Reorder accounts | ✓ | ✓ | ✓ |
+| Account name, color and picture | ✓ | ✓ | ✓ |
 | Sender name, aliases and signature | ✓ | ✓ | ✓ |
 | Choose which accounts the unified inbox shows | ✓ | ✓ | ✓ |
 | Pause an account | ✓ | ✓ | ✓ |
 | Mute an account | ✓ | ✓ | ✓ |
-| Proxy per account | ✓ | – | ✓ |
-| Proxy for the whole app | – | – | ✓ |
-| Trust a server's own certificate | ✓ | – | ✓ |
-| Choose whether to keep a copy of sent mail | ✓ | – | ✓ |
+| Proxy per account | ✓ | ✓ | ✓ |
+| Proxy for the whole app | – | ✓ | ✓ |
+| Trust a server's own certificate | ✓ | ✓ | ✓ |
+| Choose whether to keep a copy of sent mail | ✓ | ✓ | ✓ |
 | Load remote images per account | ✓ | ✓ | ✓ |
-| Show conversations as formatted mail or plain chat | ✓ | – | ✓ |
-| Chat wallpaper per account | ✓ | – | ✓ |
-| Calendar for accepted invitations | ✓ | – | ✓ |
+| Show conversations as formatted mail or plain chat | ✓ | ✓ | ✓ |
+| Chat wallpaper per account | ✓ | ✓ | ✓ |
+| Calendar for accepted invitations | ✓ | ✓ | ✓ |
 
 ## Mail
 
@@ -54,7 +54,7 @@ than the core, so other frontends can't use it as it is
 | Create, rename and delete folders | ✓ | ✓ | ✓ |
 | Notifications per folder | ✓ | – | ✓ |
 | Empty a folder | ✓ | – | ✓ |
-| Check for new mail now | ✓ | – | ✓ |
+| Check for new mail now | ✓ | ✓ | ✓ |
 | Tags | ✓ | – | ✓ |
 | Conversations with a contact | ✓ | – | ✓ |
 | Open attachments | ✓ | ✓ | ✓ |
@@ -94,18 +94,18 @@ than the core, so other frontends can't use it as it is
 
 | Feature | Desktop & Web | GNOME | Mobile |
 |---|:---:|:---:|:---:|
-| RSS account | ✓ | – | ✓ |
-| Add feeds | ✓ | – | ✓ |
-| Rename, move and remove feeds | ✓ | – | ✓ |
-| File feeds in folders | ✓ | – | ✓ |
-| Set title filters, offline downloads and article retention per feed | ✓ | – | ✓ |
+| RSS account | ✓ | ✓ | ✓ |
+| Add feeds | ✓ | ✓ | ✓ |
+| Rename, move and remove feeds | ✓ | ✓ | ✓ |
+| File feeds in folders | ✓ | ✓ | ✓ |
+| Set title filters, offline downloads and article retention per feed | ✓ | ✓ | ✓ |
 | Read feed items | ✓ | ✓ | ✓ |
 | Mark feed items as read | ✓ | ✓ | ✓ |
 | Mark a whole feed as read | ✓ | ✓ | ✓ |
 | Star feed items | ✓ | ✓ | ✓ |
-| Check feeds now | ✓ | – | ✓ |
-| How often feeds are checked | ✓ | – | ✓ |
-| Import and export OPML | ✓ | – | ✓ |
+| Check feeds now | ✓ | ✓ | ✓ |
+| How often feeds are checked | ✓ | ✓ | ✓ |
+| Import and export OPML | ✓ | ✓ | ✓ |
 
 ## Calendar
 
@@ -118,7 +118,7 @@ than the core, so other frontends can't use it as it is
 | Answer invitations | ✓ | – | ✓ |
 | CalDAV accounts | ✓ | – | ✓ |
 | Google Calendar | ✓ | – | ✓ |
-| Create, change and hide calendars | ✓ | – | ✓ |
+| Create, change and hide calendars | ✓ | ◐ | ✓ |
 | Event reminders | – | – | ✓ |
 
 ## Tasks
@@ -129,9 +129,9 @@ than the core, so other frontends can't use it as it is
 | Add tasks | ✓ | ✓ | ✓ |
 | Complete tasks | ✓ | ✓ | ✓ |
 | Change and delete tasks | ✓ | ✓ | ✓ |
-| Reorder tasks | ✓ | – | ✓ |
-| Clear completed tasks | ✓ | – | ✓ |
-| Create, rename and delete lists | ✓ | – | ✓ |
+| Reorder tasks | ✓ | ✓ | ✓ |
+| Clear completed tasks | ✓ | ✓ | ✓ |
+| Create, rename and delete lists | ✓ | ✓ | ✓ |
 | Tasks for a conversation | ✓ | ✓ | ✓ |
 | Tasks from CalDAV | ✓ | – | ✓ |
 | Google Tasks | ✓ | – | ✓ |
@@ -196,7 +196,7 @@ belongs to a feature there, or under `infrastructure`.
 | Command | Desktop & Web | GNOME | Mobile |
 |---|:---:|:---:|:---:|
 | `account.setAliasSmtp` | ✓ | – | ✓ |
-| `account.setRSSRetention` | ✓ | – | ✓ |
+| `account.setRSSRetention` | ✓ | ✓ | ✓ |
 | `app.holdQuit` | ✓ | – | – |
 | `calendar.get` | ✓ | – | ✓ |
 | `mail.react` | ✓ | – | ✓ |
@@ -220,4 +220,4 @@ belongs to a feature there, or under `infrastructure`.
 
 | | Desktop & Web | GNOME | Mobile |
 |---|:---:|:---:|:---:|
-| Features supported | 120 of 123 | 37 of 123 | 94 of 123 |
+| Features supported | 120 of 123 | 60 of 123 | 94 of 123 |
