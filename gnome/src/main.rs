@@ -49,6 +49,7 @@ mod mailto;
 mod mcp;
 mod message_window;
 mod outbox;
+mod palette;
 mod panels;
 mod pictures;
 mod readable;
@@ -2335,15 +2336,6 @@ impl Window {
         }
 
         let w = self.clone();
-        let notice = gio::SimpleAction::new("notice", Some(glib::VariantTy::STRING));
-        notice.connect_activate(move |_, text| {
-            if let Some(text) = text.and_then(|text| text.get::<String>()) {
-                w.toasts.add_toast(adw::Toast::new(&text));
-            }
-        });
-        self.window.add_action(&notice);
-
-        let w = self.clone();
         let sync = gio::SimpleAction::new("sync", None);
         sync.connect_activate(move |_, _| w.sync_now());
         self.window.add_action(&sync);
@@ -2377,8 +2369,10 @@ impl Window {
         self.action("quit", |w| w.quit());
         self.action("whats-new", |w| w.whats_new());
         self.action("shortcuts", |w| w.show_shortcuts());
+        self.action("palette", |w| w.open_palette());
         if let Some(app) = self.window.application() {
             app.set_accels_for_action("win.quit", &["<Control>q"]);
+            app.set_accels_for_action("win.palette", &["<Control>k"]);
             app.set_accels_for_action("win.shortcuts", &["<Control>question"]);
         }
 
@@ -3011,17 +3005,13 @@ fn about_dialog() -> adw::AboutDialog {
 }
 
 fn main_menu() -> gio::Menu {
-    use panels::notice_item;
     let add = gio::Menu::new();
     add.append(Some("Add Account…"), Some("win.add-account"));
     add.append(Some("New Board…"), Some("win.new-board"));
     add.append(Some("Open Message File…"), Some("win.open-eml"));
     add.append(Some("Sync Mailboxes"), Some("win.sync"));
     let app = gio::Menu::new();
-    app.append_item(&notice_item(
-        "Command Palette",
-        "The command palette isn't available yet",
-    ));
+    app.append(Some("Command Palette"), Some("win.palette"));
     app.append(Some("Preferences"), Some("win.preferences"));
     app.append(Some("Keyboard Shortcuts"), Some("win.shortcuts"));
     app.append(Some("What's New"), Some("win.whats-new"));

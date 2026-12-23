@@ -571,6 +571,7 @@ impl Window {
         names.append(&tags.shown);
 
         let actions = gtk::Box::new(gtk::Orientation::Horizontal, 2);
+        actions.add_css_class(crate::palette::OFFERED);
         if place.archivable {
             let archive = round_button("folder-symbolic", "Archive");
             let (w, params) = (self.clone(), ids.params());
@@ -711,6 +712,7 @@ impl Window {
 
         // More: replying in the full editor, and marking unread.
         let more_box = gtk::Box::new(gtk::Orientation::Vertical, 0);
+        more_box.add_css_class(crate::palette::OFFERED);
         let more = gtk::MenuButton::builder()
             .icon_name("view-more-horizontal-symbolic")
             .tooltip_text("More Actions")

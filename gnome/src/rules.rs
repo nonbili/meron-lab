@@ -248,6 +248,7 @@ impl Window {
     pub fn rules_page(self: &Rc<Self>, dialog: &adw::PreferencesDialog) -> adw::PreferencesPage {
         let page = adw::PreferencesPage::builder()
             .title("Rules")
+            .name("rules")
             .icon_name("meron-rules-symbolic")
             .build();
         let this = Rc::new(Page {

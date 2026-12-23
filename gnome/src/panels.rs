@@ -1190,13 +1190,6 @@ fn agenda_row(item: &Value, day: NaiveDate, color: Option<String>) -> gtk::Box {
     row
 }
 
-/// A main-menu or list-menu item that only says what the app leaves out so far.
-pub fn notice_item(text: &str, notice: &str) -> gio::MenuItem {
-    let item = gio::MenuItem::new(Some(text), None);
-    item.set_action_and_target_value(Some("win.notice"), Some(&notice.to_variant()));
-    item
-}
-
 fn icon_button(icon: &str, tooltip: &str) -> gtk::Button {
     let button = gtk::Button::from_icon_name(icon);
     button.set_tooltip_text(Some(tooltip));

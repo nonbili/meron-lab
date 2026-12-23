@@ -145,7 +145,7 @@ pub struct Board {
     add_filter: gtk::SearchEntry,
     /// What each row of `add_list` adds; None for section headings.
     add_choices: RefCell<Vec<Option<ColumnSpec>>>,
-    filters: [gtk::ToggleButton; 3],
+    pub filters: [gtk::ToggleButton; 3],
     columns: RefCell<Vec<Rc<Column>>>,
     filter: Cell<Filter>,
     /// The board menu's settings: only threads with attachments, and the

@@ -11,6 +11,7 @@ const GROUPS: [(&str, &[(&str, &str)]); 4] = [
         "General",
         &[
             ("Search", "<Control>f"),
+            ("Command Palette", "<Control>k"),
             ("Preferences", "<Control>comma"),
             ("Keyboard Shortcuts", "<Control>question"),
             ("Main Menu", "F10"),

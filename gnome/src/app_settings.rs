@@ -118,7 +118,7 @@ impl Window {
         group
     }
 
-    fn keep_here(&self, key: &str, value: Value) {
+    pub fn keep_here(&self, key: &str, value: Value) {
         if let Err(err) = self.here.set(key, value) {
             self.say_in_front(&format!("The setting lasts only until you quit: {err}"));
         }
