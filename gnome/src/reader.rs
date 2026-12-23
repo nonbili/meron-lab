@@ -1388,6 +1388,9 @@ impl Window {
             plain_body(message, &fold, Some(search));
         }
         let card = bubble_card(message, &body, formatted, &self.message_menu(message));
+        if message["invite"].is_object() {
+            card.insert_child_after(&self.invite_card(message), card.first_child().as_ref());
+        }
         let files = self.attachment_list(message, &html);
         if let Some(files) = files {
             card.append(&files);

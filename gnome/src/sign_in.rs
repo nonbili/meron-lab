@@ -82,6 +82,11 @@ impl Loopback {
         format!("http://{}", self.address)
     }
 
+    /// Takes an answer that came another way than through the browser.
+    pub fn answer(&self, answer: Answer) {
+        let _ = self.answered.try_send(answer);
+    }
+
     /// Stops waiting; a sign-in that comes back later finds no one. Whoever
     /// waits for the answer is told there won't be one, and connections the
     /// browser left open are hung up on.
@@ -161,6 +166,13 @@ fn reply(stream: &mut TcpStream, status: &str, message: &str) {
     );
 }
 
+/// The answer in an address the browser was sent back to, copied from it.
+pub fn answer_at(address: &str) -> Option<Answer> {
+    let (_, query) = address.trim().split_once('?')?;
+    let query = query.split('#').next().unwrap_or_default();
+    answer_in(&format!("GET /?{query} HTTP/1.1"))
+}
+
 /// The query of a request line such as `GET /?code=…&state=… HTTP/1.1`.
 fn answer_in(request_line: &str) -> Option<Answer> {
     let mut parts = request_line.split_whitespace();
@@ -209,6 +221,14 @@ fn decode(text: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_answer_is_read_from_a_copied_address() {
+        let answer = answer_at(" http://127.0.0.1:4000/?code=4%2Fab&state=xyz#x\n").unwrap();
+        assert_eq!(answer["code"], "4/ab");
+        assert_eq!(answer["state"], "xyz");
+        assert_eq!(answer_at("http://127.0.0.1:4000/"), None);
+    }
 
     #[test]
     fn challenge_is_sha256_of_verifier() {

@@ -16,17 +16,23 @@ mod arrival;
 mod ask;
 mod attachments;
 mod board;
+mod browser_sign_in;
+mod calendar_accounts;
+mod calendars;
 mod compose;
 mod connection;
 mod core;
+mod dav;
 mod details;
 mod drafts;
+mod events;
 mod feeds;
 mod files;
 mod fold;
 mod folder_actions;
 mod folders;
 mod forms;
+mod invites;
 mod local_folders;
 mod mail_actions;
 mod mailto;
@@ -36,6 +42,8 @@ mod panels;
 mod readable;
 mod reader;
 mod recipients;
+mod reminders;
+mod repeat;
 mod rules;
 mod search;
 mod sign_in;
@@ -125,6 +133,17 @@ fn main() -> glib::ExitCode {
             }
         }
     };
+    let reminded = gio::SimpleAction::new("show-reminder", Some(glib::VariantTy::STRING));
+    let (showing, weak) = (start.clone(), app.downgrade());
+    reminded.connect_activate(move |_, kind| {
+        let kind = kind.and_then(|kind| kind.get::<String>());
+        if let (Some(app), Some(kind)) = (weak.upgrade(), kind)
+            && let Some(w) = showing(&app)
+        {
+            w.show_reminder(&kind);
+        }
+    });
+    app.add_action(&reminded);
     let opening = start.clone();
     app.connect_activate(move |app| {
         start(app);
@@ -170,6 +189,8 @@ struct Window {
     app_signature: RefCell<String>,
     /// Told as the accounts are read again, while Preferences shows them.
     accounts_changed: RefCell<Option<Rc<dyn Fn()>>>,
+    /// Shows the calendar accounts anew, while Preferences is open.
+    calendar_accounts_changed: RefCell<Option<Rc<dyn Fn()>>>,
     /// What is being written, in the editor and in quick replies.
     writings: RefCell<Vec<drafts::Writing>>,
     /// The drafts shown in open conversations, by Message-ID.
@@ -724,6 +745,7 @@ impl Window {
             threads: RefCell::default(),
             app_signature: RefCell::default(),
             accounts_changed: RefCell::default(),
+            calendar_accounts_changed: RefCell::default(),
             writings: RefCell::default(),
             draft_bubbles: RefCell::default(),
             saving: Cell::default(),
@@ -833,6 +855,18 @@ impl Window {
                     }
                     "tasks.changed" => {
                         if let Some(w) = w.upgrade() {
+                            w.tasks_changed();
+                        }
+                    }
+                    "calendar.changed" => {
+                        if let Some(w) = w.upgrade() {
+                            w.calendar_changed();
+                        }
+                    }
+                    "caldav.changed" | "googleTasks.changed" => {
+                        if let Some(w) = w.upgrade() {
+                            w.dav_changed();
+                            w.calendar_changed();
                             w.tasks_changed();
                         }
                     }
@@ -1065,6 +1099,7 @@ impl Window {
         this.render_mailboxes(&Value::Null);
         window.present();
         this.clone().load_accounts();
+        this.start_reminders();
         this
     }
 
@@ -2088,6 +2123,11 @@ impl Window {
         self.window.add_action(&back);
 
         let w = self.clone();
+        let new_event = gio::SimpleAction::new("new-event", None);
+        new_event.connect_activate(move |_, _| w.new_event(None));
+        self.window.add_action(&new_event);
+
+        let w = self.clone();
         let add_account = gio::SimpleAction::new("add-account", None);
         add_account.connect_activate(move |_, _| w.clone().add_account());
         self.window.add_action(&add_account);
@@ -2166,7 +2206,7 @@ impl Window {
 
         let w = self.clone();
         let preferences = gio::SimpleAction::new("preferences", None);
-        preferences.connect_activate(move |_, _| w.preferences());
+        preferences.connect_activate(move |_, _| w.preferences_on(""));
         self.window.add_action(&preferences);
         if let Some(app) = self.window.application() {
             app.set_accels_for_action("win.preferences", &["<Control>comma"]);

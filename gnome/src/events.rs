@@ -1,0 +1,1214 @@
+//! Making and changing events: the form an event is written in, whether a
+//! change to a repeating one is to a single date or to all, deleting with a
+//! way back, and calendar files, as in Meron.
+
+use super::when::{When, local_of, on_day, unix_of};
+use super::{Target, Window, ask, forms, repeat, str_of};
+use adw::prelude::*;
+use chrono::{DateTime, Duration, NaiveDate, NaiveDateTime, NaiveTime};
+use gtk::glib;
+use serde_json::{Value, json};
+use std::cell::{Cell, RefCell};
+use std::rc::Rc;
+
+const DAY: i64 = 86_400;
+
+/// Before a timed event, in minutes; before an all-day one, in days.
+pub const ALERT_MINUTES: [i64; 9] = [0, 5, 10, 15, 30, 60, 120, 1440, 2880];
+pub const ALERT_DAYS: [i64; 4] = [0, 1, 2, 7];
+/// The default that turns alerts off.
+pub const NO_ALERT: i64 = -1;
+
+/// A repeat the core didn't put into words: the calendar server's own.
+const SERVER_REPEAT: &str = "custom";
+
+/// How long before an event an alert comes, in words.
+pub fn alert_label(lead: i64, all_day: bool) -> String {
+    let some = |count: i64, unit: &str| {
+        let s = if count == 1 { "" } else { "s" };
+        format!("{count} {unit}{s} before")
+    };
+    match (all_day, lead) {
+        (_, NO_ALERT) => "None".to_string(),
+        (true, 0) => "On the day (9 a.m.)".to_string(),
+        (true, 7) => "1 week before (9 a.m.)".to_string(),
+        (true, days) => format!("{} (9 a.m.)", some(days, "day")),
+        (false, 0) => "At time of event".to_string(),
+        (false, lead) if lead % 1440 == 0 => some(lead / 1440, "day"),
+        (false, lead) if lead % 60 == 0 => some(lead / 60, "hour"),
+        (false, lead) => some(lead, "minute"),
+    }
+}
+
+pub fn alert_leads(all_day: bool) -> &'static [i64] {
+    if all_day { &ALERT_DAYS } else { &ALERT_MINUTES }
+}
+
+/// A calendar as a list names it: with its account, since two accounts can
+/// each have a "Personal".
+pub fn calendar_label(calendar: &Value) -> String {
+    let (name, account) = (str_of(calendar, "name"), str_of(calendar, "account_name"));
+    if account.is_empty() || account == name {
+        name
+    } else {
+        format!("{name} ({account})")
+    }
+}
+
+/// An event's fields as the form holds them. The end of an all-day one is
+/// its last day here, and the day after it in the core.
+#[derive(Clone, Debug, PartialEq)]
+struct Fields {
+    title: String,
+    notes: String,
+    location: String,
+    all_day: bool,
+    start: NaiveDateTime,
+    end: NaiveDateTime,
+    repeat: String,
+    /// None follows the app's default; empty is no alert.
+    alerts: Option<Vec<i64>>,
+    calendar: String,
+}
+
+fn utc_day(unix: i64) -> NaiveDate {
+    DateTime::from_timestamp(unix, 0)
+        .unwrap_or_default()
+        .date_naive()
+}
+
+fn utc_midnight(day: NaiveDate) -> i64 {
+    day.and_time(NaiveTime::MIN).and_utc().timestamp()
+}
+
+/// The moment a day and time stand for; an hour on where a change of the
+/// clocks skips them.
+fn moment(at: NaiveDateTime) -> i64 {
+    unix_of(at)
+        .or_else(|| unix_of(at + Duration::hours(1)))
+        .unwrap_or_else(|| at.and_utc().timestamp())
+}
+
+impl Fields {
+    /// A new event starts at nine for an hour.
+    fn new(day: NaiveDate, calendar: String) -> Fields {
+        let start = on_day(day, 0, 9);
+        Fields {
+            title: String::new(),
+            notes: String::new(),
+            location: String::new(),
+            all_day: false,
+            start,
+            end: start + Duration::hours(1),
+            repeat: String::new(),
+            alerts: None,
+            calendar,
+        }
+    }
+
+    fn of(item: &Value) -> Fields {
+        let all_day = item["all_day"] == true;
+        let start = item["start"].as_i64().unwrap_or(0);
+        let end = item["end"].as_i64().unwrap_or(0).max(start);
+        let repeat = str_of(item, "repeat");
+        let custom = item["source"] == "event" && item["recurring"] == true && repeat.is_empty();
+        let (start, end) = if all_day {
+            let last = utc_day((end - DAY).max(start));
+            // The hours it gets if it stops being all-day.
+            (on_day(utc_day(start), 0, 9), on_day(last, 0, 10))
+        } else {
+            (local_of(start), local_of(end))
+        };
+        Fields {
+            title: str_of(item, "title"),
+            notes: str_of(item, "notes"),
+            location: str_of(item, "location"),
+            all_day,
+            start,
+            end,
+            repeat: if custom {
+                SERVER_REPEAT.to_string()
+            } else {
+                repeat
+            },
+            alerts: item["alerts"]
+                .as_array()
+                .map(|leads| leads.iter().filter_map(Value::as_i64).collect()),
+            calendar: str_of(item, "calendar"),
+        }
+    }
+
+    /// What the core is given.
+    fn input(&self) -> Value {
+        let (start, end) = if self.all_day {
+            let (first, last) = (self.start.date(), self.end.date());
+            (utc_midnight(first), utc_midnight(last.max(first)) + DAY)
+        } else {
+            let start = moment(self.start);
+            (start, moment(self.end).max(start))
+        };
+        json!({
+            "title": self.title.trim(),
+            "notes": self.notes,
+            "location": self.location.trim(),
+            "all_day": self.all_day,
+            "start": start,
+            "end": end,
+            "repeat": self.repeat,
+            "alerts": self.alerts,
+            "calendar": self.calendar,
+        })
+    }
+
+    /// Where the end goes when the start moves to `to`: as long after it as
+    /// before.
+    fn end_from(&self, to: NaiveDateTime) -> NaiveDateTime {
+        if self.all_day {
+            return self.end + (to.date() - self.start.date());
+        }
+        local_of(moment(self.end) + moment(to) - moment(self.start))
+    }
+}
+
+/// A moment's day in the zone a series counts its dates in: an IANA name, or
+/// this computer's when empty.
+fn day_in(unix: i64, zone: &str) -> NaiveDate {
+    let there = (!zone.is_empty())
+        .then(|| glib::TimeZone::from_identifier(Some(zone)))
+        .flatten()
+        .and_then(|zone| {
+            glib::DateTime::from_unix_utc(unix)
+                .ok()?
+                .to_timezone(&zone)
+                .ok()
+        });
+    match there {
+        Some(at) => super::panels::date_of(&at),
+        None => local_of(unix).date(),
+    }
+}
+
+/// The first day of the series an event belongs to, as it will be saved. It
+/// moves by as many days as the date open in the form has.
+fn series_day(item: &Value, opened: &Fields, now: &Fields) -> NaiveDate {
+    let Ok(first) = str_of(item, "series_date").parse::<NaiveDate>() else {
+        return now.start.date();
+    };
+    let zone = str_of(item, "series_zone");
+    let day_of = |fields: &Fields| {
+        if fields.all_day {
+            fields.start.date()
+        } else {
+            day_in(moment(fields.start), &zone)
+        }
+    };
+    first + (day_of(now) - day_of(opened))
+}
+
+/// Whether a change to `opened` can be for a single date: its repeat,
+/// calendar and alerts are the series'.
+fn can_be_one_date(opened: &Fields, now: &Fields, repeat_chosen: bool) -> bool {
+    !repeat_chosen && opened.calendar == now.calendar && opened.alerts == now.alerts
+}
+
+/// The web addresses in a text, as an invitation's meeting link.
+fn links(text: &str) -> Vec<String> {
+    let mut found: Vec<String> = Vec::new();
+    for word in text.split(|c: char| c.is_whitespace() || "<>\"".contains(c)) {
+        let Some(at) = word.find("https://").or_else(|| word.find("http://")) else {
+            continue;
+        };
+        let link = word[at..].trim_end_matches(['.', ',', ';', ':', ')', ']', '!', '?', '\'']);
+        if link.len() > "https://".len() && !found.iter().any(|known| known == link) {
+            found.push(link.to_string());
+        }
+    }
+    found
+}
+
+/// When an event is, in one line.
+pub fn span(start: i64, end: i64, all_day: bool) -> String {
+    if all_day {
+        let (first, last) = (utc_day(start), utc_day((end - DAY).max(start)));
+        let first_text = first.format("%a, %-d %b %Y");
+        return if last > first {
+            format!("{first_text} – {}", last.format("%a, %-d %b %Y"))
+        } else {
+            first_text.to_string()
+        };
+    }
+    let (from, to) = (local_of(start), local_of(end));
+    let from_text = from.format("%a, %-d %b %Y, %H:%M");
+    if to <= from {
+        from_text.to_string()
+    } else if to.date() == from.date() {
+        format!("{from_text} – {}", to.format("%H:%M"))
+    } else {
+        format!("{from_text} – {}", to.format("%a, %-d %b %Y, %H:%M"))
+    }
+}
+
+fn many(count: i64, one: &str, more: &str) -> String {
+    format!("{count} {}", if count == 1 { one } else { more })
+}
+
+/// The two rows choosing an event's alerts.
+struct Alerts {
+    first: adw::ComboRow,
+    second: adw::ComboRow,
+    /// The defaults, for timed and for all-day events.
+    defaults: (i64, i64),
+    all_day: Cell<bool>,
+    firsts: RefCell<Vec<Option<i64>>>,
+    seconds: RefCell<Vec<i64>>,
+    quiet: Cell<bool>,
+}
+
+impl Alerts {
+    fn new(defaults: (i64, i64), all_day: bool, now: &Option<Vec<i64>>) -> Rc<Alerts> {
+        let this = Rc::new(Alerts {
+            first: adw::ComboRow::builder()
+                .title("Alert")
+                .use_subtitle(true)
+                .build(),
+            second: adw::ComboRow::builder()
+                .title("Second Alert")
+                .use_subtitle(true)
+                .build(),
+            defaults,
+            all_day: Cell::new(all_day),
+            firsts: RefCell::default(),
+            seconds: RefCell::default(),
+            quiet: Cell::new(false),
+        });
+        this.set(all_day, now);
+        let weak = Rc::downgrade(&this);
+        this.first.connect_selected_notify(move |_| {
+            if let Some(this) = weak.upgrade().filter(|this| !this.quiet.get()) {
+                let second = this.second_lead();
+                this.offer_seconds(second);
+            }
+        });
+        this
+    }
+
+    /// Offer the leads of an event of this kind, with `now` picked.
+    fn set(&self, all_day: bool, now: &Option<Vec<i64>>) {
+        self.quiet.set(true);
+        self.all_day.set(all_day);
+        let default = if all_day {
+            self.defaults.1
+        } else {
+            self.defaults.0
+        };
+        let picked = now
+            .as_ref()
+            .map(|leads| leads.first().copied().unwrap_or(NO_ALERT));
+        let mut firsts = vec![None, Some(NO_ALERT)];
+        firsts.extend(alert_leads(all_day).iter().copied().map(Some));
+        // One set elsewhere may be any number.
+        if !firsts.contains(&picked) {
+            firsts.push(picked);
+        }
+        let names: Vec<String> = firsts
+            .iter()
+            .map(|lead| match lead {
+                None => format!("Default ({})", alert_label(default, all_day)),
+                Some(lead) => alert_label(*lead, all_day),
+            })
+            .collect();
+        show_choices(&self.first, &names);
+        self.first
+            .set_selected(firsts.iter().position(|lead| *lead == picked).unwrap_or(0) as u32);
+        self.firsts.replace(firsts);
+        let second = now.as_ref().and_then(|leads| leads.get(1).copied());
+        self.offer_seconds(second.unwrap_or(NO_ALERT));
+        self.quiet.set(false);
+    }
+
+    fn offer_seconds(&self, picked: i64) {
+        let all_day = self.all_day.get();
+        let first = self.first_lead();
+        let mut leads = vec![NO_ALERT];
+        leads.extend(
+            alert_leads(all_day)
+                .iter()
+                .filter(|lead| Some(**lead) != first),
+        );
+        if !leads.contains(&picked) && Some(picked) != first {
+            leads.push(picked);
+        }
+        let names: Vec<String> = leads
+            .iter()
+            .map(|lead| alert_label(*lead, all_day))
+            .collect();
+        show_choices(&self.second, &names);
+        self.second
+            .set_selected(leads.iter().position(|lead| *lead == picked).unwrap_or(0) as u32);
+        self.seconds.replace(leads);
+        self.second
+            .set_visible(first.is_some_and(|lead| lead != NO_ALERT));
+    }
+
+    fn first_lead(&self) -> Option<i64> {
+        self.firsts
+            .borrow()
+            .get(self.first.selected() as usize)
+            .copied()
+            .flatten()
+    }
+
+    fn second_lead(&self) -> i64 {
+        self.seconds
+            .borrow()
+            .get(self.second.selected() as usize)
+            .copied()
+            .unwrap_or(NO_ALERT)
+    }
+
+    fn get(&self) -> Option<Vec<i64>> {
+        let first = self.first_lead()?;
+        let mut leads = vec![first, self.second_lead()];
+        if first == NO_ALERT {
+            leads.clear();
+        }
+        leads.retain(|lead| *lead != NO_ALERT);
+        Some(leads)
+    }
+}
+
+fn show_choices(row: &adw::ComboRow, names: &[String]) {
+    let names: Vec<&str> = names.iter().map(String::as_str).collect();
+    row.set_model(Some(&gtk::StringList::new(&names)));
+}
+
+/// An open form: its rows, and what it was opened on.
+struct Form {
+    w: Rc<Window>,
+    dialog: glib::WeakRef<adw::Dialog>,
+    /// Null for a new event.
+    item: Value,
+    opened: Fields,
+    title: adw::EntryRow,
+    calendar: adw::ComboRow,
+    calendars: Vec<String>,
+    all_day: adw::SwitchRow,
+    start: When,
+    end: When,
+    repeat: adw::ComboRow,
+    repeats: RefCell<Vec<String>>,
+    /// The repeat last chosen, and the first day it was chosen for: a move
+    /// of the start moves that one, so moving back restores it exactly.
+    chosen: RefCell<(String, NaiveDate)>,
+    alerts: Rc<Alerts>,
+    location: adw::EntryRow,
+    notes: gtk::TextBuffer,
+    /// The start as last seen, which the end keeps its distance from.
+    started: Cell<NaiveDateTime>,
+    quiet: Cell<bool>,
+}
+
+impl Form {
+    /// The fields as they stand. None while a time isn't one.
+    fn fields(&self) -> Option<Fields> {
+        let all_day = self.all_day.is_active();
+        // An all-day event has no use for the hours, right or wrong.
+        let at = |when: &When, hour| match when.get() {
+            Some(at) => Some(at),
+            None if all_day => Some(on_day(when.day(), 0, hour)),
+            None => None,
+        };
+        Some(Fields {
+            title: self.title.text().to_string(),
+            notes: self
+                .notes
+                .text(&self.notes.start_iter(), &self.notes.end_iter(), false)
+                .to_string(),
+            location: self.location.text().to_string(),
+            all_day,
+            start: at(&self.start, 9)?,
+            end: at(&self.end, 10)?,
+            repeat: self.picked_repeat(),
+            alerts: self.alerts.get(),
+            calendar: self
+                .calendars
+                .get(self.calendar.selected() as usize)
+                .cloned()
+                .unwrap_or_else(|| self.opened.calendar.clone()),
+        })
+    }
+
+    fn picked_repeat(&self) -> String {
+        let repeats = self.repeats.borrow();
+        let picked = repeats.get(self.repeat.selected() as usize);
+        picked.cloned().unwrap_or_default()
+    }
+
+    fn first_day(&self) -> NaiveDate {
+        match self.fields() {
+            Some(now) => series_day(&self.item, &self.opened, &now),
+            None => self.start.day(),
+        }
+    }
+
+    /// Offer the plain repeats, the event's own, the one picked, and making
+    /// another.
+    fn offer_repeats(&self, picked: &str) {
+        let mut values: Vec<String> = Vec::new();
+        let mut names: Vec<String> = Vec::new();
+        for (value, name) in repeat::PLAIN {
+            values.push(value.to_string());
+            names.push(name.to_string());
+        }
+        if self.opened.repeat == SERVER_REPEAT {
+            values.push(SERVER_REPEAT.to_string());
+            names.push(
+                if self.opened.calendar.is_empty() {
+                    "Custom"
+                } else {
+                    "Set by the Calendar Server"
+                }
+                .to_string(),
+            );
+        }
+        for value in [&self.chosen.borrow().0, picked] {
+            if !values.iter().any(|known| known == value)
+                && let Some(rule) = repeat::parse(value)
+            {
+                values.push(value.to_string());
+                names.push(repeat::describe(&rule));
+            }
+        }
+        names.push("Custom…".to_string());
+        let at = values.iter().position(|value| value == picked).unwrap_or(0);
+        self.quiet.set(true);
+        self.repeats.replace(values);
+        show_choices(&self.repeat, &names);
+        self.repeat.set_selected(at as u32);
+        self.quiet.set(false);
+    }
+
+    fn choose_repeat(&self, value: &str) {
+        self.chosen.replace((value.to_string(), self.first_day()));
+        self.offer_repeats(value);
+    }
+
+    fn customize_repeat(self: &Rc<Self>) {
+        let before = self.chosen.borrow().0.clone();
+        self.offer_repeats(&before);
+        let Some(dialog) = self.dialog.upgrade() else {
+            return;
+        };
+        // The server's own can't be opened: one is made afresh.
+        let from = if before == SERVER_REPEAT { "" } else { &before };
+        let weak = Rc::downgrade(self);
+        repeat::customize(&dialog, from, self.first_day(), move |made| {
+            if let Some(form) = weak.upgrade() {
+                form.choose_repeat(&made);
+            }
+        });
+    }
+
+    /// The start changed: the end goes along, and so does the repeat.
+    fn start_moved(&self) {
+        let Some(now) = self.fields() else { return };
+        if now.start != self.started.get() {
+            let before = Fields {
+                start: self.started.replace(now.start),
+                ..now.clone()
+            };
+            self.quiet.set(true);
+            self.end.set(before.end_from(now.start));
+            self.quiet.set(false);
+        }
+        let (chosen, from) = self.chosen.borrow().clone();
+        let to = series_day(&self.item, &self.opened, &now);
+        if !chosen.is_empty() && !repeat::is_plain(&chosen) && chosen != SERVER_REPEAT {
+            let moved = repeat::align(&chosen, from, to);
+            if moved != self.picked_repeat() {
+                self.offer_repeats(&moved);
+            }
+        }
+    }
+
+    async fn save(self: Rc<Self>) -> Result<(), String> {
+        let now = self.fields().ok_or("Enter the time as 09:00")?;
+        let mut params = now.input();
+        if self.item.is_null() {
+            self.w.core.call("calendar.create", params).await?;
+            self.w.panels.last_calendar.replace(now.calendar);
+            self.w.calendar_changed();
+            return Ok(());
+        }
+        let chosen = self.chosen.borrow().0 != self.opened.repeat;
+        let one = if can_be_one_date(&self.opened, &now, chosen) {
+            let Some(dialog) = self.dialog.upgrade() else {
+                return Ok(());
+            };
+            match only_this_date(&dialog, &self.item, "Change").await {
+                Some(one) => one,
+                // Backed out: the form stays as it is.
+                None => return Err(String::new()),
+            }
+        } else {
+            false
+        };
+        params["event_id"] = self.item["id"].clone();
+        if one {
+            params["recurrence_id"] = self.item["occurrence"].clone();
+        } else {
+            let mut original = self.opened.input();
+            if self.item["recurring"] == true {
+                // Counted from where the rule puts this date, even if this
+                // one was moved on its own.
+                let from = match &self.item["occurrence"] {
+                    Value::Null => &self.item["start"],
+                    occurrence => occurrence,
+                };
+                params["occurrence_start"] = from.clone();
+                original["occurrence_start"] = from.clone();
+            }
+            params["original"] = original;
+        }
+        self.w.core.call("calendar.update", params).await?;
+        self.w.calendar_changed();
+        Ok(())
+    }
+}
+
+/// Whether a change is to one date of a repeating event alone (true) or to
+/// all of them. None when backed out of. An event with no dates of its own is
+/// changed as a whole, unasked.
+async fn only_this_date(
+    parent: &impl IsA<gtk::Widget>,
+    item: &Value,
+    action: &str,
+) -> Option<bool> {
+    let own = item["source"] == "event" && item["recurring"] == true;
+    if !own || !item["occurrence"].is_i64() {
+        return Some(false);
+    }
+    let ask = adw::AlertDialog::new(
+        Some("Repeating Event"),
+        Some(&format!(
+            "{action} only this event, or every event in the series?"
+        )),
+    );
+    ask.add_responses(&[
+        ("cancel", "_Cancel"),
+        ("all", "_All Events"),
+        ("one", "_This Event"),
+    ]);
+    ask.set_close_response("cancel");
+    match ask.choose_future(Some(parent)).await.as_str() {
+        "one" => Some(true),
+        "all" => Some(false),
+        _ => None,
+    }
+}
+
+impl Window {
+    /// Events changed, here or elsewhere: whichever calendar is shown reads
+    /// them again.
+    pub fn calendar_changed(self: &Rc<Self>) {
+        if self.on_calendar() {
+            self.clone().load_full_calendar();
+        } else if self.panel() == "calendar" {
+            self.clone().load_calendar_panel();
+        }
+    }
+
+    /// What pressing something on the calendar does: a task shows in its
+    /// list, an event opens.
+    pub fn open_calendar_item(self: &Rc<Self>, item: &Value) {
+        if item["source"] == "task" {
+            self.show_task(&str_of(item, "list_id"), &str_of(item, "id"));
+        } else {
+            self.edit_event(item.clone());
+        }
+    }
+
+    /// A new event, on the day picked in the calendar shown.
+    pub fn new_event(self: &Rc<Self>, day: Option<NaiveDate>) {
+        let day = day.unwrap_or_else(|| self.picked_day());
+        let w = self.clone();
+        glib::spawn_future_local(async move {
+            w.read_calendars().await;
+            let calendar = w.calendar_for_new();
+            w.event_form(Value::Null, Fields::new(day, calendar)).await;
+        });
+    }
+
+    fn edit_event(self: &Rc<Self>, item: Value) {
+        let w = self.clone();
+        glib::spawn_future_local(async move {
+            w.read_calendars().await;
+            let fields = Fields::of(&item);
+            w.event_form(item, fields).await;
+        });
+    }
+
+    async fn event_form(self: Rc<Self>, item: Value, opened: Fields) {
+        let wanted = json!({ "keys": ["reminder_lead_minutes", "reminder_all_day_days"] });
+        let prefs = self.core.call("app.prefsGet", wanted).await;
+        let prefs = prefs.unwrap_or_default();
+        let default = |key: &str, usual: i64| prefs["prefs"][key].as_i64().unwrap_or(usual);
+        let defaults = (
+            default("reminder_lead_minutes", 10),
+            default("reminder_all_day_days", 0),
+        );
+        // An invitation is its organizer's: only its notes, alerts and
+        // calendar are the user's to change.
+        let invite = item["source"] == "invite";
+        let calendars = self.panels.calendars.borrow().clone();
+        let synced = calendars
+            .iter()
+            .find(|calendar| str_of(calendar, "id") == opened.calendar);
+        let read_only = synced.is_some_and(|calendar| calendar["writable"] != true);
+
+        let title = adw::EntryRow::builder()
+            .title("Title")
+            .text(&opened.title)
+            .activates_default(true)
+            .build();
+        let location = adw::EntryRow::builder()
+            .title("Location")
+            .text(&opened.location)
+            .build();
+
+        // The server's own repeat can't be kept on this computer.
+        let stays = !invite && !opened.calendar.is_empty() && opened.repeat == SERVER_REPEAT;
+        let mut ids = Vec::new();
+        let mut names = Vec::new();
+        if !stays {
+            ids.push(String::new());
+            names.push("On This Computer".to_string());
+        }
+        for calendar in &calendars {
+            if calendar["writable"] == true || str_of(calendar, "id") == opened.calendar {
+                ids.push(str_of(calendar, "id"));
+                names.push(calendar_label(calendar));
+            }
+        }
+        let calendar = adw::ComboRow::builder().title("Calendar").build();
+        show_choices(&calendar, &names);
+        let at = ids.iter().position(|id| *id == opened.calendar);
+        calendar.set_selected(at.unwrap_or(0) as u32);
+        // One date of an invitation's series stays on this computer, and so
+        // does an invitation not answered yet: answering files it.
+        calendar.set_visible(
+            ids.len() > 1
+                && item["invite_occurrence"] != true
+                && item["response"] != "needs-action",
+        );
+
+        let all_day = adw::SwitchRow::builder()
+            .title("All Day")
+            .active(opened.all_day)
+            .build();
+        let (start, end) = (
+            When::new("Starts", opened.start),
+            When::new("Ends", opened.end),
+        );
+        start.set_timed(!opened.all_day);
+        end.set_timed(!opened.all_day);
+        let repeat = adw::ComboRow::builder()
+            .title("Repeat")
+            .use_subtitle(true)
+            .build();
+        let alerts_all_day = match item["alerts_all_day"].as_bool() {
+            Some(all_day) if invite => all_day,
+            _ => opened.all_day,
+        };
+        let alerts = Alerts::new(defaults, alerts_all_day, &opened.alerts);
+        let notes = gtk::TextView::builder()
+            .wrap_mode(gtk::WrapMode::WordChar)
+            .top_margin(12)
+            .bottom_margin(12)
+            .left_margin(12)
+            .right_margin(12)
+            .accepts_tab(false)
+            .editable(!read_only)
+            .build();
+        notes.add_css_class("compose-body");
+        notes.buffer().set_text(&opened.notes);
+        notes.update_property(&[gtk::accessible::Property::Label("Notes")]);
+        let scroll = gtk::ScrolledWindow::builder()
+            .hscrollbar_policy(gtk::PolicyType::Never)
+            .min_content_height(90)
+            .max_content_height(220)
+            .propagate_natural_height(true)
+            .child(&notes)
+            .css_classes(["card"])
+            .build();
+
+        let what = adw::PreferencesGroup::new();
+        let when = adw::PreferencesGroup::new();
+        if invite {
+            let (from, to) = (item["start"].as_i64(), item["end"].as_i64());
+            let mut lines = vec![span(from.unwrap_or(0), to.unwrap_or(0), opened.all_day)];
+            if !opened.location.is_empty() {
+                lines.push(opened.location.clone());
+            }
+            lines.extend(
+                match str_of(&item, "response").as_str() {
+                    "accepted" => Some("You accepted"),
+                    "tentative" => Some("You said maybe"),
+                    "needs-action" => Some("Not answered yet"),
+                    _ => None,
+                }
+                .map(String::from),
+            );
+            what.add(
+                &adw::ActionRow::builder()
+                    .title(&opened.title)
+                    .subtitle(lines.join("\n"))
+                    .use_markup(false)
+                    .subtitle_selectable(true)
+                    .build(),
+            );
+            what.add(&calendar);
+        } else {
+            what.add(&title);
+            what.add(&location);
+            what.add(&calendar);
+            when.add(&all_day);
+            when.add(start.row());
+            when.add(end.row());
+            when.add(&repeat);
+        }
+        for link in links(&format!("{} {}", opened.location, opened.notes))
+            .into_iter()
+            .take(3)
+        {
+            let row = adw::ActionRow::builder()
+                .title("Open Link")
+                .subtitle(&link)
+                .use_markup(false)
+                .subtitle_lines(1)
+                .activatable(true)
+                .build();
+            row.add_suffix(&gtk::Image::from_icon_name("adw-external-link-symbolic"));
+            let w = self.clone();
+            row.connect_activated(move |_| super::open_uri(&w.window, &link));
+            what.add(&row);
+        }
+        when.add(&alerts.first);
+        when.add(&alerts.second);
+        let noted = adw::PreferencesGroup::builder().title("Notes").build();
+        noted.add(&scroll);
+        let more = adw::PreferencesGroup::new();
+        for (row, editable) in [
+            (title.upcast_ref::<gtk::Widget>(), true),
+            (location.upcast_ref(), true),
+            (calendar.upcast_ref(), true),
+            (when.upcast_ref(), true),
+        ] {
+            row.set_sensitive(editable && !read_only);
+        }
+
+        let form: Rc<RefCell<Option<Rc<Form>>>> = Rc::default();
+        let saving = form.clone();
+        let (dialog, done) = super::feeds::form(
+            if item.is_null() {
+                "New Event"
+            } else if invite || read_only {
+                "Event"
+            } else {
+                "Edit Event"
+            },
+            "Save",
+            &[&what, &when, &noted, &more],
+            move || {
+                let form = saving.borrow().clone();
+                async move {
+                    match form {
+                        Some(form) => form.save().await,
+                        None => Ok(()),
+                    }
+                }
+            },
+        );
+        done.set_visible(!read_only);
+        dialog.set_content_height(640);
+        forms::submit_on_shortcut(&dialog, &done);
+        dialog.set_default_widget(Some(&done));
+        let first = opened.start.date();
+        let first = str_of(&item, "series_date").parse().unwrap_or(first);
+        let this = Rc::new(Form {
+            w: self.clone(),
+            dialog: dialog.downgrade(),
+            chosen: RefCell::new((opened.repeat.clone(), first)),
+            started: Cell::new(opened.start),
+            item: item.clone(),
+            opened,
+            title: title.clone(),
+            calendar,
+            calendars: ids,
+            all_day: all_day.clone(),
+            start: start.clone(),
+            end,
+            repeat: repeat.clone(),
+            repeats: RefCell::default(),
+            alerts,
+            location,
+            notes: notes.buffer(),
+            quiet: Cell::new(false),
+        });
+        this.offer_repeats(&this.opened.repeat);
+        form.replace(Some(this.clone()));
+
+        let weak = Rc::downgrade(&this);
+        all_day.connect_active_notify(move |row| {
+            let Some(form) = weak.upgrade() else { return };
+            let all_day = row.is_active();
+            form.start.set_timed(!all_day);
+            form.end.set_timed(!all_day);
+            // Leads count minutes for one kind and days for the other, so
+            // they start over.
+            form.alerts.set(all_day, &None);
+            form.start_moved();
+        });
+        let weak = Rc::downgrade(&this);
+        start.connect_changed(move || {
+            if let Some(form) = weak.upgrade() {
+                form.start_moved();
+            }
+        });
+        let weak = Rc::downgrade(&this);
+        repeat.connect_selected_notify(move |row| {
+            let Some(form) = weak.upgrade().filter(|form| !form.quiet.get()) else {
+                return;
+            };
+            let value = form.repeats.borrow().get(row.selected() as usize).cloned();
+            if let Some(value) = value {
+                form.chosen.replace((value, form.first_day()));
+                return;
+            }
+            // "Custom…": the rule before stays until another is made. The
+            // list is still taking the click, and crashes if its choices are
+            // replaced under it.
+            let weak = weak.clone();
+            glib::idle_add_local_once(move || {
+                if let Some(form) = weak.upgrade() {
+                    form.customize_repeat();
+                }
+            });
+        });
+
+        self.event_actions(&more, &item, read_only, &dialog);
+        // The form goes with its dialog.
+        dialog.connect_closed(move |_| {
+            form.take();
+        });
+        dialog.present(Some(&self.window));
+        if item.is_null() {
+            title.grab_focus();
+        }
+    }
+
+    /// What else can be done with an event: its mail, a file of it, and
+    /// deleting it.
+    fn event_actions(
+        self: &Rc<Self>,
+        group: &adw::PreferencesGroup,
+        item: &Value,
+        read_only: bool,
+        dialog: &adw::Dialog,
+    ) {
+        if item.is_null() {
+            group.set_visible(false);
+            return;
+        }
+        let row = |title: &str| {
+            let row = adw::ButtonRow::builder().title(title).build();
+            group.add(&row);
+            row
+        };
+        let thread = str_of(item, "thread_id");
+        if !thread.is_empty() {
+            let (w, title, dialog) = (self.clone(), str_of(item, "title"), dialog.downgrade());
+            row("Open Mail").connect_activated(move |_| {
+                if let Some(dialog) = dialog.upgrade() {
+                    dialog.close();
+                }
+                if w.on_calendar() {
+                    w.leave_full_calendar();
+                }
+                let thread = json!({ "thread_id": thread, "subject": title, "from_name": title });
+                w.clone().open_thread(thread, Target::NewTab);
+            });
+        }
+        let (w, id, title) = (self.clone(), str_of(item, "id"), str_of(item, "title"));
+        row(if item["recurring"] == true {
+            "Export Series…"
+        } else {
+            "Export Event…"
+        })
+        .connect_activated(move |_| {
+            w.export_calendar(json!({ "event_id": id }), title.clone());
+        });
+        if read_only {
+            return;
+        }
+        let delete = row(if item["source"] == "invite" {
+            "Remove from Calendar"
+        } else {
+            "Delete Event"
+        });
+        delete.add_css_class("destructive-action");
+        let (w, item, dialog) = (self.clone(), item.clone(), dialog.downgrade());
+        delete.connect_activated(move |_| {
+            let (w, item, dialog) = (w.clone(), item.clone(), dialog.clone());
+            glib::spawn_future_local(async move {
+                let Some(dialog) = dialog.upgrade() else {
+                    return;
+                };
+                let Some(one) = only_this_date(&dialog, &item, "Delete").await else {
+                    return;
+                };
+                dialog.close();
+                w.delete_event(&item, one).await;
+            });
+        });
+    }
+
+    async fn delete_event(self: &Rc<Self>, item: &Value, only_this: bool) {
+        let mut params = json!({ "event_id": item["id"] });
+        if only_this {
+            params["recurrence_id"] = item["occurrence"].clone();
+        }
+        let gone = match self.core.call("calendar.delete", params).await {
+            Ok(gone) => gone,
+            Err(err) => {
+                self.say(&format!("Couldn't delete the event: {err}"));
+                return;
+            }
+        };
+        self.calendar_changed();
+        let toast = adw::Toast::new("Event deleted");
+        let restore = gone["restore"].clone();
+        if !restore.is_null() {
+            toast.set_button_label(Some("Undo"));
+            let w = self.clone();
+            toast.connect_button_clicked(move |_| {
+                let (w, restore) = (w.clone(), restore.clone());
+                glib::spawn_future_local(async move {
+                    let params = json!({ "restore": restore });
+                    if let Err(err) = w.core.call("calendar.restore", params).await {
+                        w.say(&format!("Couldn't bring the event back: {err}"));
+                    }
+                    w.calendar_changed();
+                });
+            });
+        }
+        self.toasts.add_toast(toast);
+    }
+
+    /// Save a calendar, or an event of one, as a file.
+    fn export_calendar(self: &Rc<Self>, params: Value, name: String) {
+        let w = self.clone();
+        glib::spawn_future_local(async move {
+            let made = match w.core.call("calendar.exportIcs", params).await {
+                Ok(made) => made,
+                Err(err) => {
+                    w.say(&format!("Couldn't export the calendar: {err}"));
+                    return;
+                }
+            };
+            let name = ask::file_name(&name, "ics");
+            let Some(path) = ask::save_as(&w.window, "Export Calendar", &name).await else {
+                return;
+            };
+            let data = str_of(&made, "ics").into_bytes();
+            match ask::write_file(&path, data, false).await {
+                Ok(()) => w.say("Calendar file saved"),
+                Err(err) => w.say(&format!("Couldn't save the file: {err}")),
+            }
+        });
+    }
+
+    /// Pick a calendar and save it as a file.
+    pub fn export_some_calendar(self: &Rc<Self>) {
+        let w = self.clone();
+        glib::spawn_future_local(async move {
+            w.read_calendars().await;
+            let mut ids = vec![String::new()];
+            let mut names = vec!["On This Computer".to_string()];
+            for calendar in w.panels.calendars.borrow().iter() {
+                ids.push(str_of(calendar, "id"));
+                names.push(calendar_label(calendar));
+            }
+            let picked = if ids.len() == 1 {
+                Some(0)
+            } else {
+                ask::choose(
+                    &w.front(),
+                    "Export Calendar",
+                    "",
+                    &names,
+                    Some(0),
+                    "_Export…",
+                )
+                .await
+            };
+            if let Some(at) = picked {
+                w.export_calendar(json!({ "calendar": ids[at] }), names[at].clone());
+            }
+        });
+    }
+
+    /// Read a calendar file, say what is in it, and add it.
+    pub fn import_calendar(self: &Rc<Self>) {
+        let w = self.clone();
+        glib::spawn_future_local(async move {
+            let picked =
+                ask::open_file(&w.window, "Import Calendar", "Calendars", &["ics", "ical"]).await;
+            if let Some(path) = picked
+                && let Err(err) = w.import_ics(&path).await
+            {
+                w.say(&format!("Couldn't import the calendar: {err}"));
+            }
+        });
+    }
+
+    async fn import_ics(self: &Rc<Self>, path: &std::path::Path) -> Result<(), String> {
+        let ics = ask::read_text(path).await?;
+        let params = json!({ "ics": ics });
+        let found = self
+            .core
+            .call("calendar.previewImport", params.clone())
+            .await?;
+        let count = |answer: &Value, key: &str| answer[key].as_i64().unwrap_or(0);
+        let left_out = |answer: &Value| {
+            format!(
+                "{} and {}",
+                many(count(answer, "duplicates"), "duplicate", "duplicates"),
+                many(
+                    count(answer, "skipped"),
+                    "unsupported or invalid entry",
+                    "unsupported or invalid entries"
+                )
+            )
+        };
+        let name = path.file_name().unwrap_or_default().to_string_lossy();
+        if count(&found, "imported") == 0 {
+            self.say(&format!("Nothing to import: {}", left_out(&found)));
+            return Ok(());
+        }
+        let body = format!(
+            "{name}\n\n{} to import on this computer. {} will be skipped.",
+            many(count(&found, "imported"), "event", "events"),
+            left_out(&found)
+        );
+        if !ask::confirm(&self.front(), "Import Calendar?", &body, "_Import", false).await {
+            return Ok(());
+        }
+        let done = self.core.call("calendar.importIcs", params).await?;
+        self.calendar_changed();
+        self.say(&format!(
+            "Imported {}",
+            many(count(&done, "imported"), "event", "events")
+        ));
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn at(text: &str) -> NaiveDateTime {
+        NaiveDateTime::parse_from_str(text, "%Y-%m-%d %H:%M").unwrap()
+    }
+
+    #[test]
+    fn a_whole_days_event_ends_the_day_after_its_last() {
+        let start = utc_midnight(at("2026-05-04 00:00").date());
+        let item = json!({
+            "source": "event", "all_day": true, "start": start, "end": start + 2 * DAY,
+            "title": "Trip", "notes": "", "location": "", "repeat": "", "alerts": [1],
+        });
+        let fields = Fields::of(&item);
+        assert_eq!(fields.end.date(), at("2026-05-05 00:00").date());
+        let input = fields.input();
+        assert_eq!(input["start"], json!(start));
+        assert_eq!(input["end"], json!(start + 2 * DAY));
+        assert_eq!(input["alerts"], json!([1]));
+    }
+
+    #[test]
+    fn a_moved_start_keeps_the_length() {
+        let mut fields = Fields::new(at("2026-05-04 00:00").date(), String::new());
+        assert_eq!(fields.end, at("2026-05-04 10:00"));
+        assert_eq!(
+            fields.end_from(at("2026-05-06 23:30")),
+            at("2026-05-07 00:30")
+        );
+        fields.all_day = true;
+        fields.end += Duration::days(1);
+        assert_eq!(
+            fields.end_from(at("2026-05-01 09:00")).date(),
+            at("2026-05-02 00:00").date()
+        );
+        // An end before the start is no end at all.
+        fields.all_day = false;
+        fields.end = at("2026-05-01 00:00");
+        assert_eq!(fields.input()["end"], fields.input()["start"]);
+    }
+
+    #[test]
+    fn the_servers_repeat_is_told_apart() {
+        let item =
+            json!({ "source": "event", "recurring": true, "repeat": "", "start": 0, "end": 0 });
+        assert_eq!(Fields::of(&item).repeat, SERVER_REPEAT);
+        let item =
+            json!({ "source": "invite", "recurring": true, "repeat": "", "start": 0, "end": 0 });
+        assert_eq!(Fields::of(&item).repeat, "");
+    }
+
+    #[test]
+    fn a_series_moves_with_the_date_open() {
+        let item = json!({ "series_date": "2026-05-04", "series_zone": "" });
+        let opened = Fields::new(at("2026-05-18 00:00").date(), String::new());
+        let mut now = opened.clone();
+        assert_eq!(
+            series_day(&item, &opened, &now),
+            at("2026-05-04 00:00").date()
+        );
+        now.start += Duration::days(2);
+        assert_eq!(
+            series_day(&item, &opened, &now),
+            at("2026-05-06 00:00").date()
+        );
+        assert_eq!(series_day(&Value::Null, &opened, &now), now.start.date());
+    }
+
+    #[test]
+    fn the_series_own_fields_are_not_one_dates() {
+        let opened = Fields::new(at("2026-05-18 00:00").date(), String::new());
+        let mut now = opened.clone();
+        now.title = "Changed".into();
+        assert!(can_be_one_date(&opened, &now, false));
+        assert!(!can_be_one_date(&opened, &now, true));
+        now.alerts = Some(vec![]);
+        assert!(!can_be_one_date(&opened, &now, false));
+    }
+
+    #[test]
+    fn alerts_are_told_in_words() {
+        assert_eq!(alert_label(0, false), "At time of event");
+        assert_eq!(alert_label(60, false), "1 hour before");
+        assert_eq!(alert_label(2880, false), "2 days before");
+        assert_eq!(alert_label(1, true), "1 day before (9 a.m.)");
+        assert_eq!(alert_label(NO_ALERT, true), "None");
+    }
+
+    #[test]
+    fn links_are_found_in_a_text() {
+        assert_eq!(
+            links("Join (https://meet.example.org/a). Or https://meet.example.org/a, http://"),
+            ["https://meet.example.org/a"]
+        );
+    }
+}

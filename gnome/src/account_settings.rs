@@ -43,7 +43,8 @@ fn with_alias(account: &Value, name: &str, email: &str) -> Option<Vec<Value>> {
 
 impl Window {
     /// The Preferences window: every account, each with a page of its own.
-    pub fn preferences(self: &Rc<Self>) {
+    /// Opened on the page called `shown_page`, the first when empty.
+    pub fn preferences_on(self: &Rc<Self>, shown_page: &str) {
         let dialog = adw::PreferencesDialog::builder()
             .content_height(680)
             .build();
@@ -130,6 +131,10 @@ impl Window {
         dialog.add(&page);
         dialog.add(&self.general_page());
         dialog.add(&self.rules_page(&dialog));
+        dialog.add(&self.calendars_page(&dialog));
+        if !shown_page.is_empty() {
+            dialog.set_visible_page_name(shown_page);
+        }
         // Names may have changed on an account's page.
         self.accounts_changed.replace(Some(fill));
         let w = Rc::downgrade(self);

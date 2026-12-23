@@ -139,6 +139,11 @@ impl When {
         self.show_day();
     }
 
+    /// Whether it asks for the time too, or only the day.
+    pub fn set_timed(&self, timed: bool) {
+        self.0.time.set_visible(timed);
+    }
+
     pub fn connect_changed(&self, then: impl Fn() + 'static) {
         self.0.changed.replace(Some(Box::new(then)));
     }

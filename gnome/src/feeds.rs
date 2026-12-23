@@ -114,6 +114,8 @@ pub fn form<F: Future<Output = Result<(), String>> + 'static>(
                         dialog.close();
                     }
                 }
+                // Nothing to say: a question on the way was backed out of.
+                Err(err) if err.is_empty() => {}
                 Err(err) => {
                     banner.set_title(&glib::markup_escape_text(&err));
                     banner.set_revealed(true);

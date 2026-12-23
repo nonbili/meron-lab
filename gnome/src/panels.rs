@@ -2,6 +2,7 @@
 //! shown and hidden with the buttons at the top right. And the full calendar,
 //! opened from the strip's calendar button, which can go back to the panel.
 
+use super::calendars::dot;
 use super::{Window, label, scrolled, str_of};
 use crate::task_editor::{self, Fields};
 use crate::task_notice::{self, Notice};
@@ -26,7 +27,14 @@ pub struct Panels {
     contacts_search: gtk::SearchEntry,
     contacts_list: gtk::ListBox,
     contacts: RefCell<Vec<Value>>,
-    mini: gtk::Calendar,
+    pub mini: gtk::Calendar,
+    /// What else the calendar's header offers, filled in by the window.
+    calendar_actions: gtk::Box,
+    /// The synced calendars, the ones hidden (once known), and the one the
+    /// last new event went in.
+    pub calendars: RefCell<Vec<Value>>,
+    pub hidden: RefCell<Option<Vec<String>>>,
+    pub last_calendar: RefCell<String>,
     agenda: gtk::Box,
     pub tasks_title: gtk::Label,
     /// The title opens the lists to choose from.
@@ -62,7 +70,7 @@ pub struct Panels {
     grid: gtk::Grid,
     pub full_actions: gtk::Box,
     /// The first day of the month the full calendar shows.
-    month: Cell<NaiveDate>,
+    pub month: Cell<NaiveDate>,
 }
 
 impl Panels {
@@ -100,14 +108,18 @@ impl Panels {
         calendar_box.append(&gtk::Separator::new(gtk::Orientation::Horizontal));
         calendar_box.append(&scrolled(&agenda));
         let new_event = icon_button("list-add-symbolic", "New Event");
-        new_event.set_action_name(Some("win.notice"));
-        new_event.set_action_target_value(Some(&"Adding events isn't available yet".to_variant()));
+        new_event.set_action_name(Some("win.new-event"));
+        let calendar_actions = gtk::Box::new(gtk::Orientation::Horizontal, 0);
         let expand = icon_button("view-fullscreen-symbolic", "Open Full Calendar");
         expand.set_action_name(Some("win.calendar-full"));
         let calendar = panel_page(
             "x-office-calendar-symbolic",
             &label("Calendar", &["heading"]),
-            &[new_event.upcast(), expand.upcast()],
+            &[
+                new_event.upcast(),
+                calendar_actions.clone().upcast(),
+                expand.upcast(),
+            ],
             &calendar_box,
         );
 
@@ -218,8 +230,7 @@ impl Panels {
         let restore = icon_button("view-restore-symbolic", "Show in Side Panel");
         restore.set_action_name(Some("win.calendar-panel"));
         let add = icon_button("list-add-symbolic", "New Event");
-        add.set_action_name(Some("win.notice"));
-        add.set_action_target_value(Some(&"Adding events isn't available yet".to_variant()));
+        add.set_action_name(Some("win.new-event"));
         let full_title = adw::WindowTitle::new("", "");
         let full_header = adw::HeaderBar::builder()
             .show_start_title_buttons(false)
@@ -262,6 +273,10 @@ impl Panels {
             contacts_list,
             contacts: RefCell::default(),
             mini,
+            calendar_actions,
+            calendars: RefCell::default(),
+            hidden: RefCell::default(),
+            last_calendar: RefCell::default(),
             agenda,
             tasks_title,
             tasks_switch,
@@ -315,6 +330,11 @@ impl Window {
             }
         });
 
+        panels.calendar_actions.append(&self.calendars_button());
+        panels.full_actions.insert_child_after(
+            &self.calendars_button(),
+            panels.full_actions.first_child().as_ref(),
+        );
         for signal in [
             "day-selected",
             "next-month",
@@ -560,7 +580,13 @@ impl Window {
 
     /// Everything on the calendar from `from` up to `to`, tasks due included.
     async fn calendar_items(&self, from: NaiveDate, to: NaiveDate) -> Vec<Value> {
-        let params = json!({ "from": midnight(from), "to": midnight(to), "include_tasks": true });
+        self.read_calendars().await;
+        let params = json!({
+            "from": midnight(from),
+            "to": midnight(to),
+            "include_tasks": true,
+            "hidden_calendars": self.hidden_calendars(),
+        });
         match self.core.call("calendar.events", params).await {
             Ok(result) => result["events"].as_array().cloned().unwrap_or_default(),
             Err(err) => {
@@ -570,7 +596,7 @@ impl Window {
         }
     }
 
-    fn load_calendar_panel(self: Rc<Self>) {
+    pub fn load_calendar_panel(self: Rc<Self>) {
         let picked = date_of(&self.panels.mini.date());
         let month = first_of_month(picked);
         glib::spawn_future_local(async move {
@@ -624,7 +650,13 @@ impl Window {
                     agenda.append(&free);
                 }
                 for item in on {
-                    agenda.append(&agenda_row(item, day));
+                    let row = gtk::Button::builder()
+                        .child(&agenda_row(item, day, self.color_of(item)))
+                        .css_classes(["flat", "agenda-row"])
+                        .build();
+                    let (w, item) = (self.clone(), item.clone());
+                    row.connect_clicked(move |_| w.open_calendar_item(&item));
+                    agenda.append(&row);
                 }
             }
         });
@@ -635,7 +667,7 @@ impl Window {
         self.load_full_calendar();
     }
 
-    fn load_full_calendar(self: Rc<Self>) {
+    pub fn load_full_calendar(self: Rc<Self>) {
         let month = self.panels.month.get();
         let title = month.format("%B %Y").to_string();
         self.panels.full_title.set_title(&title);
@@ -672,7 +704,17 @@ impl Window {
                         format!("{} ", clock(item["start"].as_i64().unwrap_or(0)))
                     };
                     let title = str_of(item, "title");
-                    let chip = label(&format!("{time}{title}"), &["event-chip"]);
+                    let line = gtk::Box::new(gtk::Orientation::Horizontal, 4);
+                    if let Some(dot) = self.color_of(item).and_then(|color| dot(&color)) {
+                        line.append(&dot);
+                    }
+                    line.append(&label(&format!("{time}{title}"), &[]));
+                    let chip = gtk::Button::builder()
+                        .child(&line)
+                        .css_classes(["flat", "event-chip"])
+                        .build();
+                    let (w, opened) = (self.clone(), (*item).clone());
+                    chip.connect_clicked(move |_| w.open_calendar_item(&opened));
                     if item["source"].as_str() == Some("task") {
                         chip.add_css_class("task-chip");
                     }
@@ -680,14 +722,44 @@ impl Window {
                     cell.append(&chip);
                 }
                 if on.len() > CELL_EVENTS {
-                    cell.append(&label(
-                        &format!("+{} more", on.len() - CELL_EVENTS),
-                        &["caption", "dim-label"],
-                    ));
+                    // The rest are in the day's list, in the side panel.
+                    let more = gtk::Button::builder()
+                        .child(&label(
+                            &format!("+{} more", on.len() - CELL_EVENTS),
+                            &["caption", "dim-label"],
+                        ))
+                        .css_classes(["flat", "event-chip", "more-chip"])
+                        .build();
+                    let w = self.clone();
+                    more.connect_clicked(move |_| w.show_day(day));
+                    cell.append(&more);
                 }
+                // A click on the day itself starts an event there. The
+                // events on it take their own clicks.
+                let click = gtk::GestureClick::new();
+                let w = self.clone();
+                click.connect_released(move |_, _, _, _| w.new_event(Some(day)));
+                cell.add_controller(click);
                 grid.attach(&cell, (index % 7) as i32, (index / 7) as i32, 1, 1);
             }
         });
+    }
+
+    /// Lists a day's events in the side panel.
+    fn show_day(self: &Rc<Self>, day: NaiveDate) {
+        if let Ok(date) =
+            glib::DateTime::from_local(day.year(), day.month() as i32, day.day() as i32, 0, 0, 0.0)
+        {
+            self.panels.mini.select_day(&date);
+        }
+        self.set_panel("calendar");
+    }
+
+    /// Shows a task in its list, opened to edit.
+    pub fn show_task(self: &Rc<Self>, list: &str, task: &str) {
+        self.panels.picked_list.replace(list.to_string());
+        self.panels.editing.replace(task.to_string());
+        self.set_panel("tasks");
     }
 
     pub fn load_tasks(self: Rc<Self>) {
@@ -1107,7 +1179,7 @@ fn panel_page(
 }
 
 /// An event under a day of the agenda: when, what and where.
-fn agenda_row(item: &Value, day: NaiveDate) -> gtk::Box {
+fn agenda_row(item: &Value, day: NaiveDate, color: Option<String>) -> gtk::Box {
     let start = item["start"].as_i64().unwrap_or(0);
     let end = item["end"].as_i64().unwrap_or(0);
     let task = item["source"].as_str() == Some("task");
@@ -1140,6 +1212,11 @@ fn agenda_row(item: &Value, day: NaiveDate) -> gtk::Box {
         line.append(&gtk::Image::from_icon_name("checkbox-symbolic"));
         line.append(&title);
         text.append(&line);
+    } else if let Some(dot) = color.and_then(|color| dot(&color)) {
+        let line = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+        line.append(&dot);
+        line.append(&title);
+        text.append(&line);
     } else {
         text.append(&title);
     }
@@ -1148,7 +1225,6 @@ fn agenda_row(item: &Value, day: NaiveDate) -> gtk::Box {
         text.append(&label(&location, &["caption", "dim-label"]));
     }
     let row = gtk::Box::new(gtk::Orientation::Horizontal, 8);
-    row.add_css_class("agenda-row");
     row.append(&time);
     row.append(&text);
     row
@@ -1197,7 +1273,7 @@ fn midnight(day: NaiveDate) -> i64 {
         .unwrap_or(0)
 }
 
-fn first_of_month(day: NaiveDate) -> NaiveDate {
+pub fn first_of_month(day: NaiveDate) -> NaiveDate {
     day.with_day(1).expect("every month has a first")
 }
 

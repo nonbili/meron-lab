@@ -18,7 +18,7 @@ than the core, so other frontends can't use it as it is
 | Add a mail account with a password | ✓ | ✓ | ✓ |
 | Find server settings automatically | ✓ | ✓ | ✓ |
 | Sign in with Google or Microsoft | ✓ | ✓ | ✓ |
-| Finish signing in with Google or Microsoft from another computer ⚙ | ✓ | – | ◐ |
+| Finish signing in with Google or Microsoft from another computer ⚙ | ✓ | ✓ | ◐ |
 | Local account without a server | ✓ | ✓ | – |
 | Back up and restore a local account | ✓ | ✓ | – |
 | Remove an account | ✓ | ✓ | ✓ |
@@ -112,14 +112,14 @@ than the core, so other frontends can't use it as it is
 | Feature | Desktop & Web | GNOME | Mobile |
 |---|:---:|:---:|:---:|
 | View events | ✓ | ✓ | ✓ |
-| Create, change and delete events | ✓ | – | ✓ |
-| Undo deleting an event | ✓ | – | ✓ |
-| Import and export .ics files | ✓ | – | ✓ |
-| Answer invitations | ✓ | – | ✓ |
-| CalDAV accounts | ✓ | – | ✓ |
+| Create, change and delete events | ✓ | ✓ | ✓ |
+| Undo deleting an event | ✓ | ✓ | ✓ |
+| Import and export .ics files | ✓ | ✓ | ✓ |
+| Answer invitations | ✓ | ✓ | ✓ |
+| CalDAV accounts | ✓ | ◐ | ✓ |
 | Google Calendar | ✓ | – | ✓ |
-| Create, change and hide calendars | ✓ | ◐ | ✓ |
-| Event reminders | – | – | ✓ |
+| Create, change and hide calendars | ✓ | ✓ | ✓ |
+| Event reminders | – | ✓ | ✓ |
 
 ## Tasks
 
@@ -133,8 +133,8 @@ than the core, so other frontends can't use it as it is
 | Clear completed tasks | ✓ | ✓ | ✓ |
 | Create, rename and delete lists | ✓ | ✓ | ✓ |
 | Tasks for a conversation | ✓ | ✓ | ✓ |
-| Tasks from CalDAV | ✓ | – | ✓ |
-| Google Tasks | ✓ | – | ✓ |
+| Tasks from CalDAV | ✓ | ✓ | ✓ |
+| Google Tasks | ✓ | ✓ | ✓ |
 
 ## Contacts
 
@@ -223,4 +223,4 @@ belongs to a feature there, or under `infrastructure`.
 
 | | Desktop & Web | GNOME | Mobile |
 |---|:---:|:---:|:---:|
-| Features supported | 120 of 123 | 78 of 123 | 94 of 123 |
+| Features supported | 120 of 123 | 87 of 123 | 94 of 123 |

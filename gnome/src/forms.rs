@@ -239,17 +239,13 @@ mod tests {
         ("quick reply", "reader.rs"),
         ("task details", "task_editor.rs"),
         ("rule import", "rules.rs"),
+        ("calendar event", "events.rs"),
     ];
     /// Forms with a field of several lines that Meron's spec doesn't list: the
     /// account's signature, which the other apps edit as rich text.
     const OWN_FORMS: &[&str] = &["account_settings.rs"];
     /// The spec's forms this app doesn't have yet.
-    const NOT_HERE: &[&str] = &[
-        "contact note",
-        "contact",
-        "calendar event",
-        "sync join code",
-    ];
+    const NOT_HERE: &[&str] = &["contact note", "contact", "sync join code"];
 
     fn source(file: &str) -> String {
         let path = format!("{}/src/{file}", env!("CARGO_MANIFEST_DIR"));

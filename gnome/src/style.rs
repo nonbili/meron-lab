@@ -249,6 +249,13 @@ entry.with-options {
 .agenda-row {
   padding: 4px 16px;
 }
+button.agenda-row {
+  border-radius: 0;
+  font-weight: normal;
+}
+.calendar-choice {
+  padding: 4px 6px;
+}
 .task-list {
   background: none;
   padding: 0 6px;
@@ -367,6 +374,16 @@ entry.with-options {
   border-radius: 6px;
   background-color: color-mix(in srgb, var(--accent-bg-color) 18%, transparent);
 }
+button.event-chip {
+  font-weight: normal;
+  min-height: 0;
+}
+button.event-chip:hover {
+  background-color: color-mix(in srgb, var(--accent-bg-color) 32%, transparent);
+}
+button.event-chip.more-chip {
+  background: none;
+}
 .event-chip.task-chip {
   background: none;
   box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--accent-bg-color) 40%, transparent);
@@ -428,6 +445,12 @@ entry.with-options {
 .bubble-draft {
   border: 1px dashed var(--accent-color);
   border-bottom-right-radius: 6px;
+}
+.invite-card {
+  border: 1px solid var(--border-color);
+  border-radius: 9px;
+  padding: 10px 12px;
+  margin: 4px 0;
 }
 /* A long message's "… N more lines" and "Show less", and the "•••" over a
    quoted tail, as in Meron: small pills. */

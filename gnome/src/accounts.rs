@@ -2,8 +2,7 @@
 //! the servers up from the address; they can be set by hand when it guesses
 //! wrong.
 
-use super::{Window, open_uri};
-use crate::sign_in::{Loopback, challenge, random_token};
+use super::Window;
 use adw::prelude::*;
 use base64::Engine as _;
 use gtk::glib;
@@ -175,34 +174,10 @@ impl Window {
             .build();
         header.pack_start(&cancel);
         header.pack_end(&add);
-        // While the sign-in goes on in the browser.
-        let browser = adw::StatusPage::builder()
-            .icon_name("web-browser-symbolic")
-            .title("Continue in Your Browser")
-            .build();
-        let open_again = gtk::Button::builder()
-            .label("Open Browser Again")
-            .css_classes(["pill"])
-            .build();
-        let back = gtk::Button::builder()
-            .label("Back")
-            .css_classes(["pill", "flat"])
-            .build();
-        let browser_choices = gtk::Box::new(gtk::Orientation::Vertical, 12);
-        browser_choices.set_halign(gtk::Align::Center);
-        browser_choices.append(&open_again);
-        browser_choices.append(&back);
-        browser.set_child(Some(&browser_choices));
-        let screens = gtk::Stack::builder()
-            .transition_type(gtk::StackTransitionType::Crossfade)
-            .build();
-        screens.add_named(&page, Some("form"));
-        screens.add_named(&browser, Some("browser"));
-
         let content = adw::ToolbarView::new();
         content.add_top_bar(&header);
         content.add_top_bar(&banner);
-        content.set_content(Some(&screens));
+        content.set_content(Some(&page));
         let dialog = adw::Dialog::builder()
             .title("Add Account")
             .content_width(460)
@@ -214,34 +189,6 @@ impl Window {
             closing.close();
         });
 
-        // The sign-in waiting in the browser, and the address it opened. It
-        // ends with its answer, with Back, or with the dialog. Each sign-in
-        // gets a number; once Back, the dialog or another sign-in moves it on,
-        // answers that come late for the old one are dropped.
-        let waiting: Rc<RefCell<Option<Loopback>>> = Rc::default();
-        let sign_in_url: Rc<RefCell<String>> = Rc::default();
-        let attempt: Rc<Cell<u32>> = Rc::default();
-        let to_form = {
-            let (screens, add, waiting, attempt) = (
-                screens.clone(),
-                add.clone(),
-                waiting.clone(),
-                attempt.clone(),
-            );
-            Rc::new(move || {
-                attempt.set(attempt.get() + 1);
-                waiting.borrow_mut().take();
-                screens.set_visible_child_name("form");
-                add.set_visible(true);
-            })
-        };
-        let (ending, ended) = (waiting.clone(), attempt.clone());
-        dialog.connect_closed(move |_| {
-            ended.set(ended.get() + 1);
-            ending.borrow_mut().take();
-        });
-        let going_back = to_form.clone();
-        back.connect_clicked(move |_| going_back());
         let (w, closing) = (self.clone(), dialog.downgrade());
         feeds.connect_activated(move |_| {
             if let Some(dialog) = closing.upgrade() {
@@ -249,59 +196,35 @@ impl Window {
             }
             w.add_feed_account();
         });
-        let (reopen, window) = (sign_in_url.clone(), self.window.clone());
-        open_again.connect_clicked(move |_| open_uri(&window, &reopen.borrow()));
-
+        // One sign-in at a time.
+        let signing_in = Rc::new(Cell::new(false));
         for (provider, row) in PROVIDERS.iter().zip(&provider_rows) {
             let w = self.clone();
-            let (dialog, banner, browser, screens, add, email) = (
+            let (dialog, banner, add, email, password, signing_in) = (
                 dialog.clone(),
                 banner.clone(),
-                browser.clone(),
-                screens.clone(),
                 add.clone(),
                 email.clone(),
-            );
-            let (waiting, sign_in_url, to_form, attempt) = (
-                waiting.clone(),
-                sign_in_url.clone(),
-                to_form.clone(),
-                attempt.clone(),
+                password.clone(),
+                signing_in.clone(),
             );
             row.connect_activated(move |_| {
+                if signing_in.replace(true) {
+                    return;
+                }
                 banner.set_revealed(false);
-                let this_attempt = attempt.get() + 1;
-                attempt.set(this_attempt);
-                let current = {
-                    let attempt = attempt.clone();
-                    move || attempt.get() == this_attempt
-                };
                 let failed = {
-                    let (banner, to_form, current) =
-                        (banner.clone(), to_form.clone(), current.clone());
+                    let (banner, add, signing_in) =
+                        (banner.clone(), add.clone(), signing_in.clone());
+                    let filled = !email.text().is_empty() && !password.text().is_empty();
                     move |message: String| {
-                        if !current() {
-                            return;
-                        }
-                        to_form();
-                        banner.set_title(&message);
+                        signing_in.set(false);
+                        add.set_label("Add");
+                        add.set_sensitive(filled);
+                        banner.set_title(&glib::markup_escape_text(&message));
                         banner.set_revealed(true);
                     }
                 };
-                let (state, verifier) = (random_token(), random_token());
-                let (loopback, answer) = match Loopback::start(state.clone()) {
-                    Ok(started) => started,
-                    Err(err) => return failed(format!("Couldn't start the sign-in: {err}")),
-                };
-                let redirect_uri = loopback.redirect_uri();
-                waiting.replace(Some(loopback));
-                browser.set_title("Continue in Your Browser");
-                browser.set_description(Some(&format!(
-                    "Sign in with {} in the browser. Meron adds the account once you're done.",
-                    provider.name
-                )));
-                screens.set_visible_child_name("browser");
-                add.set_visible(false);
                 // A typed address picks the account to sign in with.
                 let hint = email.text().trim().to_string();
                 let hint = if hint.contains('@') {
@@ -309,57 +232,23 @@ impl Window {
                 } else {
                     String::new()
                 };
-                let (w, dialog, browser, sign_in_url, waiting) = (
-                    w.clone(),
-                    dialog.clone(),
-                    browser.clone(),
-                    sign_in_url.clone(),
-                    waiting.clone(),
-                );
+                let (w, dialog, add, signing_in) =
+                    (w.clone(), dialog.clone(), add.clone(), signing_in.clone());
                 glib::spawn_future_local(async move {
-                    let request = json!({
-                        "provider": provider.id,
-                        "redirect_uri": redirect_uri,
-                        "state": state,
-                        "code_challenge": challenge(&verifier),
-                        "login_hint": hint,
-                    });
-                    let url = match w.core.call("oauth.authorizeUrl", request).await {
-                        Ok(result) => result["url"].as_str().unwrap_or_default().to_string(),
-                        Err(err) => return failed(format!("Couldn't start the sign-in: {err}")),
+                    let signed_in = w
+                        .browser_sign_in(provider.id, provider.name, &hint, &Value::Null)
+                        .await;
+                    let profile = match signed_in {
+                        Ok(Some(profile)) => profile,
+                        Ok(None) => return signing_in.set(false),
+                        Err(err) => return failed(err),
                     };
-                    if !current() {
+                    // Closed while signing in: nothing to add.
+                    if dialog.parent().is_none() {
                         return;
                     }
-                    sign_in_url.replace(url.clone());
-                    open_uri(&w.window, &url);
-                    // Ends without an answer when the sign-in was given up.
-                    let Ok(answer) = answer.recv().await else {
-                        return;
-                    };
-                    if !current() {
-                        return;
-                    }
-                    waiting.borrow_mut().take();
-                    let Some(code) = answer.get("code").filter(|_| !answer.contains_key("error"))
-                    else {
-                        return failed(format!("{} didn't sign you in. Try again.", provider.name));
-                    };
-                    browser.set_title("Adding Account…");
-                    browser.set_description(None);
-                    let exchange = json!({
-                        "provider": provider.id,
-                        "code": code,
-                        "code_verifier": verifier,
-                        "redirect_uri": redirect_uri,
-                    });
-                    let profile = match w.core.call("oauth.exchangeCode", exchange).await {
-                        Ok(profile) => profile,
-                        Err(err) => return failed(format!("Couldn't sign in: {err}")),
-                    };
-                    if !current() {
-                        return;
-                    }
+                    add.set_sensitive(false);
+                    add.set_label("Adding…");
                     let address = profile["email"].as_str().unwrap_or_default().to_string();
                     if w.has_account(&address) {
                         return failed("This address already has an account in Meron.".into());
@@ -388,9 +277,6 @@ impl Window {
                             String::new()
                         }
                     };
-                    if !current() {
-                        return;
-                    }
                     let expires_in = profile["expires_in"].as_i64().unwrap_or(3600);
                     // Where its mail is, as the core knows it for the provider.
                     let mut connect = match w
@@ -401,9 +287,6 @@ impl Window {
                         Ok(mailbox) => mailbox,
                         Err(err) => return failed(format!("Couldn't add the account: {err}")),
                     };
-                    if !current() {
-                        return;
-                    }
                     let account = json!({
                         "id": id,
                         "user": address,
