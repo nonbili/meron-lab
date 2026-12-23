@@ -6,6 +6,7 @@
 
 use super::compose::{Draft, Opening};
 use super::core::Core;
+use super::lock::{Guard, Secrecy};
 use super::{Window, str_of};
 use adw::prelude::*;
 use gtk::glib;
@@ -608,16 +609,10 @@ pub fn reopened(message: &Value) -> Draft {
         extra["forwards_account"] = json!(str_of(forwards, "account"));
     }
     // Saved encrypted, it stays so.
-    if message["crypto"]["encrypted"].as_bool() == Some(true) {
-        extra["encrypt"] = json!(true);
-    }
-    if let Some(sign) = message["draft_sign"].as_bool() {
-        extra["sign"] = json!(sign);
-        // The switch is only kept with encryption turned off.
-        if extra["encrypt"].is_null() {
-            extra["plain"] = json!(true);
-        }
-    }
+    let mut secrecy = Secrecy::about(Some(message), Guard::Draft);
+    secrecy.sign = message["draft_sign"].as_bool();
+    // The switch is only kept with encryption turned off.
+    secrecy.user_off = secrecy.sign.is_some() && !secrecy.on;
     let references = str_of(message, "references");
     let in_reply_to = match str_of(message, "in_reply_to") {
         parent if parent.trim().is_empty() => references
@@ -638,6 +633,7 @@ pub fn reopened(message: &Value) -> Draft {
         in_reply_to,
         references,
         attachments: Vec::new(),
+        secrecy,
         extra,
     }
 }
@@ -683,7 +679,11 @@ mod tests {
     #[test]
     fn a_sign_switch_means_encryption_is_off() {
         let draft = reopened(&json!({ "draft_sign": false }));
-        assert_eq!(draft.extra, json!({ "sign": false, "plain": true }));
+        let params = draft.send_params();
+        assert_eq!(
+            (&params["sign"], &params["plain"]),
+            (&json!(false), &json!(true))
+        );
     }
 
     #[test]

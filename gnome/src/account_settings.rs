@@ -133,6 +133,7 @@ impl Window {
         dialog.add(&self.rules_page(&dialog));
         dialog.add(&self.calendars_page(&dialog));
         dialog.add(&self.contacts_page(&dialog));
+        dialog.add(&self.encryption_page(&dialog));
         if !shown_page.is_empty() {
             dialog.set_visible_page_name(shown_page);
         }
@@ -162,10 +163,11 @@ impl Window {
 
     /// Say something over the open dialog, which covers the window's toasts.
     pub fn say_in_front(&self, text: &str) {
-        let front = self
-            .window
-            .visible_dialog()
-            .and_downcast::<adw::PreferencesDialog>();
+        // Not the dialog in front: that may be a question still fading.
+        let dialogs = self.window.dialogs();
+        let front = (0..dialogs.n_items())
+            .rev()
+            .find_map(|at| dialogs.item(at).and_downcast::<adw::PreferencesDialog>());
         let toast = adw::Toast::new(text);
         toast.set_use_markup(false);
         match front {
@@ -207,6 +209,7 @@ impl Window {
         if mail {
             page.add(&self.signature_group(&account));
             page.add(&self.alias_group(id));
+            page.add(&self.encryption_group(&account));
         }
 
         let how = adw::PreferencesGroup::new();

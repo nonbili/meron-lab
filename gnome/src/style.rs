@@ -428,6 +428,27 @@ button.event-chip.more-chip {
     alpha(var(--window-bg-color), 0) 12px,
     alpha(var(--window-bg-color), 0.8) 28px);
 }
+.seal,
+.seal > button {
+  min-width: 0;
+  min-height: 0;
+  padding: 2px;
+}
+.seal-details {
+  padding: 6px;
+}
+.seal-strip {
+  padding: 8px 10px;
+  border-radius: 8px;
+  background: alpha(currentColor, 0.06);
+}
+.seal-strip.danger {
+  background: alpha(@error_bg_color, 0.14);
+  color: @error_color;
+}
+.lock-notes {
+  padding: 0 14px;
+}
 .day-separator {
   margin: 10px 0 2px;
 }

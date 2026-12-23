@@ -16,12 +16,14 @@ pub struct Kind {
     pub what: &'static str,
 }
 
+// feature: calendar.google
 pub static CALENDARS: Kind = Kind {
     method: "caldav",
     google: "google_calendar",
     what: "calendar",
 };
 
+// feature: contacts.google
 pub static CONTACTS: Kind = Kind {
     method: "carddav",
     google: "google_contacts",

@@ -3,6 +3,7 @@
 
 use super::attachments::{Attached, Attachments};
 use super::drafts::{Keeper, Saved, Writing, Written};
+use super::lock::{Guard, Lock, Route, Secrecy};
 use super::{Mailbox, Window, signature, str_of};
 use adw::prelude::*;
 use chrono::{Local, TimeZone};
@@ -30,6 +31,7 @@ pub struct Draft {
     pub in_reply_to: String,
     pub references: String,
     pub attachments: Vec<Attached>,
+    pub secrecy: Secrecy,
     /// What a reopened draft carries that the composer has no field for, as
     /// the core takes it.
     pub extra: Value,
@@ -67,19 +69,19 @@ impl Draft {
             subject: reply_subject(subject),
             in_reply_to,
             references,
+            secrecy: Secrecy::about(target, Guard::Reply),
             ..Draft::default()
         }
     }
 
     /// The conversation's latest message, passed on with its headers.
     pub fn forward(account: &str, messages: &[Value], subject: &str) -> Draft {
+        let message = latest_sent(messages).filter(|message| may_quote(message));
         Draft {
             account: account.to_string(),
             subject: forward_subject(subject),
-            body: latest_sent(messages)
-                .filter(|message| may_quote(message))
-                .map(forwarded_body)
-                .unwrap_or_default(),
+            body: message.map(forwarded_body).unwrap_or_default(),
+            secrecy: Secrecy::about(message, Guard::Forward),
             ..Draft::default()
         }
     }
@@ -102,6 +104,7 @@ impl Draft {
         for (key, value) in self.extra.as_object().into_iter().flatten() {
             params[key] = value.clone();
         }
+        self.secrecy.add_to(&mut params);
         params
     }
 }
@@ -418,6 +421,12 @@ fn text(value: &Value, key: &str) -> String {
     value[key].as_str().unwrap_or_default().to_string()
 }
 
+fn reroute(lock: &std::rc::Weak<Lock>) {
+    if let Some(lock) = lock.upgrade() {
+        lock.rerouted();
+    }
+}
+
 /// Accounts mail can go out from: not feeds, not the local folders, and not
 /// one waiting to be signed in again.
 pub fn sendable(account: &Value) -> bool {
@@ -565,6 +574,25 @@ impl Window {
         // Filled once there is a send to put off.
         let later_slot = gtk::Box::new(gtk::Orientation::Horizontal, 0);
         actions.pack_end(&later_slot);
+        // Whether it goes out encrypted, by the keys of whom it goes to.
+        let lock = {
+            let (from, senders) = (from.clone(), senders.clone());
+            let fields = [to.clone(), cc.clone(), bcc.clone()];
+            let (copies, in_reply_to) = (copies.clone(), draft.in_reply_to.clone());
+            Lock::new(self, draft.secrecy.clone(), move || {
+                let sender = &senders[from.selected() as usize];
+                let written = fields.iter().take(if copies.is_active() { 3 } else { 1 });
+                Route {
+                    account: sender.account.clone(),
+                    from: sender.from.clone(),
+                    to: written.map(|field| field.text().to_string()).collect(),
+                    in_reply_to: in_reply_to.clone(),
+                }
+            })
+        };
+        let [sign, padlock] = lock.buttons();
+        actions.pack_end(padlock);
+        actions.pack_end(sign);
         actions.pack_end(&discard);
         let note = gtk::Label::builder()
             .ellipsize(gtk::pango::EllipsizeMode::End)
@@ -591,6 +619,8 @@ impl Window {
             .build();
         view.append(&formatted);
         view.append(&form);
+        lock.notes().add_css_class("lock-notes");
+        view.append(lock.notes());
         view.append(&actions);
         let page = self.open_tab(&view, "New message", "document-edit-symbolic");
         attachments.accept_drops(&view, &self.toasts);
@@ -631,6 +661,7 @@ impl Window {
                 body.buffer(),
             );
             let (copies, files, signed) = (copies.clone(), attachments.clone(), signed.clone());
+            let lock = lock.clone();
             let senders = senders.clone();
             let (in_reply_to, references, extra) = (
                 draft.in_reply_to.clone(),
@@ -646,7 +677,7 @@ impl Window {
                     }
                 };
                 let sender = &senders[from.selected() as usize];
-                let draft = Draft {
+                let mut draft = Draft {
                     account: sender.account.clone(),
                     from: sender.from.clone(),
                     to: to.text().to_string(),
@@ -659,6 +690,7 @@ impl Window {
                     in_reply_to: in_reply_to.clone(),
                     references: references.clone(),
                     attachments: files.files(),
+                    secrecy: lock.secrecy(),
                     extra: extra.clone(),
                 };
                 let text = draft.body.trim();
@@ -670,6 +702,10 @@ impl Window {
                     || text == signed.borrow().as_deref().unwrap_or_default().trim())
                     && draft.attachments.is_empty()
                     && (!addressed || !draft.in_reply_to.is_empty());
+                if blank {
+                    // A lock put on by itself is nothing written.
+                    draft.secrecy = Secrecy::default();
+                }
                 Written { draft, blank }
             }
         };
@@ -707,6 +743,7 @@ impl Window {
             let w = self.clone();
             let keeper = keeper.clone();
             let attachments = attachments.downgrade();
+            let lock = lock.clone();
             let (to, send, send_label, discard) = (
                 to.downgrade(),
                 send.downgrade(),
@@ -769,6 +806,7 @@ impl Window {
                     attachments.clone(),
                     keeper.clone(),
                 );
+                let lock = lock.clone();
                 glib::spawn_future_local(async move {
                     let unlock = || {
                         busy.set(false);
@@ -783,12 +821,23 @@ impl Window {
                     {
                         return unlock();
                     }
+                    let secrecy = match lock.ready().await {
+                        Ok(secrecy) => secrecy,
+                        Err(err) => {
+                            unlock();
+                            if !err.is_empty() {
+                                w.say(&err);
+                            }
+                            return;
+                        }
+                    };
                     // A save under way comes first, and none crosses the send.
                     let turn = keeper.turn().await;
                     let result = match attachments.checked().await {
                         Ok(files) => {
                             let draft = Draft {
                                 attachments: files,
+                                secrecy,
                                 ..draft
                             };
                             match at {
@@ -868,6 +917,15 @@ impl Window {
                 }
             }
         };
+        lock.connect_changed(changed.clone());
+        for row in [&to, &cc, &bcc] {
+            let lock = Rc::downgrade(&lock);
+            row.connect_changed(move |_| reroute(&lock));
+        }
+        let weak = Rc::downgrade(&lock);
+        copies.connect_active_notify(move |_| reroute(&weak));
+        let weak = Rc::downgrade(&lock);
+        from.connect_selected_notify(move |_| reroute(&weak));
         for row in [&to, &cc, &bcc, &subject] {
             let changed = changed.clone();
             row.connect_changed(move |_| changed());

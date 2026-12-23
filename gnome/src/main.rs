@@ -35,7 +35,10 @@ mod folder_actions;
 mod folders;
 mod forms;
 mod invites;
+mod keyring;
+mod keys;
 mod local_folders;
+mod lock;
 mod mail_actions;
 mod mailto;
 mod message_window;
@@ -48,6 +51,7 @@ mod recipients;
 mod reminders;
 mod repeat;
 mod rules;
+mod seals;
 mod search;
 mod sign_in;
 mod signature;
@@ -196,6 +200,9 @@ struct Window {
     calendar_accounts_changed: RefCell<Option<Rc<dyn Fn()>>>,
     contact_accounts_changed: RefCell<Option<Rc<dyn Fn()>>>,
     pictures: pictures::Pictures,
+    key_watches: keys::Watches,
+    /// New mail is encrypted once everyone it goes to has a key.
+    locks_when_possible: Cell<bool>,
     /// What is being written, in the editor and in quick replies.
     writings: RefCell<Vec<drafts::Writing>>,
     /// The drafts shown in open conversations, by Message-ID.
@@ -753,6 +760,8 @@ impl Window {
             calendar_accounts_changed: RefCell::default(),
             contact_accounts_changed: RefCell::default(),
             pictures: pictures::Pictures::default(),
+            key_watches: keys::Watches::default(),
+            locks_when_possible: Cell::new(true),
             writings: RefCell::default(),
             draft_bubbles: RefCell::default(),
             saving: Cell::default(),
@@ -1144,6 +1153,7 @@ impl Window {
                 .replace(str_of(&prefs["prefs"], "signature"));
         }
         self.read_pictures_pref().await;
+        self.read_lock_pref().await;
         self.rename_shown();
         let changed = self.accounts_changed.borrow().clone();
         if let Some(changed) = changed {

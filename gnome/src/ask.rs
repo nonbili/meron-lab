@@ -370,17 +370,19 @@ pub fn menu(icon: &str, tooltip: &str, items: Vec<Choice>) -> gtk::MenuButton {
 }
 
 impl Window {
-    /// What a question goes over: the dialog in front, else the window.
+    /// What a question goes over: the dialog in front, else the window. A
+    /// question just answered is still in front while it fades, and the next
+    /// one would go away with it.
     pub fn front(&self) -> gtk::Widget {
-        if let Some((window, _)) = self.beside.front() {
-            return match window.visible_dialog() {
-                Some(dialog) => dialog.upcast(),
-                None => window.upcast(),
-            };
+        fn over(dialog: Option<adw::Dialog>, window: &impl IsA<gtk::Widget>) -> gtk::Widget {
+            match dialog {
+                Some(dialog) if !dialog.is::<adw::AlertDialog>() => dialog.upcast(),
+                _ => window.clone().upcast(),
+            }
         }
-        match self.window.visible_dialog() {
-            Some(dialog) => dialog.upcast(),
-            None => self.window.clone().upcast(),
+        match self.beside.front() {
+            Some((window, _)) => over(window.visible_dialog(), &window),
+            None => over(self.window.visible_dialog(), &self.window),
         }
     }
 }

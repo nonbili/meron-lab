@@ -2,6 +2,7 @@
 //! bubbles (the other side on the left, yours on the right), the actions Meron
 //! keeps above a conversation, and a quick reply at the bottom.
 
+use super::lock::{Lock, Route, Secrecy};
 use super::{READABLE_WIDTH, Target, Window, label, scrolled, str_of};
 use crate::attachments::Attached;
 use crate::attachments::Attachments;
@@ -263,6 +264,40 @@ impl Window {
         };
         let formatted_first = self.shows_formatting(&ids.account);
         fill(formatted_first);
+        // Whom a message can be trusted to be from depends on the keys: it is
+        // read again as they change.
+        let watch: Rc<dyn Fn()> = {
+            let (w, fill, messages) = (
+                Rc::downgrade(&self),
+                Rc::downgrade(&fill),
+                Rc::downgrade(&messages),
+            );
+            let shows_formatted = shows_formatted.clone();
+            let params = with(ids.params(), json!({ "thread_id": thread_id, "limit": 50 }));
+            Rc::new(move || {
+                let (Some(w), fill, messages) = (w.upgrade(), fill.clone(), messages.clone())
+                else {
+                    return;
+                };
+                let (params, shows_formatted) = (params.clone(), shows_formatted.clone());
+                glib::spawn_future_local(async move {
+                    let Ok(read) = w.core.call("messages.thread", params).await else {
+                        return;
+                    };
+                    let (Some(fill), Some(messages)) = (fill.upgrade(), messages.upgrade()) else {
+                        return;
+                    };
+                    let read = read["messages"].as_array().cloned().unwrap_or_default();
+                    if put_in_place(&mut messages.borrow_mut(), read) {
+                        fill(shows_formatted.get());
+                    }
+                });
+            })
+        };
+        self.watch_keys(&watch);
+        bubbles.connect_destroy(move |_| {
+            let _ = &watch;
+        });
         // Only offered when a message has formatting of its own.
         let formatting = messages
             .borrow()
@@ -915,12 +950,28 @@ impl Window {
             shown.set_visible(buffer.char_count() == 0);
             on_text();
         });
-        attachments.connect_changed(can_send);
+        attachments.connect_changed(can_send.clone());
+
+        // Encrypted when what it answers was, or everyone has a key.
+        let lock = {
+            let (reply, added) = (reply.clone(), added.clone());
+            Lock::new(self, reply.secrecy.clone(), move || Route {
+                account: reply.account.clone(),
+                from: reply.from.clone(),
+                to: vec![
+                    reply.to.clone(),
+                    crate::compose::cc_with(&reply.cc, &added.borrow()),
+                    reply.bcc.clone(),
+                ],
+                in_reply_to: reply.in_reply_to.clone(),
+            })
+        };
 
         // The reply as it goes out, signed below what is written.
         let signature = self.signature_of(&reply.account);
         let written = {
             let (buffer, files) = (buffer.clone(), attachments.clone());
+            let lock = lock.clone();
             let (reply, added) = (reply.clone(), added.clone());
             move || {
                 let text = buffer
@@ -936,6 +987,11 @@ impl Window {
                     },
                     attachments: files,
                     cc: crate::compose::cc_with(&reply.cc, &added.borrow()),
+                    secrecy: if blank {
+                        Secrecy::default()
+                    } else {
+                        lock.secrecy()
+                    },
                     ..reply.clone()
                 };
                 Written { draft, blank }
@@ -951,6 +1007,8 @@ impl Window {
             })
         };
         *slot.borrow_mut() = new_keeper();
+        let changed = can_send.clone();
+        lock.connect_changed(changed);
         let adding = attachments.downgrade();
         self.look_after(Writing {
             place: card.clone().upcast::<gtk::Widget>().downgrade(),
@@ -959,7 +1017,7 @@ impl Window {
         });
 
         let (recipients, plain_again) =
-            recipients_line(reply, extras, added.clone(), full.clone()).unzip();
+            recipients_line(reply, extras, added.clone(), full.clone(), &lock).unzip();
 
         // The draft moves to a tab of its own, as Meron's full editor does.
         let (w, draft) = (self.clone(), reply.clone());
@@ -967,6 +1025,7 @@ impl Window {
         let moving_added = added.clone();
         let moved_plain = plain_again.clone();
         let (moving_slot, starting) = (slot.clone(), new_keeper.clone());
+        let moving_lock = lock.clone();
         full.connect_clicked(move |_| {
             let body = moving
                 .text(&moving.start_iter(), &moving.end_iter(), false)
@@ -982,6 +1041,7 @@ impl Window {
                     body,
                     attachments: moving_files.files(),
                     cc: crate::compose::cc_with(&draft.cc, &moving_added.borrow()),
+                    secrecy: moving_lock.secrecy(),
                     ..draft.clone()
                 },
                 Opening {
@@ -999,6 +1059,7 @@ impl Window {
                 if let Some(plain_again) = &moved_plain {
                     plain_again();
                 }
+                moving_lock.restart(draft.secrecy.clone());
                 let fresh = starting();
                 moving_slot.replace(fresh);
             }
@@ -1014,6 +1075,8 @@ impl Window {
         // Whom it goes to opens the full editor, or changes the Cc: not while
         // the reply goes out.
         let addressing = recipients.clone();
+        let sending_lock = lock.clone();
+        let reply_secrecy = reply.secrecy.clone();
         let busy = Rc::new(Cell::new(false));
         let do_send = move || {
             let body = sending
@@ -1045,8 +1108,9 @@ impl Window {
                 addressing.set_sensitive(false);
             }
             files.set_locked(true);
-            let draft = written().draft;
+            let mut draft = written().draft;
             let addressing = addressing.clone();
+            let (lock, usual) = (sending_lock.clone(), reply_secrecy.clone());
             let (w, sending, button, writing, to_full, attaching, files, busy, sent) = (
                 w.clone(),
                 sending.clone(),
@@ -1063,10 +1127,18 @@ impl Window {
             glib::spawn_future_local(async move {
                 // A save under way comes first, and none crosses the send.
                 let keeper = slot.borrow().clone();
+                let ready = lock.ready().await;
                 let turn = keeper.turn().await;
                 // The files as they are now, read again: one may have
                 // changed since it was attached.
-                let (draft, result) = match files.checked().await {
+                let checked = match ready {
+                    Ok(secrecy) => {
+                        draft.secrecy = secrecy;
+                        files.checked().await
+                    }
+                    Err(err) => Err(err),
+                };
+                let (draft, result) = match checked {
                     Ok(checked) => {
                         let draft = Draft {
                             attachments: checked,
@@ -1105,6 +1177,7 @@ impl Window {
                         if let Some(plain_again) = &plain_again {
                             plain_again();
                         }
+                        lock.restart(usual);
                         slot.replace(starting());
                         // Shown as sent until the conversation reads the
                         // copy from the server.
@@ -1121,6 +1194,12 @@ impl Window {
                             "body": draft.body,
                             "attachments": attachments,
                             "date": now,
+                            "crypto": draft.secrecy.on.then(|| json!({
+                                "encrypted": true,
+                                "signed": true,
+                                "trust": "verified",
+                                "own": true,
+                            })),
                         }));
                         w.warn_undelivered(&result);
                         ending.await;
@@ -1129,7 +1208,10 @@ impl Window {
                     Err(err) => {
                         // The reply stays in the box, to send again.
                         button.set_sensitive(true);
-                        w.say(&format!("Couldn't send: {err}"));
+                        // Nothing to say when the user thought better of it.
+                        if !err.is_empty() {
+                            w.say(&format!("Couldn't send: {err}"));
+                        }
                     }
                 }
             });
@@ -1150,13 +1232,30 @@ impl Window {
         if let Some(recipients) = &recipients {
             bar.append(recipients);
         }
+        for button in lock.buttons() {
+            bar.append(button);
+        }
         bar.append(&send);
         card.append(attachments.widget());
         card.append(&scroll);
+        card.append(lock.notes());
         card.append(&bar);
         attachments.accept_drops(&card, &self.toasts);
         card
     }
+}
+
+/// Take in messages read again, where they are shown. Whether any changed.
+fn put_in_place(shown: &mut [Value], read: Vec<Value>) -> bool {
+    let mut changed = false;
+    for message in read {
+        let old = shown.iter_mut().find(|old| old["id"] == message["id"]);
+        if let Some(old) = old.filter(|old| **old != message) {
+            *old = message;
+            changed = true;
+        }
+    }
+    changed
 }
 
 /// Marks a quick reply with words or files in it.
@@ -1388,6 +1487,14 @@ impl Window {
             plain_body(message, &fold, Some(search));
         }
         let card = bubble_card(message, &body, formatted, &self.message_menu(message));
+        if let Some(strip) = self.seal_strip(message) {
+            card.insert_child_after(&strip, card.first_child().as_ref());
+        }
+        if let Some(seal) = self.seal(message)
+            && let Some(head) = card.first_child().and_downcast::<gtk::Box>()
+        {
+            head.insert_child_after(&seal, head.first_child().as_ref());
+        }
         if message["invite"].is_object() {
             card.insert_child_after(&self.invite_card(message), card.first_child().as_ref());
         }
@@ -1787,6 +1894,7 @@ fn recipients_line(
     extras: Vec<String>,
     added: Rc<RefCell<Vec<String>>>,
     full: gtk::Button,
+    lock: &Rc<Lock>,
 ) -> Option<(gtk::Widget, Rc<dyn Fn()>)> {
     if reply.to.trim().is_empty() {
         return None;
@@ -1797,8 +1905,9 @@ fn recipients_line(
         .build();
     let (to, cc) = (reply.to.clone(), reply.cc.clone());
     let show = {
-        let (shown, added) = (shown.clone(), added.clone());
+        let (shown, added, lock) = (shown.clone(), added.clone(), lock.clone());
         move || {
+            lock.rerouted();
             let cc = crate::compose::cc_with(&cc, &added.borrow());
             let mut markup = format!(
                 "<b>To</b> {}",

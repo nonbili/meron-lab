@@ -117,7 +117,7 @@ than the core, so other frontends can't use it as it is
 | Import and export .ics files | ✓ | ✓ | ✓ |
 | Answer invitations | ✓ | ✓ | ✓ |
 | CalDAV accounts | ✓ | ◐ | ✓ |
-| Google Calendar | ✓ | – | ✓ |
+| Google Calendar | ✓ | ✓ | ✓ |
 | Create, change and hide calendars | ✓ | ✓ | ✓ |
 | Event reminders | – | ✓ | ✓ |
 
@@ -144,7 +144,7 @@ than the core, so other frontends can't use it as it is
 | Contact card for a sender | ✓ | ✓ | ✓ |
 | Create, change and delete contacts | ✓ | ✓ | ✓ |
 | CardDAV accounts | ✓ | ◐ | ✓ |
-| Google Contacts | ✓ | – | ✓ |
+| Google Contacts | ✓ | ✓ | ✓ |
 | Import and export .vcf files | ✓ | ✓ | ✓ |
 | Notes on contacts | ✓ | ✓ | ✓ |
 | Contact pictures | ✓ | ✓ | ✓ |
@@ -153,13 +153,13 @@ than the core, so other frontends can't use it as it is
 
 | Feature | Desktop & Web | GNOME | Mobile |
 |---|:---:|:---:|:---:|
-| Create, import and export your OpenPGP key | ✓ | – | ✓ |
-| Turn encryption on or off per account | ✓ | – | ✓ |
-| Sign unencrypted mail | ✓ | – | ✓ |
-| Encrypt to recipients' keys | ✓ | – | ✓ |
-| Look up keys online | ✓ | – | ✓ |
-| Manage and verify others' keys | ✓ | – | ✓ |
-| Reply encrypted to encrypted mail | – | – | ✓ |
+| Create, import and export your OpenPGP key | ✓ | ✓ | ✓ |
+| Turn encryption on or off per account | ✓ | ✓ | ✓ |
+| Sign unencrypted mail | ✓ | ✓ | ✓ |
+| Encrypt to recipients' keys | ✓ | ✓ | ✓ |
+| Look up keys online | ✓ | ✓ | ✓ |
+| Manage and verify others' keys | ✓ | ✓ | ✓ |
+| Reply encrypted to encrypted mail | – | ✓ | ✓ |
 
 ## Sync between devices
 
@@ -223,4 +223,4 @@ belongs to a feature there, or under `infrastructure`.
 
 | | Desktop & Web | GNOME | Mobile |
 |---|:---:|:---:|:---:|
-| Features supported | 120 of 123 | 94 of 123 | 94 of 123 |
+| Features supported | 120 of 123 | 103 of 123 | 94 of 123 |
