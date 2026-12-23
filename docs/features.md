@@ -74,11 +74,11 @@ than the core, so other frontends can't use it as it is
 | Feature | Desktop & Web | GNOME | Mobile |
 |---|:---:|:---:|:---:|
 | Write and send | ✓ | ✓ | ✓ |
-| Schedule mail to send (Android, desktop and web) | ✓ | – | ✓ |
+| Schedule mail to send (Android, desktop and web) | ✓ | ✓ | ✓ |
 | Drafts | ✓ | ✓ | ✓ |
 | Suggest recipients | ✓ | ✓ | ✓ |
 | Attach files ⚙ | ✓ | ✓ | – |
-| Paste images ⚙ | ✓ | – | – |
+| Paste images ⚙ | ✓ | ✓ | – |
 | Open mailto links ⚙ | ✓ | ✓ | – |
 
 ## Search and rules
@@ -223,4 +223,4 @@ belongs to a feature there, or under `infrastructure`.
 
 | | Desktop & Web | GNOME | Mobile |
 |---|:---:|:---:|:---:|
-| Features supported | 120 of 123 | 73 of 123 | 94 of 123 |
+| Features supported | 120 of 123 | 75 of 123 | 94 of 123 |

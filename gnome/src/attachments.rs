@@ -6,6 +6,7 @@ use adw::prelude::*;
 use gtk::{gdk, gio, glib};
 use serde_json::{Value, json};
 use std::cell::{Cell, RefCell};
+use std::path::{Path, PathBuf};
 use std::rc::{Rc, Weak};
 
 /// What a message can carry, as in Meron's other apps: past these, the app
@@ -256,6 +257,41 @@ impl Attachments {
         target.add_controller(drop);
     }
 
+    // feature: compose.paste-images
+    /// Attach a picture pasted into `text`, kept under `root`, whose files go
+    /// when the app next starts. Text beside it is pasted as text.
+    pub fn accept_images(&self, text: &gtk::TextView, root: PathBuf, toasts: &adw::ToastOverlay) {
+        let (this, toasts) = (self.downgrade(), toasts.clone());
+        text.connect_paste_clipboard(move |text| {
+            let clipboard = text.clipboard();
+            let formats = clipboard.formats();
+            if !formats.contains_type(gdk::Texture::static_type())
+                || formats.contains_type(glib::Type::STRING)
+            {
+                return;
+            }
+            // The view itself has nothing to paste then.
+            let (this, toasts, root) = (this.clone(), toasts.clone(), root.clone());
+            glib::spawn_future_local(async move {
+                let picture = match clipboard.read_texture_future().await {
+                    Ok(Some(picture)) => picture,
+                    Ok(None) => return,
+                    Err(err) => {
+                        toasts.add_toast(adw::Toast::new("Couldn't paste the picture"));
+                        eprintln!("meron-gnome: cannot paste a picture: {err}");
+                        return;
+                    }
+                };
+                let kept = gio::spawn_blocking(move || keep_picture(&picture, &root)).await;
+                let Some(this) = this.upgrade() else { return };
+                match kept {
+                    Ok(Ok(path)) => this.add(vec![gio::File::for_path(path)], toasts),
+                    _ => toasts.add_toast(adw::Toast::new("Couldn't paste the picture")),
+                }
+            });
+        });
+    }
+
     /// Attach `files`, leaving out what isn't a readable local file or would
     /// make the message too large, and say so. The files are looked at away
     /// from drawing, so a slow disk doesn't hold up the window.
@@ -361,6 +397,21 @@ impl Attachments {
             changed();
         }
     }
+}
+
+/// Write a pasted picture under `root`, in a folder only the user can read,
+/// named by when it was pasted.
+fn keep_picture(picture: &gdk::Texture, root: &Path) -> std::io::Result<PathBuf> {
+    use std::os::unix::fs::DirBuilderExt;
+    let folder = root.join(glib::uuid_string_random().as_str());
+    std::fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(&folder)?;
+    let name = chrono::Local::now().format("Pasted %Y-%m-%d %H.%M.%S.png");
+    let path = folder.join(name.to_string());
+    std::fs::write(&path, picture.save_to_png_bytes())?;
+    Ok(path)
 }
 
 #[cfg(test)]

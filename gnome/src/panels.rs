@@ -501,7 +501,10 @@ impl Window {
         glib::spawn_future_local(async move {
             let result = self
                 .core
-                .call("contacts.suggest", json!({ "query": query, "limit": 100 }))
+                .call(
+                    "mail.suggestContacts",
+                    json!({ "query": query, "limit": 100, "directory": true }),
+                )
                 .await;
             if self.panels.contacts_search.text() != query {
                 return;
@@ -1198,7 +1201,7 @@ fn first_of_month(day: NaiveDate) -> NaiveDate {
     day.with_day(1).expect("every month has a first")
 }
 
-fn date_of(date: &glib::DateTime) -> NaiveDate {
+pub fn date_of(date: &glib::DateTime) -> NaiveDate {
     NaiveDate::from_ymd_opt(date.year(), date.month() as u32, date.day_of_month() as u32)
         .unwrap_or_else(|| Local::now().date_naive())
 }

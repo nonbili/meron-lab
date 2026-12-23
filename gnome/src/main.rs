@@ -31,9 +31,11 @@ mod local_folders;
 mod mail_actions;
 mod mailto;
 mod message_window;
+mod outbox;
 mod panels;
 mod readable;
 mod reader;
+mod recipients;
 mod search;
 mod sign_in;
 mod signature;
@@ -43,6 +45,7 @@ mod task_editor;
 mod task_lists;
 mod task_notice;
 mod thread_search;
+mod when;
 mod window_state;
 
 use adw::prelude::*;
@@ -155,6 +158,7 @@ struct Window {
     core: Arc<Core>,
     /// The windows open beside this one.
     beside: message_window::Beside,
+    outbox: outbox::Outbox,
     /// "All Folders" among the search's options.
     search_everywhere: gtk::ToggleButton,
     window: adw::ApplicationWindow,
@@ -389,6 +393,8 @@ impl Window {
         rail_content.append(&mailboxes);
         rail_content.append(&spacer);
         rail_content.append(&gtk::Separator::new(gtk::Orientation::Horizontal));
+        let outbox = outbox::Outbox::default();
+        rail_content.append(&outbox.button);
         rail_content.append(&calendar);
         // The strip's header bar carries Meron's icon, keeps the strip's top in
         // line with the panes' header bars, and holds the window buttons when
@@ -711,6 +717,7 @@ impl Window {
             window: window.clone(),
             toasts,
             beside: Default::default(),
+            outbox,
             search_everywhere: gtk::ToggleButton::with_label("All Folders"),
             accounts: RefCell::default(),
             threads: RefCell::default(),
@@ -776,6 +783,7 @@ impl Window {
         this.wire_board();
         this.wire_mail_search();
         this.wire_panels();
+        this.wire_outbox();
         this.add_actions();
 
         let events = this.core.events.clone();
@@ -825,6 +833,16 @@ impl Window {
                     "tasks.changed" => {
                         if let Some(w) = w.upgrade() {
                             w.tasks_changed();
+                        }
+                    }
+                    "scheduled.changed" => {
+                        if let Some(w) = w.upgrade() {
+                            w.outbox_changed();
+                        }
+                    }
+                    "scheduled.sent" => {
+                        if let Some(w) = w.upgrade() {
+                            w.scheduled_sent(&detail);
                         }
                     }
                     "mail.syncError" => {
@@ -1052,6 +1070,7 @@ impl Window {
     fn load_accounts(self: Rc<Self>) {
         glib::spawn_future_local(async move {
             self.read_accounts().await;
+            self.outbox_changed();
             self.render_mailboxes(&Value::Null);
             self.select_shown_mailbox();
             self.clone().load_badges();

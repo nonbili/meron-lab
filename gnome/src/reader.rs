@@ -856,6 +856,7 @@ impl Window {
         let attach = round_button("mail-attachment-symbolic", "Attach Files");
         let (picking, w) = (attachments.clone(), self.clone());
         attach.connect_clicked(move |_| picking.pick(&w.window, &w.toasts));
+        attachments.accept_images(&text, self.core.profile.draft_files(""), &self.toasts);
         let full = round_button("view-fullscreen-symbolic", "Open Full Editor");
         let send = gtk::Button::from_icon_name("document-send-symbolic");
         send.set_tooltip_text(Some("Send (Ctrl+Enter)"));

@@ -97,6 +97,9 @@ const CSS: &str = r#"
   padding: 1px 7px;
 }
 
+.scheduled-message {
+  padding: 12px 18px 18px;
+}
 /* A tag, on a conversation and in lists. */
 .tag {
   padding: 1px 8px;

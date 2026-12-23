@@ -546,6 +546,7 @@ impl Window {
         attach.add_css_class("flat");
         let (picking, w) = (attachments.clone(), self.clone());
         attach.connect_clicked(move |_| picking.pick(&w.window, &w.toasts));
+        attachments.accept_images(&body, self.core.profile.draft_files(""), &self.toasts);
         let discard = gtk::Button::with_label("Discard");
         discard.add_css_class("flat");
         let send_label = adw::ButtonContent::builder()
@@ -561,6 +562,9 @@ impl Window {
         let actions = gtk::ActionBar::new();
         actions.pack_start(&attach);
         actions.pack_end(&send);
+        // Filled once there is a send to put off.
+        let later_slot = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+        actions.pack_end(&later_slot);
         actions.pack_end(&discard);
         let note = gtk::Label::builder()
             .ellipsize(gtk::pango::EllipsizeMode::End)
@@ -590,6 +594,16 @@ impl Window {
         view.append(&actions);
         let page = self.open_tab(&view, "New message", "document-edit-symbolic");
         attachments.accept_drops(&view, &self.toasts);
+
+        for entry in [&to, &cc, &bcc] {
+            let (from, senders) = (from.downgrade(), senders.clone());
+            self.suggest_recipients(entry, move || {
+                from.upgrade()
+                    .and_then(|from| senders.get(from.selected() as usize))
+                    .map(|sender| sender.account.clone())
+                    .unwrap_or_default()
+            });
+        }
 
         // The tab is named after the subject as it is typed, as in Meron.
         // The handlers here hold the tab and its fields weakly: they are kept
@@ -700,7 +714,8 @@ impl Window {
                 discard.downgrade(),
             );
             let (fields, body, page) = (fields.downgrade(), body.downgrade(), page.downgrade());
-            move || {
+            // Sends now, or leaves it to go out at a moment.
+            move |at: Option<i64>| {
                 let (Some(to), Some(send), Some(send_label), Some(discard)) = (
                     to.upgrade(),
                     send.upgrade(),
@@ -731,7 +746,11 @@ impl Window {
                 }
                 busy.set(true);
                 send.set_sensitive(false);
-                send_label.set_label("Sending…");
+                send_label.set_label(if at.is_some() {
+                    "Scheduling…"
+                } else {
+                    "Sending…"
+                });
                 // The files stay as they are while it goes out.
                 attachments.set_locked(true);
                 // Nor does the rest change, or go.
@@ -751,6 +770,19 @@ impl Window {
                     keeper.clone(),
                 );
                 glib::spawn_future_local(async move {
+                    let unlock = || {
+                        busy.set(false);
+                        attachments.set_locked(false);
+                        held.iter().for_each(|widget| widget.set_sensitive(true));
+                        send.set_sensitive(true);
+                        send_label.set_label("Send");
+                    };
+                    if at.is_some()
+                        && draft.subject.trim().is_empty()
+                        && !w.sure_without_subject().await
+                    {
+                        return unlock();
+                    }
                     // A save under way comes first, and none crosses the send.
                     let turn = keeper.turn().await;
                     let result = match attachments.checked().await {
@@ -759,34 +791,43 @@ impl Window {
                                 attachments: files,
                                 ..draft
                             };
-                            w.core.call("send", draft.send_params()).await
+                            match at {
+                                Some(at) => w.schedule(draft, at).await.map(|()| json!({})),
+                                None => w.core.call("send", draft.send_params()).await,
+                            }
                         }
                         Err(err) => Err(err),
                     };
+                    let done = if at.is_some() {
+                        "Message scheduled"
+                    } else {
+                        "Sent"
+                    };
                     match result {
                         Ok(result) => {
-                            w.toasts.add_toast(adw::Toast::new("Sent"));
+                            w.toasts.add_toast(adw::Toast::new(done));
                             w.warn_undelivered(&result);
                             let bubbles = w.bubbles_of(&keeper);
                             match keeper.end(&turn).await {
                                 Ok(()) => bubbles.iter().for_each(|b| b.set_visible(false)),
-                                Err(err) => {
-                                    w.say(&format!("Sent, but its draft is still in Drafts: {err}"))
-                                }
+                                Err(err) => w.say(&format!(
+                                    "{done}, but its draft is still in Drafts: {err}"
+                                )),
                             }
                             drop(turn);
                             w.tabs.close_page(&page);
+                            w.outbox_changed();
                             w.clone().reload_quiet();
                         }
                         Err(err) => {
                             // The message stays open, to send again.
                             drop(turn);
-                            busy.set(false);
-                            attachments.set_locked(false);
-                            held.iter().for_each(|widget| widget.set_sensitive(true));
-                            send.set_sensitive(true);
-                            send_label.set_label("Send");
-                            w.say(&format!("Couldn't send: {err}"));
+                            unlock();
+                            w.say(&if at.is_some() {
+                                format!("Couldn't schedule it: {err}")
+                            } else {
+                                format!("Couldn't send: {err}")
+                            });
                         }
                     }
                 });
@@ -794,7 +835,10 @@ impl Window {
         };
         let send_now = Rc::new(send_now);
         let on_click = send_now.clone();
-        send.connect_clicked(move |_| on_click());
+        send.connect_clicked(move |_| on_click(None));
+        later_slot.append(&crate::outbox::send_later_button(self, move |at| {
+            send_now(Some(at))
+        }));
         crate::forms::submit_on_shortcut(&view, &send);
 
         // Set after the tab exists, so it takes the subject's name.
