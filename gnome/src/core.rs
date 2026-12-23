@@ -46,7 +46,11 @@ impl Core {
             .env("MERON_APP_NAME", crate::APP_NAME)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
             .spawn()?;
+        if let Some(said) = child.stderr.take() {
+            crate::logs::keep(said, profile.log());
+        }
         let stdin = child.stdin.take().expect("piped stdin");
         let stdout = child.stdout.take().expect("piped stdout");
         let pending: Pending = Arc::default();
@@ -208,6 +212,22 @@ impl Profile {
             return self.secure_media.join(folder);
         }
         self.media.with_file_name(folder)
+    }
+
+    /// What can be fetched again: received attachments and pictures, and the
+    /// copies opened in other apps.
+    pub fn caches(&self) -> [PathBuf; 2] {
+        [self.media.clone(), self.opened_files("")]
+    }
+
+    /// What the core reported, apart from the desktop app's meron.log.
+    pub fn log(&self) -> PathBuf {
+        self.folder().join("gnome.log")
+    }
+
+    /// This app's settings for this computer (see here.rs).
+    pub fn here(&self) -> PathBuf {
+        self.folder().join("gnome-settings.json")
     }
 
     /// The folder of the profile's databases.

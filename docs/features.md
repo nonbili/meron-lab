@@ -174,18 +174,18 @@ than the core, so other frontends can't use it as it is
 
 | Feature | Desktop & Web | GNOME | Mobile |
 |---|:---:|:---:|:---:|
-| Back up and restore everything | ✓ | – | ✓ |
-| Storage use and clearing the cache | ✓ | – | ✓ |
-| What's new | ✓ | – | ✓ |
+| Back up and restore everything | ✓ | ✓ | ✓ |
+| Storage use and clearing the cache | ✓ | ✓ | ✓ |
+| What's new | ✓ | ✓ | ✓ |
 | Update the app from within ⚙ | ✓ | – | – |
-| View and export logs ⚙ | ✓ | – | – |
+| View and export logs ⚙ | ✓ | ✓ | – |
 | Desktop notifications ⚙ | ✓ | ✓ | – |
 | Browser notifications for new mail and reminders ⚙ | ✓ | – | – |
 | Tray icon with unread count ⚙ | ✓ | – | – |
-| Keep running in the tray when closed ⚙ | ✓ | – | – |
+| Keep running in the tray when closed ⚙ | ✓ | ✓ | – |
 | Choose the app icon ⚙ | ✓ | – | – |
 | Choose the title bar style ⚙ | ✓ | – | – |
-| Light and dark appearance ⚙ | ✓ | – | – |
+| Light and dark appearance ⚙ | ✓ | ✓ | – |
 | Let AI assistants work with your mail (MCP) ⚙ | ✓ | – | – |
 
 ## Not yet listed
@@ -223,4 +223,4 @@ belongs to a feature there, or under `infrastructure`.
 
 | | Desktop & Web | GNOME | Mobile |
 |---|:---:|:---:|:---:|
-| Features supported | 120 of 123 | 107 of 123 | 94 of 123 |
+| Features supported | 120 of 123 | 113 of 123 | 94 of 123 |

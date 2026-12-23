@@ -506,15 +506,19 @@ impl Window {
             let go = match settle_all(&writings).await {
                 Ok(_) => true,
                 Err(err) => {
+                    // Quitting from the background, there is no window to ask in.
+                    w.window.present();
                     w.lose_drafts("Quit Without Saving?", &err, "Quit _Without Saving")
                         .await
                 }
             };
             w.saving.set(false);
             if go {
-                w.leaving.set(true);
-                w.window.close();
-            } else if let Some(held) = held {
+                w.leave();
+                return;
+            }
+            w.quitting.set(false);
+            if let Some(held) = held {
                 held.set_sensitive(true);
             }
         });

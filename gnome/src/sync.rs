@@ -349,23 +349,54 @@ impl Window {
             return;
         }
         let w = self.clone();
-        glib::spawn_future_local(async move {
-            let ids = |w: &Window| -> Vec<String> {
-                let accounts = w.accounts.borrow();
-                accounts
-                    .iter()
-                    .map(|account| str_of(account, "id"))
-                    .collect()
-            };
-            let before = ids(&w);
-            w.read_accounts().await;
-            let left = ids(&w);
-            for gone in before.iter().filter(|id| !left.contains(id)) {
-                w.close_tabs_of(gone);
-                w.leave_account(gone);
+        glib::spawn_future_local(async move { w.accounts_reread().await });
+    }
+
+    /// Read the accounts again; what those gone since showed goes too.
+    async fn accounts_reread(self: &Rc<Self>) {
+        let ids = |w: &Window| -> Vec<String> {
+            let accounts = w.accounts.borrow();
+            accounts
+                .iter()
+                .map(|account| str_of(account, "id"))
+                .collect()
+        };
+        let before = ids(self);
+        self.read_accounts().await;
+        let left = ids(self);
+        for gone in before.iter().filter(|id| !left.contains(id)) {
+            self.close_tabs_of(gone);
+            self.leave_account(gone);
+        }
+        self.clone().show_accounts();
+    }
+
+    /// Anything may be different, as after a backup was restored.
+    pub async fn everything_changed(self: &Rc<Self>) {
+        self.accounts_reread().await;
+        // The core takes up a restored account's password as it first uses the
+        // account, and until then says it has to sign in.
+        let unsure: Vec<String> = {
+            let accounts = self.accounts.borrow();
+            let unsure = accounts
+                .iter()
+                .filter(|account| account["needs_reconnect"] == true);
+            unsure.map(|account| str_of(account, "id")).collect()
+        };
+        if !unsure.is_empty() {
+            for id in unsure {
+                let _ = self
+                    .core
+                    .call("folders.list", json!({ "account": id }))
+                    .await;
             }
-            w.show_accounts();
-        });
+            self.accounts_reread().await;
+        }
+        self.tasks_changed();
+        self.dav_changed();
+        self.calendar_changed();
+        self.contacts_changed();
+        self.keys_changed();
     }
 
     /// Ask how to remove an account other devices have too.

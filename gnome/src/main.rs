@@ -15,6 +15,7 @@ mod app_settings;
 mod arrival;
 mod ask;
 mod attachments;
+mod backup;
 mod board;
 mod browser_sign_in;
 mod calendar_accounts;
@@ -34,11 +35,13 @@ mod fold;
 mod folder_actions;
 mod folders;
 mod forms;
+mod here;
 mod invites;
 mod keyring;
 mod keys;
 mod local_folders;
 mod lock;
+mod logs;
 mod mail_actions;
 mod mailto;
 mod message_window;
@@ -54,6 +57,7 @@ mod repeat;
 mod rules;
 mod seals;
 mod search;
+mod shortcuts;
 mod sign_in;
 mod signature;
 mod style;
@@ -64,6 +68,7 @@ mod task_editor;
 mod task_lists;
 mod task_notice;
 mod thread_search;
+mod whats_new;
 mod when;
 mod window_state;
 
@@ -205,6 +210,11 @@ struct Window {
     pictures: pictures::Pictures,
     key_watches: keys::Watches,
     syncing: sync::Syncing,
+    here: here::Here,
+    /// Quitting for good, not only closing the window.
+    quitting: Cell<bool>,
+    /// Another Meron app has the accounts, so there is nothing to go on with.
+    blocked: Cell<bool>,
     /// New mail is encrypted once everyone it goes to has a key.
     locks_when_possible: Cell<bool>,
     /// What is being written, in the editor and in quick replies.
@@ -695,6 +705,9 @@ impl Window {
         let notices = adw::ToastOverlay::new();
         notices.set_child(Some(&screens));
 
+        // Before the window is there, so it never shows in the other colors.
+        let here = here::Here::load(core.profile.here());
+        adw::StyleManager::default().set_color_scheme(here::color_scheme(&here.get(here::COLORS)));
         let state_path = core.profile.window_state.clone();
         let state = WindowState::load(&state_path);
         let window = adw::ApplicationWindow::builder()
@@ -766,6 +779,9 @@ impl Window {
             pictures: pictures::Pictures::default(),
             key_watches: keys::Watches::default(),
             syncing: sync::Syncing::default(),
+            here,
+            quitting: Cell::new(false),
+            blocked: Cell::new(false),
             locks_when_possible: Cell::new(true),
             writings: RefCell::default(),
             draft_bubbles: RefCell::default(),
@@ -817,6 +833,10 @@ impl Window {
         this.core.profile.clear_draft_files();
         let w = Rc::downgrade(&this);
         window.connect_close_request(move |_| match w.upgrade() {
+            Some(w) if w.goes_on() => {
+                w.go_to_background();
+                glib::Propagation::Stop
+            }
             Some(w) if !w.may_quit() => glib::Propagation::Stop,
             Some(w) => {
                 w.close_beside();
@@ -831,7 +851,6 @@ impl Window {
         this.add_actions();
 
         let events = this.core.events.clone();
-        let quitting = window.clone();
         let w = Rc::downgrade(&this);
         glib::spawn_future_local(async move {
             while let Ok((event, detail)) = events.recv().await {
@@ -857,11 +876,23 @@ impl Window {
                             None => "Quit the Other App".to_string(),
                         });
                         screens.set_visible_child_name("waiting");
+                        if let Some(w) = w.upgrade() {
+                            w.blocked.set(true);
+                        }
                     }
                     // Another Meron app waits for the accounts, and was told
                     // there to have this one quit.
-                    "app.quitRequested" => quitting.close(),
-                    "ready" | "core.fatal" => screens.set_visible_child_name("app"),
+                    "app.quitRequested" => {
+                        if let Some(w) = w.upgrade() {
+                            w.quit();
+                        }
+                    }
+                    "ready" | "core.fatal" => {
+                        screens.set_visible_child_name("app");
+                        if let Some(w) = w.upgrade() {
+                            w.blocked.set(false);
+                        }
+                    }
                     "mail.newMessages" => {
                         if let Some(w) = w.upgrade() {
                             w.new_mail(&detail);
@@ -2127,6 +2158,34 @@ impl Window {
     }
 
     /// A window action without a target.
+    /// Whether the app stays when its window is closed.
+    fn goes_on(&self) -> bool {
+        self.here.get(here::BACKGROUND) == true
+            && !self.quitting.get()
+            && !self.leaving.get()
+            && !self.blocked.get()
+    }
+
+    fn go_to_background(&self) {
+        self.window.set_visible(false);
+    }
+
+    /// Quit for good, once what is being written is saved. Not by closing the
+    /// window: with a dialog open, that only closes the dialog.
+    fn quit(self: &Rc<Self>) {
+        self.quitting.set(true);
+        if self.may_quit() {
+            self.leave();
+        }
+    }
+
+    /// Everything is saved, or given up: go.
+    fn leave(&self) {
+        self.leaving.set(true);
+        self.close_beside();
+        self.window.destroy();
+    }
+
     fn action(self: &Rc<Self>, name: &str, run: impl Fn(&Rc<Self>) + 'static) {
         let action = gio::SimpleAction::new(name, None);
         let w = Rc::downgrade(self);
@@ -2269,6 +2328,14 @@ impl Window {
         self.window.add_action(&preferences);
         if let Some(app) = self.window.application() {
             app.set_accels_for_action("win.preferences", &["<Control>comma"]);
+        }
+
+        self.action("quit", |w| w.quit());
+        self.action("whats-new", |w| w.whats_new());
+        self.action("shortcuts", |w| w.show_shortcuts());
+        if let Some(app) = self.window.application() {
+            app.set_accels_for_action("win.quit", &["<Control>q"]);
+            app.set_accels_for_action("win.shortcuts", &["<Control>question"]);
         }
 
         let w = self.clone();
@@ -2853,18 +2920,27 @@ pub fn on_double_click(list: &gtk::ListBox, then: impl Fn(usize) + 'static) {
     list.add_controller(click);
 }
 
+/// What Meron's other apps are packaged as.
+fn packaged() -> Value {
+    let info: Value = serde_json::from_str(include_str!(concat!(
+        env!("MERON_DIR"),
+        "/desktop/wails.json"
+    )))
+    .expect("wails.json is valid JSON");
+    info["info"].clone()
+}
+
+fn app_version() -> String {
+    str_of(&packaged(), "productVersion")
+}
+
 /// The About dialog, filled from the same metadata as Meron's other apps:
 /// the AppStream file the Linux packages ship (name, developer, version,
 /// license, links and the release's notes), the tagline in
 /// desktop/wails.json, and the source and donation links the core keeps for
 /// every app, labeled as in the English translation.
 fn about_dialog() -> adw::AboutDialog {
-    let info: Value = serde_json::from_str(include_str!(concat!(
-        env!("MERON_DIR"),
-        "/desktop/wails.json"
-    )))
-    .expect("wails.json is valid JSON");
-    let info = &info["info"];
+    let info = packaged();
     let about = adw::AboutDialog::from_appdata(
         "/jp/nonbili/meron/metainfo.xml",
         info["productVersion"].as_str(),
@@ -2914,11 +2990,10 @@ fn main_menu() -> gio::Menu {
         "The command palette isn't available yet",
     ));
     app.append(Some("Preferences"), Some("win.preferences"));
-    app.append_item(&notice_item(
-        "Keyboard Shortcuts",
-        "Keyboard shortcuts aren't available yet",
-    ));
+    app.append(Some("Keyboard Shortcuts"), Some("win.shortcuts"));
+    app.append(Some("What's New"), Some("win.whats-new"));
     app.append(Some("About Meron"), Some("win.about"));
+    app.append(Some("Quit"), Some("win.quit"));
     let menu = gio::Menu::new();
     menu.append_section(None, &add);
     menu.append_section(None, &app);
