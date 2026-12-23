@@ -48,6 +48,7 @@ mod pictures;
 mod readable;
 mod reader;
 mod recipients;
+mod reconnect;
 mod reminders;
 mod repeat;
 mod rules;
@@ -56,6 +57,8 @@ mod search;
 mod sign_in;
 mod signature;
 mod style;
+mod sync;
+mod sync_setup;
 mod tabs;
 mod task_editor;
 mod task_lists;
@@ -201,6 +204,7 @@ struct Window {
     contact_accounts_changed: RefCell<Option<Rc<dyn Fn()>>>,
     pictures: pictures::Pictures,
     key_watches: keys::Watches,
+    syncing: sync::Syncing,
     /// New mail is encrypted once everyone it goes to has a key.
     locks_when_possible: Cell<bool>,
     /// What is being written, in the editor and in quick replies.
@@ -761,6 +765,7 @@ impl Window {
             contact_accounts_changed: RefCell::default(),
             pictures: pictures::Pictures::default(),
             key_watches: keys::Watches::default(),
+            syncing: sync::Syncing::default(),
             locks_when_possible: Cell::new(true),
             writings: RefCell::default(),
             draft_bubbles: RefCell::default(),
@@ -890,6 +895,16 @@ impl Window {
                         if let Some(w) = w.upgrade() {
                             w.dav_changed();
                             w.contacts_changed();
+                        }
+                    }
+                    "sync.status" => {
+                        if let Some(w) = w.upgrade() {
+                            w.sync_status(&detail);
+                        }
+                    }
+                    "sync.applied" => {
+                        if let Some(w) = w.upgrade() {
+                            w.sync_applied(detail);
                         }
                     }
                     "scheduled.changed" => {
@@ -1128,14 +1143,19 @@ impl Window {
     fn load_accounts(self: Rc<Self>) {
         glib::spawn_future_local(async move {
             self.read_accounts().await;
-            self.outbox_changed();
-            self.render_mailboxes(&Value::Null);
-            self.select_shown_mailbox();
-            self.clone().load_badges();
-            // Show what is stored right away, then fetch what is new.
-            self.clone().load_threads(Load::Show);
-            self.load_threads(Load::Fetch);
+            self.show_accounts();
         });
+    }
+
+    /// Show the accounts just read, and their mail.
+    fn show_accounts(self: Rc<Self>) {
+        self.outbox_changed();
+        self.render_mailboxes(&Value::Null);
+        self.select_shown_mailbox();
+        self.clone().load_badges();
+        // Show what is stored right away, then fetch what is new.
+        self.clone().load_threads(Load::Show);
+        self.load_threads(Load::Fetch);
     }
 
     /// Read the accounts and the signature they share, as the core has them.

@@ -165,10 +165,10 @@ than the core, so other frontends can't use it as it is
 
 | Feature | Desktop & Web | GNOME | Mobile |
 |---|:---:|:---:|:---:|
-| Sync settings between devices | ✓ | – | ◐ |
-| Pair and remove devices | ✓ | – | – |
-| Choose what to sync | ✓ | – | – |
-| Sync through WebDAV | ✓ | – | – |
+| Sync settings between devices | ✓ | ✓ | ◐ |
+| Pair and remove devices | ✓ | ✓ | – |
+| Choose what to sync | ✓ | ✓ | – |
+| Sync through WebDAV | ✓ | ✓ | – |
 
 ## App
 
@@ -223,4 +223,4 @@ belongs to a feature there, or under `infrastructure`.
 
 | | Desktop & Web | GNOME | Mobile |
 |---|:---:|:---:|:---:|
-| Features supported | 120 of 123 | 103 of 123 | 94 of 123 |
+| Features supported | 120 of 123 | 107 of 123 | 94 of 123 |

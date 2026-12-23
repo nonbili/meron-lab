@@ -1,0 +1,298 @@
+//! Signing in again to an account that has lost its password or came from
+//! another device without one, and changing where its servers are, as in
+//! Meron.
+
+use super::accounts::{Server, provider_name};
+use super::{Window, feeds, str_of};
+use adw::prelude::*;
+use gtk::glib;
+use serde_json::{Value, json};
+use std::rc::Rc;
+
+/// The security of a server as stored: implicit TLS and STARTTLS.
+type Security = (bool, bool);
+
+/// The security to connect with: the stored one for the server as it was,
+/// which may be none at all, or the usual one of a port set by hand.
+fn kept(stored: (u16, Security), form: (u16, Security)) -> Security {
+    if stored.0 == form.0 { stored.1 } else { form.1 }
+}
+
+impl Window {
+    /// What an account that can't sign in needs, for the top of its page;
+    /// for one that can, where its servers are.
+    pub fn servers_group(
+        self: &Rc<Self>,
+        dialog: &adw::PreferencesDialog,
+        account: &Value,
+    ) -> Option<adw::PreferencesGroup> {
+        let lost = account["needs_reconnect"] == true;
+        let provider = provider_name(&str_of(account, "provider"))
+            .filter(|_| account["auth_type"] != "password");
+        if !lost && provider.is_some() {
+            return None;
+        }
+        let group = adw::PreferencesGroup::new();
+        let row = if lost {
+            let synced = account["from_sync"] == true;
+            let row = adw::ButtonRow::builder()
+                .title(match provider {
+                    Some(name) => format!("Sign In with {name}…"),
+                    None => "Sign In…".into(),
+                })
+                .build();
+            row.add_css_class("suggested-action");
+            group.set_title(if synced {
+                "Finish Setting Up"
+            } else {
+                "Signed Out"
+            });
+            group.set_description(Some(match (synced, provider) {
+                (true, Some(_)) => {
+                    "This account came from another device. Browser sign-ins are never synced, \
+                     so sign in here to get its mail."
+                }
+                (true, None) => {
+                    "This account came from another device without its password. Sign in here to \
+                     get its mail."
+                }
+                _ => "Its password is missing from this computer.",
+            }));
+            row.upcast::<gtk::Widget>()
+        } else {
+            let row = adw::ActionRow::builder()
+                .title("Servers")
+                .subtitle(server_summary(account))
+                .use_markup(false)
+                .activatable(true)
+                .build();
+            row.add_suffix(&gtk::Image::from_icon_name("go-next-symbolic"));
+            row.upcast()
+        };
+        let (w, dialog, id) = (
+            Rc::downgrade(self),
+            dialog.downgrade(),
+            str_of(account, "id"),
+        );
+        let run = move || {
+            let (Some(w), Some(dialog)) = (w.upgrade(), dialog.upgrade()) else {
+                return;
+            };
+            match provider {
+                Some(name) => w.sign_in_again(&dialog, &id, name),
+                None => w.edit_servers(&dialog, &id),
+            }
+        };
+        match row.downcast_ref::<adw::ButtonRow>() {
+            Some(button) => {
+                button.connect_activated(move |_| run());
+            }
+            None => {
+                if let Some(row) = row.downcast_ref::<adw::ActionRow>() {
+                    row.connect_activated(move |_| run());
+                }
+            }
+        }
+        group.add(&row);
+        Some(group)
+    }
+
+    fn sign_in_again(self: &Rc<Self>, dialog: &adw::PreferencesDialog, id: &str, name: &str) {
+        let Some(account) = self.account(id) else {
+            return;
+        };
+        let (w, dialog, id, name) = (
+            self.clone(),
+            dialog.downgrade(),
+            id.to_string(),
+            name.to_string(),
+        );
+        glib::spawn_future_local(async move {
+            let (provider, email) = (str_of(&account, "provider"), str_of(&account, "email"));
+            let signed_in = w
+                .browser_sign_in(&provider, &name, &email, &Value::Null)
+                .await;
+            let profile = match signed_in {
+                Ok(Some(profile)) => profile,
+                Ok(None) => return,
+                Err(err) => return w.say_in_front(&err),
+            };
+            let address = str_of(&profile, "email");
+            if !address.trim().eq_ignore_ascii_case(email.trim()) {
+                return w.say_in_front(&format!("You signed in as {address}, not as {email}"));
+            }
+            match w.connect_signed_in(&provider, &profile, &id).await {
+                Ok(()) => w.signed_in_again(dialog.upgrade(), &id),
+                Err(err) => w.say_in_front(&format!("Couldn't sign in: {err}")),
+            }
+        });
+    }
+
+    /// The page showed an account that couldn't sign in; it starts over.
+    fn signed_in_again(self: &Rc<Self>, dialog: Option<adw::PreferencesDialog>, id: &str) {
+        if let Some(dialog) = dialog {
+            dialog.pop_subpage();
+        }
+        let name = self
+            .account(id)
+            .map(|account| str_of(&account, "display_name"))
+            .unwrap_or_default();
+        self.say_in_front(&format!("{name} is connected"));
+        self.clone().load_accounts();
+    }
+
+    /// The servers of a password account, and its password: a missing one is
+    /// asked for, the one it has stays unless another is typed.
+    fn edit_servers(self: &Rc<Self>, dialog: &adw::PreferencesDialog, id: &str) {
+        let Some(account) = self.account(id) else {
+            return;
+        };
+        let lost = account["needs_reconnect"] == true;
+        let password = adw::PasswordEntryRow::builder()
+            .title(if lost {
+                "Password"
+            } else {
+                "New Password (Empty Keeps It)"
+            })
+            .build();
+        let user = adw::EntryRow::builder()
+            .title("Username")
+            .text(match str_of(&account, "username") {
+                user if user.is_empty() => str_of(&account, "email"),
+                user => user,
+            })
+            .build();
+        let who = adw::PreferencesGroup::builder()
+            .title(glib::markup_escape_text(&str_of(&account, "email")))
+            .build();
+        who.add(&user);
+        who.add(&password);
+        let imap = Rc::new(Server::new("Incoming Server (IMAP)", 993));
+        let smtp = Rc::new(Server::new("Outgoing Server (SMTP)", 465));
+        let starttls = |key: &str| {
+            json!(if account[key] == true {
+                "starttls"
+            } else {
+                "tls"
+            })
+        };
+        imap.fill(
+            &account["imap_host"],
+            &account["imap_port"],
+            &starttls("starttls"),
+        );
+        smtp.fill(
+            &account["smtp_host"],
+            &account["smtp_port"],
+            &starttls("smtp_starttls"),
+        );
+        let servers = adw::PreferencesGroup::builder().title("Servers").build();
+        for row in [
+            imap.host.upcast_ref::<gtk::Widget>(),
+            imap.port.upcast_ref(),
+            smtp.host.upcast_ref(),
+            smtp.port.upcast_ref(),
+        ] {
+            servers.add(row);
+        }
+        let (w, over, id) = (self.clone(), dialog.downgrade(), id.to_string());
+        let (typed, typed_user) = (password.clone(), user.clone());
+        let (form, done) = feeds::form(
+            if lost { "Sign In" } else { "Servers" },
+            if lost { "Sign In" } else { "Save" },
+            &[&who, &servers],
+            move || {
+                let (w, over, id, account) = (w.clone(), over.clone(), id.clone(), account.clone());
+                let (host, port, tls, starttls) = imap.settings();
+                let (smtp_host, smtp_port, smtp_tls, smtp_starttls) = smtp.settings();
+                let on = |key: &str| account[key] == true;
+                let stored = |port: &str| account[port].as_u64().unwrap_or(0) as u16;
+                let incoming = kept(
+                    (stored("imap_port"), (on("tls"), on("starttls"))),
+                    (port, (tls, starttls)),
+                );
+                let outgoing = kept(
+                    (stored("smtp_port"), (on("smtp_tls"), on("smtp_starttls"))),
+                    (smtp_port, (smtp_tls, smtp_starttls)),
+                );
+                let (user, password) = (typed_user.text(), typed.text());
+                let mut connect = json!({
+                    "id": id,
+                    "host": host,
+                    "port": port,
+                    "user": user.trim(),
+                    "tls": incoming.0,
+                    "starttls": incoming.1,
+                    "smtp_host": smtp_host,
+                    "smtp_port": smtp_port,
+                    "smtp_tls": outgoing.0,
+                    "smtp_starttls": outgoing.1,
+                    "email": account["email"],
+                    "display_name": account["display_name"],
+                    "sender_name": account["sender_name"],
+                    "provider": "custom",
+                });
+                // Left out, the core goes on with the one it has.
+                if !password.is_empty() {
+                    connect["password"] = json!(password.as_str());
+                }
+                async move {
+                    w.connect_account(connect)
+                        .await
+                        .map_err(|err| format!("Couldn't sign in: {err}"))?;
+                    w.signed_in_again(over.upgrade(), &id);
+                    Ok(())
+                }
+            },
+        );
+        let ready = {
+            let (done, user, password) = (done.downgrade(), user.clone(), password.clone());
+            move || {
+                if let Some(done) = done.upgrade() {
+                    let filled = !user.text().trim().is_empty();
+                    done.set_sensitive(filled && (!lost || !password.text().is_empty()));
+                }
+            }
+        };
+        ready();
+        let on_user = ready.clone();
+        user.connect_changed(move |_| on_user());
+        password.connect_changed(move |_| ready());
+        form.present(Some(dialog));
+        password.grab_focus();
+    }
+}
+
+fn server_summary(account: &Value) -> String {
+    let (imap, smtp) = (str_of(account, "imap_host"), str_of(account, "smtp_host"));
+    if smtp.is_empty() || smtp == imap {
+        imap
+    } else {
+        format!("{imap}, {smtp}")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_unchanged_port_keeps_its_security() {
+        assert_eq!(
+            kept((1143, (false, false)), (1143, (true, false))),
+            (false, false)
+        );
+        assert_eq!(
+            kept((1143, (false, false)), (993, (true, false))),
+            (true, false)
+        );
+    }
+
+    #[test]
+    fn one_server_for_both_is_named_once() {
+        let same = json!({ "imap_host": "mail.example.org", "smtp_host": "mail.example.org" });
+        assert_eq!(server_summary(&same), "mail.example.org");
+        let two = json!({ "imap_host": "imap.example.org", "smtp_host": "smtp.example.org" });
+        assert_eq!(server_summary(&two), "imap.example.org, smtp.example.org");
+    }
+}

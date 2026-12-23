@@ -1,6 +1,7 @@
 //! Preferences: the accounts, and each one's settings. A switch or a choice
 //! holds at once; text is saved as it is applied, or as the page is left.
 
+use super::sync::Removal;
 use super::{Window, is_feeds, signature, str_of};
 use adw::prelude::*;
 use gtk::glib;
@@ -68,7 +69,11 @@ impl Window {
                 for account in w.accounts.borrow().iter() {
                     let row = adw::ActionRow::builder()
                         .title(str_of(account, "display_name"))
-                        .subtitle(str_of(account, "email"))
+                        .subtitle(if account["needs_reconnect"] == true {
+                            "Sign in to get its mail".to_string()
+                        } else {
+                            str_of(account, "email")
+                        })
                         .use_markup(false)
                         .activatable(true)
                         .build();
@@ -134,6 +139,7 @@ impl Window {
         dialog.add(&self.calendars_page(&dialog));
         dialog.add(&self.contacts_page(&dialog));
         dialog.add(&self.encryption_page(&dialog));
+        dialog.add(&self.sync_page(&dialog));
         if !shown_page.is_empty() {
             dialog.set_visible_page_name(shown_page);
         }
@@ -192,6 +198,11 @@ impl Window {
         let mail = !feeds && id != "local";
         let page = adw::PreferencesPage::new();
 
+        let servers = mail.then(|| self.servers_group(dialog, &account)).flatten();
+        let lost = account["needs_reconnect"] == true;
+        if let Some(servers) = servers.as_ref().filter(|_| lost) {
+            page.add(servers);
+        }
         let about = adw::PreferencesGroup::new();
         about.add(&self.name_row(&account, "Account Name", "display_name", "account.setName"));
         if mail {
@@ -256,6 +267,9 @@ impl Window {
         page.add(&how);
         if !feeds {
             page.add(&self.look_group(&account));
+        }
+        if let Some(servers) = servers.as_ref().filter(|_| !lost) {
+            page.add(servers);
         }
         if mail {
             page.add(&self.account_proxy_group(&account));
@@ -635,13 +649,18 @@ impl Window {
         } else {
             "Its mail will be deleted from this computer. What is on the server stays there."
         };
-        let ask = adw::AlertDialog::new(Some(&format!("Remove {name}?")), Some(kept));
-        ask.add_responses(&[("cancel", "_Cancel"), ("remove", "_Remove")]);
-        ask.set_response_appearance("remove", adw::ResponseAppearance::Destructive);
-        ask.set_close_response("cancel");
         let (w, dialog, id) = (self.clone(), dialog.clone(), id.to_string());
         glib::spawn_future_local(async move {
-            if ask.choose_future(Some(&dialog)).await != "remove" {
+            let how = w.ask_removal(&dialog, &account).await;
+            let going = match &how {
+                Removal::Here => {
+                    let title = format!("Remove {name}?");
+                    crate::ask::confirm(&dialog, &title, kept, "_Remove", true).await
+                }
+                Removal::Everywhere | Removal::OnlyHere(_) => true,
+                Removal::Canceled => false,
+            };
+            if !going {
                 return;
             }
             // Mail being written from it couldn't be saved or sent after.
@@ -650,6 +669,14 @@ impl Window {
                     "Send or close the messages you are writing from this account first",
                 );
                 return;
+            }
+            if let Removal::OnlyHere(choices) = how
+                && let Err(err) = w
+                    .core
+                    .call("sync.set_choices", json!({ "choices": choices }))
+                    .await
+            {
+                return w.say_in_front(&format!("Couldn't remove {name}: {err}"));
             }
             match w
                 .core

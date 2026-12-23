@@ -2,7 +2,7 @@
 //! the servers up from the address; they can be set by hand when it guesses
 //! wrong.
 
-use super::Window;
+use super::{Window, str_of};
 use adw::prelude::*;
 use base64::Engine as _;
 use gtk::glib;
@@ -46,16 +46,16 @@ fn security(port: u16, starttls_port: Option<u16>) -> (bool, bool) {
 }
 
 /// One server, as the form shows it.
-struct Server {
-    host: adw::EntryRow,
-    port: adw::SpinRow,
+pub struct Server {
+    pub host: adw::EntryRow,
+    pub port: adw::SpinRow,
     /// The port the lookup said this server uses STARTTLS on. Once the port
     /// is changed by hand, that port's usual security applies instead.
     starttls_port: Cell<Option<u16>>,
 }
 
 impl Server {
-    fn new(title: &str, port: u16) -> Server {
+    pub fn new(title: &str, port: u16) -> Server {
         Server {
             host: adw::EntryRow::builder().title(title).build(),
             port: adw::SpinRow::builder()
@@ -73,7 +73,7 @@ impl Server {
         }
     }
 
-    fn fill(&self, host: &Value, port: &Value, security: &Value) {
+    pub fn fill(&self, host: &Value, port: &Value, security: &Value) {
         self.host.set_text(host.as_str().unwrap_or_default());
         if let Some(port) = port.as_u64() {
             self.port.set_value(port as f64);
@@ -84,7 +84,7 @@ impl Server {
     }
 
     /// Host, port, implicit TLS and STARTTLS.
-    fn settings(&self) -> (String, u16, bool, bool) {
+    pub fn settings(&self) -> (String, u16, bool, bool) {
         let port = self.port.value() as u16;
         let (tls, starttls) = security(port, self.starttls_port.get());
         (self.host.text().trim().to_string(), port, tls, starttls)
@@ -253,62 +253,9 @@ impl Window {
                     if w.has_account(&address) {
                         return failed("This address already has an account in Meron.".into());
                     }
-                    let name = profile["display_name"].as_str().unwrap_or_default();
-                    // Their photo, as the desktop app takes it; without one the
-                    // initials stand in.
                     let id = account_id(&address);
-                    let photo = json!({
-                        "provider": provider.id,
-                        "access_token": profile["access_token"],
-                        "refresh_token": profile["refresh_token"],
-                    });
-                    let avatar_url = match w.core.call("oauth.fetchPhoto", photo).await {
-                        Ok(photo) => base64::engine::general_purpose::STANDARD
-                            .decode(photo["data"].as_str().unwrap_or_default())
-                            .ok()
-                            .filter(|bytes| !bytes.is_empty() && bytes.len() <= 5 * 1024 * 1024)
-                            .and_then(|bytes| {
-                                let ext = photo["ext"].as_str().unwrap_or("jpg");
-                                w.core.profile.keep_avatar(&id, &bytes, ext).ok()
-                            })
-                            .unwrap_or_default(),
-                        Err(err) => {
-                            eprintln!("meron-gnome: no profile photo: {err}");
-                            String::new()
-                        }
-                    };
-                    let expires_in = profile["expires_in"].as_i64().unwrap_or(3600);
-                    // Where its mail is, as the core knows it for the provider.
-                    let mut connect = match w
-                        .core
-                        .call("oauth.mailbox", json!({ "provider": provider.id }))
-                        .await
-                    {
-                        Ok(mailbox) => mailbox,
-                        Err(err) => return failed(format!("Couldn't add the account: {err}")),
-                    };
-                    let account = json!({
-                        "id": id,
-                        "user": address,
-                        "password": "",
-                        "access_token": profile["access_token"],
-                        "refresh_token": profile["refresh_token"],
-                        "token_expires_at": glib::real_time() / 1_000_000 + expires_in,
-                        // Checked when mail is first fetched, as on desktop.
-                        "validate": false,
-                        "email": address,
-                        "display_name": name,
-                        "sender_name": name,
-                        "avatar_url": avatar_url,
-                        "provider": provider.id,
-                    });
-                    if let (Some(connect), Some(account)) =
-                        (connect.as_object_mut(), account.as_object())
-                    {
-                        connect.extend(account.clone());
-                    }
-                    match w.connect_account(connect).await {
-                        Ok(_) => w.account_added(&dialog, &address),
+                    match w.connect_signed_in(provider.id, &profile, &id).await {
+                        Ok(()) => w.account_added(&dialog, &address),
                         Err(err) => failed(format!("Couldn't add the account: {err}")),
                     }
                 });
@@ -456,7 +403,79 @@ impl Window {
     }
 }
 
+/// What people know the core's `provider` by, for those that sign in in the
+/// browser.
+pub fn provider_name(provider: &str) -> Option<&'static str> {
+    PROVIDERS
+        .iter()
+        .find(|known| known.id == provider)
+        .map(|known| known.name)
+}
+
 impl Window {
+    /// Keep an account the browser just signed in to, as `id`.
+    pub async fn connect_signed_in(
+        &self,
+        provider: &str,
+        profile: &Value,
+        id: &str,
+    ) -> Result<(), String> {
+        let address = profile["email"].as_str().unwrap_or_default();
+        // Signing in again keeps the names it has.
+        let known = self.account(id).unwrap_or_default();
+        let named = |key: &str| match str_of(&known, key) {
+            name if name.is_empty() => str_of(profile, "display_name"),
+            name => name,
+        };
+        // Their photo, as the desktop app takes it; without one the initials
+        // stand in.
+        let photo = json!({
+            "provider": provider,
+            "access_token": profile["access_token"],
+            "refresh_token": profile["refresh_token"],
+        });
+        let avatar_url = match self.core.call("oauth.fetchPhoto", photo).await {
+            Ok(photo) => base64::engine::general_purpose::STANDARD
+                .decode(photo["data"].as_str().unwrap_or_default())
+                .ok()
+                .filter(|bytes| !bytes.is_empty() && bytes.len() <= 5 * 1024 * 1024)
+                .and_then(|bytes| {
+                    let ext = photo["ext"].as_str().unwrap_or("jpg");
+                    self.core.profile.keep_avatar(id, &bytes, ext).ok()
+                })
+                .unwrap_or_default(),
+            Err(err) => {
+                eprintln!("meron-gnome: no profile photo: {err}");
+                String::new()
+            }
+        };
+        let expires_in = profile["expires_in"].as_i64().unwrap_or(3600);
+        // Where its mail is, as the core knows it for the provider.
+        let mut connect = self
+            .core
+            .call("oauth.mailbox", json!({ "provider": provider }))
+            .await?;
+        let account = json!({
+            "id": id,
+            "user": address,
+            "password": "",
+            "access_token": profile["access_token"],
+            "refresh_token": profile["refresh_token"],
+            "token_expires_at": glib::real_time() / 1_000_000 + expires_in,
+            // Checked when mail is first fetched, as on desktop.
+            "validate": false,
+            "email": address,
+            "display_name": named("display_name"),
+            "sender_name": named("sender_name"),
+            "avatar_url": avatar_url,
+            "provider": provider,
+        });
+        if let (Some(connect), Some(account)) = (connect.as_object_mut(), account.as_object()) {
+            connect.extend(account.clone());
+        }
+        self.connect_account(connect).await.map(|_| ())
+    }
+
     /// Whether Meron already has an account for this address.
     fn has_account(&self, address: &str) -> bool {
         let id = account_id(address);

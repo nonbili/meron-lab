@@ -106,15 +106,18 @@ pub fn print_row(title: &str, fingerprint: &str) -> adw::ActionRow {
     row
 }
 
-/// Draw a group's rows anew. The focus goes along: left to a row that goes,
-/// it would jump to the top of the page, and the page with it.
+/// Draw a group's rows anew. The focus goes along, to the row in the same
+/// place: left to a row that goes, it would jump to the top of the page, and
+/// the page with it.
 pub fn swap_rows(group: &adw::PreferencesGroup, old: Vec<gtk::Widget>, new: &[gtk::Widget]) {
-    let focused = group.focus_child().is_some();
+    let focused = old
+        .iter()
+        .position(|row| row.has_focus() || row.focus_child().is_some());
     for row in new {
         group.add(row);
     }
-    if focused && let Some(first) = new.first() {
-        first.grab_focus();
+    if let Some(row) = focused.and_then(|at| new.get(at).or(new.last())) {
+        row.grab_focus();
     }
     for row in old {
         group.remove(&row);
