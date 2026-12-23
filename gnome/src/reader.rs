@@ -46,7 +46,9 @@ type ShowFormatted = Rc<dyn Fn(bool)>;
 type Redraw = Rc<dyn Fn()>;
 
 /// Where a mail thread lives. Its id is "account#folder#t.<key>", the key in
-/// URL-safe base64, as the desktop app's bridge reads it.
+/// URL-safe base64, as the desktop app's bridge reads it. A message without
+/// a Message-ID is a thread of its own: "account#folder#<uid>", its key
+/// "uid:<uid>".
 #[derive(Clone)]
 pub struct MailThread {
     pub account: String,
@@ -61,20 +63,30 @@ impl MailThread {
         if last <= first {
             return None;
         }
-        let encoded = thread_id[last + 1..].strip_prefix("t.")?;
-        let key = base64::engine::general_purpose::URL_SAFE_NO_PAD
-            .decode(encoded)
-            .ok()?;
+        let end = &thread_id[last + 1..];
+        let key = match end.strip_prefix("t.") {
+            Some(encoded) => {
+                let key = base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(encoded);
+                String::from_utf8(key.ok()?).ok()?
+            }
+            None => format!("uid:{}", end.parse::<u32>().ok()?),
+        };
         Some(MailThread {
             account: thread_id[..first].to_string(),
             folder: thread_id[first + 1..last].to_string(),
-            key: String::from_utf8(key).ok()?,
+            key,
         })
     }
 
     pub fn thread_id(&self) -> String {
-        let key = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(&self.key);
-        format!("{}#{}#t.{key}", self.account, self.folder)
+        let end = match self.key.strip_prefix("uid:") {
+            Some(uid) => uid.to_string(),
+            None => {
+                let key = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(&self.key);
+                format!("t.{key}")
+            }
+        };
+        format!("{}#{}#{end}", self.account, self.folder)
     }
 
     /// The parameters every thread call takes.
@@ -2150,3 +2162,24 @@ const QUOTE_FOLD_SCRIPT: &str = "
   });
 })();
 ";
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn thread_ids_are_read_and_written_back() {
+        for (id, folder, key) in [
+            ("a@example.org#INBOX#t.dG9waWM", "INBOX", "topic"),
+            ("a@example.org#C#Notes#t.dG9waWM", "C#Notes", "topic"),
+            ("a@example.org#INBOX#42", "INBOX", "uid:42"),
+        ] {
+            let ids = MailThread::parse(id).unwrap();
+            assert_eq!((ids.folder.as_str(), ids.key.as_str()), (folder, key));
+            assert_eq!(ids.thread_id(), id);
+        }
+        for wrong in ["", "a#b", "a#b#x", "a#b#t.%"] {
+            assert!(MailThread::parse(wrong).is_none());
+        }
+    }
+}
