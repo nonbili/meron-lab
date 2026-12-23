@@ -524,7 +524,7 @@ def profile():
         core.call('account.setAvatar', {'account': email(user), 'avatar_url': account_avatar(user)})
         # The unified inbox is Alice's: everyone else's is a click away, and
         # mail between them shows once.
-        core.call('account.setUnified', {'account': email(user), 'enabled': user == 'alice'})
+        core.call('account.setUnified', {'id': email(user), 'enabled': user == 'alice'})
         login = {'server_url': f'{DAV}/', 'username': email(user), 'password': PASSWORD}
         core.call('caldav.add', {**login, 'display_name': person['name']})
         added = core.call('carddav.add', login)
