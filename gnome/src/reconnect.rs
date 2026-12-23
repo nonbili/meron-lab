@@ -231,6 +231,8 @@ impl Window {
                     "display_name": account["display_name"],
                     "sender_name": account["sender_name"],
                     "provider": "custom",
+                    // Its certificate is looked at over the same route.
+                    "proxy": account["proxy"],
                 });
                 // Left out, the core goes on with the one it has.
                 if !password.is_empty() {

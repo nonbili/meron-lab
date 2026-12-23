@@ -212,17 +212,39 @@ impl Window {
 
         let with_password = Rc::new(Cell::new(false));
         let ready = {
-            let (code, name, kind, picked) =
-                (code.clone(), name.clone(), kind.clone(), picked.clone());
+            // The rows run this themselves: held here, they and the password
+            // typed would outlive the form.
+            let (code, name, kind, picked) = (
+                code.downgrade(),
+                name.downgrade(),
+                kind.downgrade(),
+                picked.clone(),
+            );
             let (folder, url, user, password, direct) = (
-                folder.clone(),
-                url.clone(),
-                user.clone(),
-                password.clone(),
-                direct.clone(),
+                folder.downgrade(),
+                url.downgrade(),
+                user.downgrade(),
+                password.downgrade(),
+                direct.downgrade(),
             );
             let (done, with_password) = (done.downgrade(), with_password.clone());
             Rc::new(move || {
+                let (Some(code), Some(name), Some(kind), Some(folder)) = (
+                    code.upgrade(),
+                    name.upgrade(),
+                    kind.upgrade(),
+                    folder.upgrade(),
+                ) else {
+                    return;
+                };
+                let (Some(url), Some(user), Some(password), Some(direct)) = (
+                    url.upgrade(),
+                    user.upgrade(),
+                    password.upgrade(),
+                    direct.upgrade(),
+                ) else {
+                    return;
+                };
                 let webdav = kind.selected() == 1;
                 let given = with_password.get();
                 folder.set_visible(!webdav);

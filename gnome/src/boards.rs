@@ -158,6 +158,17 @@ fn renamed<'a>(renames: &'a Value, folder: &str) -> Option<&'a str> {
     pairs.iter().find(|pair| pair[0].as_str() == Some(folder))?[1].as_str()
 }
 
+/// `column` with its saved search as `now` spells it, in the order of `before`.
+fn respelled(mut column: ColumnSpec, before: &[String], now: &Value) -> ColumnSpec {
+    let at = before
+        .iter()
+        .position(|query| column.query.as_ref() == Some(query));
+    if let Some(query) = at.and_then(|at| now[at].as_str()).filter(|q| !q.is_empty()) {
+        column.query = Some(query.to_string());
+    }
+    column
+}
+
 fn same_folder(one: &str, other: &str) -> bool {
     one == other || (one.eq_ignore_ascii_case("inbox") && other.eq_ignore_ascii_case("inbox"))
 }
@@ -381,6 +392,10 @@ impl Window {
     }
 
     pub fn save_minimized(self: &Rc<Self>, column: &ColumnSpec, on: bool) {
+        // Kept by the board's ID, which a board not stored yet loses.
+        if !self.board.stored.get() {
+            self.save_boards();
+        }
         let key = self.minimized_key(column);
         let all: Map<String, Value> = {
             let mut all = self.board.minimized.borrow_mut();
@@ -516,18 +531,39 @@ impl Window {
         });
     }
 
+    /// Every board's saved searches, for the core to put a tag's new name in.
+    pub fn saved_searches(&self) -> Vec<String> {
+        let boards = self.board.boards.borrow();
+        let searches: BTreeSet<String> = boards
+            .iter()
+            .flat_map(columns)
+            .filter_map(|column| column.query)
+            .collect();
+        searches.into_iter().collect()
+    }
+
+    /// Columns go on with their searches as the core now spells them: `now`
+    /// has one for each of `before`.
+    pub fn follow_searches(self: &Rc<Self>, before: &[String], now: &Value) {
+        self.change_every_board(|column| Some(respelled(column, before, now)));
+    }
+
     fn change_folders_shown(self: &Rc<Self>, account: &str, now: impl Fn(&str) -> Option<String>) {
+        self.change_every_board(|mut column| {
+            if column.account == account {
+                column.folder = now(&column.folder)?;
+            }
+            Some(column)
+        });
+    }
+
+    /// Change the columns of every board, or drop those `now` has none for.
+    fn change_every_board(self: &Rc<Self>, now: impl Fn(ColumnSpec) -> Option<ColumnSpec>) {
         let mut changed = false;
         for board in self.board.boards.borrow_mut().iter_mut() {
             let old = columns(board);
             let mut new: Vec<ColumnSpec> = Vec::new();
-            for mut column in old.iter().cloned() {
-                if column.account == account {
-                    match now(&column.folder) {
-                        Some(folder) => column.folder = folder,
-                        None => continue,
-                    }
-                }
+            for column in old.iter().cloned().filter_map(&now) {
                 if !new.contains(&column) {
                     new.push(column);
                 }
@@ -541,6 +577,8 @@ impl Window {
             self.save_boards();
             if self.on_board() {
                 self.open_board();
+            } else {
+                self.board.stale.set(true);
             }
         }
     }
@@ -556,8 +594,10 @@ impl Window {
                 .cloned()
                 .collect()
         };
-        let before = self.board.unreads.borrow().clone();
-        if counted.is_empty() && before.is_empty() {
+        // Only the latest count is shown, whichever ends last.
+        let count = self.board.counts.get() + 1;
+        self.board.counts.set(count);
+        if counted.is_empty() && self.board.unreads.borrow().is_empty() {
             return;
         }
         let w = self.clone();
@@ -572,6 +612,9 @@ impl Window {
             if !counted.is_empty() {
                 w.list_folders().await;
             }
+            if w.board.counts.get() != count {
+                return;
+            }
             let now = {
                 let listed = w.board.listed.borrow();
                 counted
@@ -582,7 +625,8 @@ impl Window {
                     })
                     .collect()
             };
-            if now != before {
+            let changed = now != *w.board.unreads.borrow();
+            if changed {
                 w.board.unreads.replace(now);
                 w.redraw_strip();
             }
@@ -968,6 +1012,17 @@ mod tests {
                 untag: Some("todo".into())
             }
         );
+    }
+
+    #[test]
+    fn a_saved_search_follows_a_renamed_tag() {
+        let (before, now) = (["tag:old".to_string()], json!(["tag:new"]));
+        let column = respelled(tagged("a", "old"), &before, &now);
+        assert_eq!(column.query.as_deref(), Some("tag:new"));
+        let other = tagged("a", "other");
+        assert!(respelled(other.clone(), &before, &now) == other);
+        let plain = ColumnSpec::new("a", "INBOX");
+        assert!(respelled(plain.clone(), &before, &now) == plain);
     }
 
     #[test]

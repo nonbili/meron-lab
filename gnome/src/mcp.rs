@@ -967,12 +967,22 @@ impl Window {
         }
     }
 
-    /// Keep `change` made to the settings. Whatever still waited for an answer
-    /// was asked under the old ones, and is dropped.
-    fn change_assistants(self: &Rc<Self>, change: impl FnOnce(&mut Value)) -> Result<(), String> {
+    /// Whether the settings are known, so a change to them loses nothing.
+    fn changeable(&self) -> Result<(), String> {
         if self.assistants.unreadable.get() {
             return Err(self.assistants.error());
         }
+        // Read as the core gets ready, which it may not have.
+        if self.assistants.config.borrow().is_null() {
+            return Err("Meron couldn't start, so its settings weren't read".into());
+        }
+        Ok(())
+    }
+
+    /// Keep `change` made to the settings. Whatever still waited for an answer
+    /// was asked under the old ones, and is dropped.
+    fn change_assistants(self: &Rc<Self>, change: impl FnOnce(&mut Value)) -> Result<(), String> {
+        self.changeable()?;
         let mut config = self.assistants.config.borrow().clone();
         change(&mut config);
         let text = serde_json::to_string_pretty(&config).unwrap_or_default();
@@ -991,6 +1001,7 @@ impl Window {
 
     // feature: app.mcp
     pub fn enable_assistants(self: &Rc<Self>, on: bool) -> Result<(), String> {
+        self.changeable()?;
         if on {
             self.listen()?;
         }
@@ -1005,11 +1016,13 @@ impl Window {
 
     /// Answer on another port. When it can't be had, the old one stays.
     pub fn move_assistants(self: &Rc<Self>, port: u16) -> Result<(), String> {
+        self.changeable()?;
         let before = self.assistants.config.borrow().clone();
         if port == self.assistants.port() {
             return Ok(());
         }
-        let was_on = self.assistants.running();
+        // On, though maybe not running: the old port may be another program's.
+        let was_on = self.assistants.enabled();
         self.stop_assistants();
         self.assistants.config.borrow_mut()["port"] = json!(port);
         let moved = if was_on { self.listen() } else { Ok(()) }

@@ -461,9 +461,12 @@ impl Window {
             );
             crate::forms::submit_on_shortcut(&dialog, &done);
             let check = {
-                let (switch, entry) = (compared.downgrade(), pasted.downgrade());
+                let (switch, entry, done) =
+                    (compared.downgrade(), pasted.downgrade(), done.downgrade());
                 move || {
-                    let (Some(switch), Some(entry)) = (switch.upgrade(), entry.upgrade()) else {
+                    let (Some(switch), Some(entry), Some(done)) =
+                        (switch.upgrade(), entry.upgrade(), done.upgrade())
+                    else {
                         return;
                     };
                     let given = entry.text();

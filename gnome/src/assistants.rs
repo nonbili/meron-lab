@@ -470,10 +470,17 @@ impl Window {
         );
         form.set_content_height(640);
         let ready = {
-            let (name, all, rows) = (name.clone(), all.clone(), rows.clone());
+            // The rows run this themselves: held here, they would outlive
+            // the form.
+            let (name, all) = (name.downgrade(), all.downgrade());
+            let rows: Vec<_> = rows.iter().map(|(_, row)| row.downgrade()).collect();
             let done = done.downgrade();
             move || {
-                let some = all.is_active() || rows.iter().any(|(_, row)| row.is_active());
+                let (Some(name), Some(all)) = (name.upgrade(), all.upgrade()) else {
+                    return;
+                };
+                let mut each = rows.iter().filter_map(|row| row.upgrade());
+                let some = all.is_active() || each.any(|row| row.is_active());
                 if let Some(done) = done.upgrade() {
                     done.set_sensitive(some && !name.text().trim().is_empty());
                 }

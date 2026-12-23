@@ -182,7 +182,9 @@ impl Window {
         };
         fill("");
         let (filling, top) = (fill, scroll.vadjustment());
-        search.connect_search_changed(move |search| {
+        // At once, not as typing pauses: Enter right after the last letter would
+        // run what fitted the letters before it.
+        search.connect_changed(move |search| {
             filling(&search.text());
             top.set_value(0.0);
         });

@@ -58,6 +58,8 @@ pub struct Keeper {
     left: RefCell<Vec<Copy>>,
     /// What the copy holds; before there is one, what the message began with.
     kept: RefCell<Option<Draft>>,
+    /// Whether it was saved from here.
+    saved: Cell<bool>,
     /// Reads the message from its fields.
     read: RefCell<Option<Read>>,
     /// Told what each save came to.
@@ -87,6 +89,7 @@ impl Keeper {
             copy: RefCell::default(),
             left: RefCell::default(),
             kept: RefCell::default(),
+            saved: Cell::new(false),
             read: RefCell::default(),
             told: RefCell::default(),
             timer: RefCell::default(),
@@ -141,6 +144,28 @@ impl Keeper {
     pub fn is_unsaved(&self) -> bool {
         self.written()
             .is_some_and(|written| Some(&written.draft) != self.kept.borrow().as_ref())
+    }
+
+    /// The lock changed by itself: a message still as it was opened goes on as
+    /// unchanged. Not one saved from here, whose copy may need encrypting now.
+    /// Whether it does.
+    pub fn take_lock(&self) -> bool {
+        let Some(written) = self.written().filter(|_| !self.saved.get()) else {
+            return false;
+        };
+        let mut kept = self.kept.borrow_mut();
+        let same = kept.as_ref().is_some_and(|kept| {
+            let secrecy = written.draft.secrecy.clone();
+            written.draft
+                == Draft {
+                    secrecy,
+                    ..kept.clone()
+                }
+        });
+        if same {
+            kept.replace(written.draft);
+        }
+        same
     }
 
     /// Whether throwing the message away loses anything written: a copy in
@@ -245,6 +270,7 @@ impl Keeper {
         };
         let mut params = draft.send_params();
         params["draft_id"] = json!(id);
+        self.saved.set(true);
         self.core.call("save_draft", params).await?;
         self.kept.replace(Some(draft));
         // The message is safe: a copy left behind elsewhere is no reason to
@@ -426,8 +452,13 @@ impl Window {
                     true
                 }
                 Err(err) => {
-                    w.lose_drafts("Close Without Saving?", &err, "Close _Without Saving")
-                        .await
+                    w.lose_drafts(
+                        &w.window,
+                        "Close Without Saving?",
+                        &err,
+                        "Close _Without Saving",
+                    )
+                    .await
                 }
             };
             if go {
@@ -437,6 +468,50 @@ impl Window {
                 page.set_loading(false);
             }
             w.tabs.close_page_finish(&page, go);
+        });
+        false
+    }
+
+    /// The same for a window beside the main one, showing `content`.
+    pub fn may_close_beside(self: &Rc<Self>, window: &adw::Window, content: &gtk::Widget) -> bool {
+        let writings = self.writings_in(content);
+        // Leaving, everything is saved already, or given up.
+        if self.leaving.get() || !writings.iter().any(Writing::needs_care) {
+            self.forget(&writings);
+            return true;
+        }
+        // Closed again while it saves.
+        if !content.get_sensitive() {
+            return false;
+        }
+        content.set_sensitive(false);
+        let (w, window, content) = (self.clone(), window.clone(), content.clone());
+        glib::spawn_future_local(async move {
+            let go = match settle_all(&writings).await {
+                Ok(kept) => {
+                    if kept {
+                        w.toasts.add_toast(adw::Toast::new("Reply saved to Drafts"));
+                        w.clone().mail_changed();
+                    }
+                    true
+                }
+                Err(err) => {
+                    window.present();
+                    w.lose_drafts(
+                        &window,
+                        "Close Without Saving?",
+                        &err,
+                        "Close _Without Saving",
+                    )
+                    .await
+                }
+            };
+            if go {
+                w.forget(&writings);
+                window.destroy();
+            } else {
+                content.set_sensitive(true);
+            }
         });
         false
     }
@@ -501,6 +576,7 @@ impl Window {
         if let Some(held) = &held {
             held.set_sensitive(false);
         }
+        self.beside.set_sensitive(false);
         let w = self.clone();
         glib::spawn_future_local(async move {
             let go = match settle_all(&writings).await {
@@ -508,8 +584,13 @@ impl Window {
                 Err(err) => {
                     // Quitting from the background, there is no window to ask in.
                     w.window.present();
-                    w.lose_drafts("Quit Without Saving?", &err, "Quit _Without Saving")
-                        .await
+                    w.lose_drafts(
+                        &w.window,
+                        "Quit Without Saving?",
+                        &err,
+                        "Quit _Without Saving",
+                    )
+                    .await
                 }
             };
             w.saving.set(false);
@@ -518,6 +599,7 @@ impl Window {
                 return;
             }
             w.quitting.set(false);
+            w.beside.set_sensitive(true);
             if let Some(held) = held {
                 held.set_sensitive(true);
             }
@@ -532,7 +614,13 @@ impl Window {
     }
 
     /// Something written can't be saved: whether to lose it.
-    async fn lose_drafts(&self, title: &str, err: &str, lose: &str) -> bool {
+    async fn lose_drafts(
+        &self,
+        over: &impl IsA<gtk::Widget>,
+        title: &str,
+        err: &str,
+        lose: &str,
+    ) -> bool {
         let ask = adw::AlertDialog::new(
             Some(title),
             Some(&format!(
@@ -543,23 +631,24 @@ impl Window {
         ask.set_response_appearance("lose", adw::ResponseAppearance::Destructive);
         ask.set_default_response(Some("keep"));
         ask.set_close_response("keep");
-        ask.choose_future(Some(&self.window)).await == "lose"
+        ask.choose_future(Some(over)).await == "lose"
     }
 
     /// Bring forward the editor or quick reply that has the draft `id`.
-    pub fn show_writing(&self, id: &str) -> bool {
+    pub fn show_writing(self: &Rc<Self>, id: &str) -> bool {
         let place = self
             .writings
             .borrow()
             .iter()
             .filter(|writing| writing.keeper().holds(id))
             .find_map(|writing| writing.place.upgrade());
-        let page = place.and_then(|place| {
-            (0..self.tabs.n_pages())
-                .map(|at| self.tabs.nth_page(at))
-                .find(|page| place == page.child() || place.is_ancestor(&page.child()))
-        });
-        let Some(page) = page else { return false };
+        let Some(place) = place else { return false };
+        let page = (0..self.tabs.n_pages())
+            .map(|at| self.tabs.nth_page(at))
+            .find(|page| place == page.child() || place.is_ancestor(&page.child()));
+        let Some(page) = page else {
+            return self.show_beside_with(&place);
+        };
         self.tabs.set_selected_page(&page);
         self.reveal_reader();
         true
@@ -636,6 +725,7 @@ pub fn reopened(message: &Value) -> Draft {
         body: str_of(message, "body"),
         in_reply_to,
         references,
+        answers: false,
         attachments: Vec::new(),
         secrecy,
         extra,

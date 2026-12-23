@@ -102,6 +102,7 @@ impl Window {
 
     fn show_task_list(self: &Rc<Self>, id: &str) {
         self.panels.picked_list.replace(id.to_string());
+        self.finish_task("");
         self.clone().load_tasks();
     }
 

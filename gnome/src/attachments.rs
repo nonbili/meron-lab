@@ -92,6 +92,25 @@ async fn look_at(file: &gio::File) -> Option<Attached> {
     })
 }
 
+/// The clipboard's picture as a file under `root`, or None if it has none.
+/// An app that never hands it over is given up on: the message waits for it.
+async fn pasted_picture(
+    clipboard: &gdk::Clipboard,
+    root: PathBuf,
+) -> Result<Option<PathBuf>, String> {
+    let picture = glib::future_with_timeout(LOOK_TIMEOUT, clipboard.read_texture_future())
+        .await
+        .map_err(|_| "it took too long".to_string())?
+        .map_err(|err| err.to_string())?;
+    let Some(picture) = picture else {
+        return Ok(None);
+    };
+    match gio::spawn_blocking(move || keep_picture(&picture, &root)).await {
+        Ok(kept) => kept.map(Some).map_err(|err| err.to_string()),
+        Err(_) => Err("something went wrong".to_string()),
+    }
+}
+
 struct Inner {
     files: RefCell<Vec<Attached>>,
     strip: adw::WrapBox,
@@ -271,25 +290,35 @@ impl Attachments {
                 return;
             }
             // The view itself has nothing to paste then.
-            let (this, toasts, root) = (this.clone(), toasts.clone(), root.clone());
+            let (weak, toasts, root) = (this.clone(), toasts.clone(), root.clone());
+            let Some(this) = weak.upgrade() else { return };
+            // The message waits for it from now on, not once it is a file.
+            this.begin_looking();
+            drop(this);
             glib::spawn_future_local(async move {
-                let picture = match clipboard.read_texture_future().await {
-                    Ok(Some(picture)) => picture,
-                    Ok(None) => return,
+                let kept = pasted_picture(&clipboard, root).await;
+                let Some(this) = weak.upgrade() else { return };
+                match kept {
+                    Ok(Some(path)) => this.add(vec![gio::File::for_path(path)], toasts),
+                    Ok(None) => {}
                     Err(err) => {
                         toasts.add_toast(adw::Toast::new("Couldn't paste the picture"));
                         eprintln!("meron-gnome: cannot paste a picture: {err}");
-                        return;
                     }
-                };
-                let kept = gio::spawn_blocking(move || keep_picture(&picture, &root)).await;
-                let Some(this) = this.upgrade() else { return };
-                match kept {
-                    Ok(Ok(path)) => this.add(vec![gio::File::for_path(path)], toasts),
-                    _ => toasts.add_toast(adw::Toast::new("Couldn't paste the picture")),
                 }
+                this.end_looking();
+                this.notify();
             });
         });
+    }
+
+    fn begin_looking(&self) {
+        self.0.pending.set(self.0.pending.get() + 1);
+        self.notify();
+    }
+
+    fn end_looking(&self) {
+        self.0.pending.set(self.0.pending.get() - 1);
     }
 
     /// Attach `files`, leaving out what isn't a readable local file or would
@@ -303,8 +332,7 @@ impl Attachments {
             ));
             return;
         }
-        self.0.pending.set(self.0.pending.get() + 1);
-        self.notify();
+        self.begin_looking();
         let this = self.downgrade();
         glib::spawn_future_local(async move {
             let mut found = Vec::new();
@@ -318,7 +346,7 @@ impl Attachments {
             // The message closed meanwhile. It can't have begun sending:
             // that waits for files being looked at.
             let Some(this) = this.upgrade() else { return };
-            this.0.pending.set(this.0.pending.get() - 1);
+            this.end_looking();
             {
                 let mut files = this.0.files.borrow_mut();
                 // A file already attached isn't attached twice.

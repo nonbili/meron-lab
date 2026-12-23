@@ -47,11 +47,13 @@ pub async fn text(
         .placeholder_text(placeholder)
         .activates_default(true)
         .build();
-    let answer = with_field(parent, title, hint, &entry, action, false).await?;
-    Some(answer).filter(|text| !text.is_empty())
+    let filled = |text: &str| !text.trim().is_empty();
+    let answer = with_field(parent, title, hint, &entry, action, filled).await?;
+    Some(answer.trim().to_string()).filter(|text| !text.is_empty())
 }
 
-/// A password or a passphrase. None when canceled; empty only if `optional`.
+/// A password or a passphrase, just as typed: a space at its end is part of
+/// it. None when canceled; empty only if `optional`.
 pub async fn secret(
     parent: &impl IsA<gtk::Widget>,
     title: &str,
@@ -65,16 +67,18 @@ pub async fn secret(
         .show_peek_icon(true)
         .activates_default(true)
         .build();
-    with_field(parent, title, hint, &entry, action, optional).await
+    let filled = move |text: &str| optional || !text.is_empty();
+    with_field(parent, title, hint, &entry, action, filled).await
 }
 
+/// What was typed in `entry`, once `filled` lets it be given.
 async fn with_field(
     parent: &impl IsA<gtk::Widget>,
     title: &str,
     hint: &str,
     entry: &(impl IsA<gtk::Editable> + IsA<gtk::Widget>),
     action: &str,
-    optional: bool,
+    filled: impl Fn(&str) -> bool + 'static,
 ) -> Option<String> {
     let ask = adw::AlertDialog::new(Some(title), (!hint.is_empty()).then_some(hint));
     ask.set_extra_child(Some(entry));
@@ -82,16 +86,16 @@ async fn with_field(
     ask.set_response_appearance("done", adw::ResponseAppearance::Suggested);
     ask.set_default_response(Some("done"));
     ask.set_close_response("cancel");
-    ask.set_response_enabled("done", optional || !entry.text().trim().is_empty());
+    ask.set_response_enabled("done", filled(&entry.text()));
     let asking = ask.downgrade();
     entry.connect_changed(move |entry| {
         if let Some(ask) = asking.upgrade() {
-            ask.set_response_enabled("done", optional || !entry.text().trim().is_empty());
+            ask.set_response_enabled("done", filled(&entry.text()));
         }
     });
     ask.set_focus(Some(entry));
     let done = ask.choose_future(Some(parent)).await == "done";
-    done.then(|| entry.text().trim().to_string())
+    done.then(|| entry.text().to_string())
 }
 
 /// One of `names`, starting at `at`. None when canceled.
@@ -226,7 +230,7 @@ pub async fn new_passphrase(
     done.then(|| first.text().to_string())
 }
 
-/// A file to open, of the types `kinds` names ("*.ics") under `kind`, or any
+/// A file to open, of the types `kinds` names ("ics") under `kind`, or any
 /// when it names none. None when canceled.
 pub async fn open_file(
     window: &impl IsA<gtk::Window>,

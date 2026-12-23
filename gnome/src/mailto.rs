@@ -17,7 +17,8 @@ fn draft_from(uri: &str) -> Option<Draft> {
     let rest = uri
         .get(..7)
         .filter(|scheme| scheme.eq_ignore_ascii_case("mailto:"))
-        .map(|_| &uri[7..])?;
+        // GIO may hand it on as mailto:///bob@example.org.
+        .map(|_| uri[7..].trim_start_matches('/'))?;
     let decoded = |text: &str| {
         glib::Uri::unescape_string(text, None::<&str>)
             .map(|text| text.to_string())
@@ -93,6 +94,11 @@ mod tests {
         assert_eq!(draft.to, "a@x.org, b@x.org");
         assert_eq!(draft.subject, "1 2");
         assert_eq!(draft_from("mailto:").unwrap().to, "");
+        let given = draft_from("mailto:///bob@example.org?subject=x").unwrap();
+        assert_eq!(
+            (given.to.as_str(), given.subject.as_str()),
+            ("bob@example.org", "x")
+        );
         assert!(draft_from("file:///a.eml").is_none());
     }
 }

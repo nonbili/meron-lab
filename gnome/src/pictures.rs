@@ -51,6 +51,11 @@ impl Window {
 
     pub fn set_show_pictures(self: &Rc<Self>, on: bool) {
         self.pictures.on.set(on);
+        if !on {
+            // Nobody still waiting is looked up.
+            self.pictures.queue.borrow_mut().clear();
+            self.pictures.waiting.borrow_mut().clear();
+        }
         self.clone().reload_quiet();
     }
 
@@ -69,7 +74,9 @@ impl Window {
         let w = Rc::downgrade(self);
         let asked = Cell::new(false);
         avatar.connect_map(move |avatar| {
-            let Some(w) = w.upgrade().filter(|_| !asked.replace(true)) else {
+            // Switched off since, it asks nobody.
+            let on = w.upgrade().filter(|w| w.pictures.on.get());
+            let Some(w) = on.filter(|_| !asked.replace(true)) else {
                 return;
             };
             if let Some(known) = w.pictures.found.borrow().get(&address) {

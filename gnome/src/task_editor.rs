@@ -166,10 +166,11 @@ pub fn editor(
         .tooltip_text("Due Time")
         .build();
     time.add_css_class("flat");
+    let finished = Rc::new(Cell::new(false));
     let finish: Rc<dyn Fn()> = {
+        let done = finished.clone();
         let (typed, store, close) = (typed.clone(), store.clone(), close.clone());
         let time = time.clone();
-        let done = Cell::new(false);
         Rc::new(move || {
             if !done.replace(true) {
                 let mut fields = typed();
@@ -459,6 +460,7 @@ pub fn editor(
     Editor {
         widget: root,
         finish,
+        finished,
         picker: popover,
         moving,
     }
@@ -469,6 +471,9 @@ pub fn editor(
 pub struct Editor {
     pub widget: gtk::Box,
     pub finish: Rc<dyn Fn()>,
+    /// Set once `finish` has run, which it does once. Cleared, the editor is
+    /// open again, for its task opened anew before a redraw took it away.
+    pub finished: Rc<Cell<bool>>,
     pub picker: gtk::Popover,
     /// Set while a redraw moves the editor to the task's new row.
     pub moving: Rc<Cell<bool>>,

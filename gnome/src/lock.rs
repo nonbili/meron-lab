@@ -131,6 +131,10 @@ impl State {
     fn settle(&mut self, when_possible: bool, someone: bool) {
         let Some(keys) = &self.keys else { return };
         let secrecy = &mut self.secrecy;
+        if keys.enabled && secrecy.guard != Guard::Nothing && !secrecy.user_off {
+            // Gone only while an account without encryption was picked.
+            secrecy.on = true;
+        }
         if secrecy.on {
             // A forward's text can't go out in the clear at all. A reply
             // quotes nothing here, and goes out without a lock where the
@@ -263,13 +267,16 @@ impl Route {
     }
 }
 
+/// Told of a change, and whether it came by itself.
+type Changed = Rc<dyn Fn(bool)>;
+
 type Told = Rc<dyn Fn()>;
 
 pub struct Lock {
     w: Weak<Window>,
     state: RefCell<State>,
     route: Box<dyn Fn() -> Route>,
-    changed: RefCell<Option<Told>>,
+    changed: RefCell<Option<Changed>>,
     lock: gtk::Button,
     sign: gtk::Button,
     /// Whose keys changed, each with a way to verify the new one.
@@ -323,7 +330,7 @@ impl Lock {
                 let signs = this.signs();
                 this.state.borrow_mut().secrecy.sign = Some(!signs);
                 this.show();
-                this.tell();
+                this.tell(false);
             }
         });
         let weak = Rc::downgrade(&this);
@@ -350,7 +357,9 @@ impl Lock {
         self.state.borrow().secrecy.clone()
     }
 
-    pub fn connect_changed(&self, told: impl Fn() + 'static) {
+    /// Hear when the lock or the signature changes, and whether by itself
+    /// rather than by the user.
+    pub fn connect_changed(&self, told: impl Fn(bool) + 'static) {
         self.changed.replace(Some(Rc::new(told)));
     }
 
@@ -371,10 +380,10 @@ impl Lock {
         state.secrecy.on || state.secrecy.sign.unwrap_or(usual)
     }
 
-    fn tell(&self) {
+    fn tell(&self, by_itself: bool) {
         let told = self.changed.borrow().clone();
         if let Some(told) = told {
-            told();
+            told(by_itself);
         }
     }
 
@@ -403,9 +412,11 @@ impl Lock {
     }
 
     // feature: pgp.recipients
-    async fn ask_keys(&self) -> Result<(), String> {
+    /// Look at the keys, and settle the lock by them. None when overtaken by a
+    /// later look, which this one then says nothing of.
+    async fn ask_keys(&self) -> Option<Result<(), String>> {
         let Some(w) = self.w.upgrade() else {
-            return Ok(());
+            return Some(Ok(()));
         };
         let asked = self.asked.get() + 1;
         self.asked.set(asked);
@@ -419,9 +430,11 @@ impl Lock {
         });
         let answer = w.core.call("pgp.keys.forRecipients", params).await;
         if self.asked.get() != asked {
-            return Ok(());
+            return None;
         }
         let before = self.secrecy();
+        // Asked for by looking for keys, it is the user's doing.
+        let by_itself = !self.state.borrow().looked;
         {
             let mut state = self.state.borrow_mut();
             state.keys = answer.as_ref().ok().map(Keys::of);
@@ -429,9 +442,9 @@ impl Lock {
         }
         self.show();
         if self.secrecy() != before {
-            self.tell();
+            self.tell(by_itself);
         }
-        answer.map(drop)
+        Some(answer.map(drop))
     }
 
     // feature: pgp.reply-encrypted
@@ -446,11 +459,15 @@ impl Lock {
         let params = json!({ "account": route.account, "in_reply_to": route.in_reply_to });
         if let Ok(answer) = w.core.call("pgp.reply.encrypted", params).await {
             self.parent_known.set(true);
-            let mut state = self.state.borrow_mut();
-            if answer["encrypted"] == true && state.secrecy.guard == Guard::Nothing {
+            {
+                let mut state = self.state.borrow_mut();
+                if answer["encrypted"] != true || state.secrecy.guard != Guard::Nothing {
+                    return;
+                }
                 state.secrecy.guard = Guard::Reply;
                 state.secrecy.on = !state.secrecy.user_off;
             }
+            self.tell(true);
         }
     }
 
@@ -585,7 +602,7 @@ impl Lock {
                 }
             }
             this.show();
-            this.tell();
+            this.tell(false);
         });
     }
 
@@ -625,7 +642,12 @@ impl Lock {
         if let Some(timer) = self.timer.take() {
             timer.remove();
         }
-        let asked = self.ask_keys().await;
+        // Overtaken, its answer isn't in yet: the message waits for one that is.
+        let asked = loop {
+            if let Some(asked) = self.ask_keys().await {
+                break asked;
+            }
+        };
         let (secrecy, changed) = self.settled(was_on, asked)?;
         if secrecy.on
             && !changed.is_empty()
@@ -723,6 +745,14 @@ mod tests {
         let mut params = json!({});
         reply.secrecy.add_to(&mut params);
         assert_eq!(params, json!({ "plain": true }));
+        // From one that can again, it is locked again, key or no key.
+        reply.keys = keys(&["bob@example.org"]);
+        reply.settle(false, true);
+        assert!(reply.secrecy.on && reply.held_up().is_some());
+        reply.secrecy.on = false;
+        reply.secrecy.user_off = true;
+        reply.settle(false, true);
+        assert!(!reply.secrecy.on, "the user took it off");
         for guard in [Guard::Forward, Guard::Draft] {
             let mut held = state(guard, true, off());
             held.settle(true, true);

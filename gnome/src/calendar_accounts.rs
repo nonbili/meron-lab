@@ -8,7 +8,7 @@ use super::{Window, ask, feeds, str_of};
 use adw::prelude::*;
 use gtk::{gdk, glib};
 use serde_json::{Value, json};
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::HashSet;
 use std::rc::{Rc, Weak};
 
@@ -29,6 +29,10 @@ struct Page {
     groups: RefCell<Vec<adw::PreferencesGroup>>,
     /// The accounts folded open, kept so as the page is made anew.
     open: Rc<RefCell<HashSet<String>>>,
+    /// The accounts whose new name is typed and not applied. A sync ending
+    /// meanwhile leaves the page as it is, to be read again after.
+    naming: RefCell<HashSet<String>>,
+    behind: Cell<bool>,
 }
 
 impl Window {
@@ -46,6 +50,8 @@ impl Window {
             page: page.downgrade(),
             groups: RefCell::default(),
             open: Rc::default(),
+            naming: RefCell::default(),
+            behind: Cell::new(false),
         });
         this.load();
         // Read again as accounts sync, for as long as the dialog is open.
@@ -53,7 +59,7 @@ impl Window {
         self.calendar_accounts_changed
             .replace(Some(Rc::new(move || {
                 if let Some(this) = weak.upgrade() {
-                    this.load();
+                    this.load_unless_naming();
                 }
             })));
         let (kept, w) = (RefCell::new(Some(this)), Rc::downgrade(self));
@@ -82,6 +88,14 @@ impl Window {
 
 impl Page {
     fn load(self: &Rc<Self>) {
+        self.read(true);
+    }
+
+    fn load_unless_naming(self: &Rc<Self>) {
+        self.read(false);
+    }
+
+    fn read(self: &Rc<Self>, whatever_is_typed: bool) {
         let this = self.clone();
         glib::spawn_future_local(async move {
             let Some(w) = this.w.upgrade() else { return };
@@ -108,6 +122,12 @@ impl Page {
             let Some(page) = this.page.upgrade() else {
                 return;
             };
+            if !whatever_is_typed && !this.naming.borrow().is_empty() {
+                this.behind.set(true);
+                return;
+            }
+            this.behind.set(false);
+            this.naming.borrow_mut().clear();
             for group in this.groups.take() {
                 page.remove(&group);
             }
@@ -354,6 +374,19 @@ impl Page {
             .text(str_of(account, "name"))
             .show_apply_button(true)
             .build();
+        let (this, account_id) = (Rc::downgrade(self), id.clone());
+        let before = name.text();
+        name.connect_changed(move |row| {
+            let Some(this) = this.upgrade() else { return };
+            if row.text() != before {
+                this.naming.borrow_mut().insert(account_id.clone());
+                return;
+            }
+            this.naming.borrow_mut().remove(&account_id);
+            if this.behind.get() {
+                this.load_unless_naming();
+            }
+        });
         let (this, account_id) = (Rc::downgrade(self), id.clone());
         name.connect_apply(move |row| {
             if let Some(this) = this.upgrade() {

@@ -475,7 +475,14 @@ impl Window {
                     ("scheduled.reschedule", "Message scheduled")
                 }
                 Act::Restore => ("scheduled.cancel", "Message returned to Drafts"),
-                Act::Dismiss => ("scheduled.dismiss", ""),
+                Act::Dismiss => {
+                    let title = "Remove This Message?";
+                    let body = "It may not have been delivered, and this is its only copy.";
+                    if uncertain && !ask::confirm(&front, title, body, "Remove", true).await {
+                        return;
+                    }
+                    ("scheduled.dismiss", "")
+                }
                 Act::Discard => {
                     let title = "Discard This Message?";
                     let body = "It was never sent, and this is its only copy.";

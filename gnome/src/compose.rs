@@ -30,6 +30,8 @@ pub struct Draft {
     /// What keeps a reply in its conversation for every mail app.
     pub in_reply_to: String,
     pub references: String,
+    /// A reply, though the message it answers may have no ID to name above.
+    pub answers: bool,
     pub attachments: Vec<Attached>,
     pub secrecy: Secrecy,
     /// What a reopened draft carries that the composer has no field for, as
@@ -66,6 +68,7 @@ impl Draft {
             account: account.to_string(),
             to,
             cc,
+            answers: true,
             subject: reply_subject(subject),
             in_reply_to,
             references,
@@ -230,18 +233,33 @@ pub fn cc_with(cc: &str, added: &[String]) -> String {
         .join(", ")
 }
 
-/// An address list's entries: split at the commas between them, not those
-/// inside a quoted name or an address. In a quoted name, `\"` and `\\` are
+/// Whether `text` is an address and nothing else.
+fn is_bare_address(text: &str) -> bool {
+    let odd = |char: char| char.is_whitespace() || "<>,;\"\\".contains(char);
+    text.split_once('@').is_some_and(|(user, domain)| {
+        !user.is_empty() && !domain.is_empty() && !domain.contains('@') && !text.contains(odd)
+    })
+}
+
+/// An address list's entries, as the core splits what it sends to: at the
+/// commas and semicolons between them, not those inside a quoted name or an
+/// address, and at a space between two addresses alone. In a quoted name, `\"` and `\\` are
 /// a quote and a backslash, as the core writes them.
 pub fn split_addresses(list: &str) -> Vec<String> {
     let (mut entries, mut entry) = (Vec::new(), String::new());
     let (mut quoted, mut angled) = (false, false);
-    let mut chars = list.chars();
-    while let Some(char) = chars.next() {
+    let mut chars = list.char_indices();
+    while let Some((at, char)) = chars.next() {
         match char {
+            // Pasted from a spreadsheet, or one to a line.
+            '\t' | '\r' | '\n' => {
+                entries.push(std::mem::take(&mut entry));
+                (quoted, angled) = (false, false);
+                continue;
+            }
             '\\' if quoted => {
                 entry.push(char);
-                if let Some(escaped) = chars.next() {
+                if let Some((_, escaped)) = chars.next() {
                     entry.push(escaped);
                 }
                 continue;
@@ -249,9 +267,19 @@ pub fn split_addresses(list: &str) -> Vec<String> {
             '"' => quoted = !quoted,
             '<' if !quoted => angled = true,
             '>' if !quoted => angled = false,
-            ',' if !quoted && !angled => {
+            ',' | ';' if !quoted && !angled => {
                 entries.push(std::mem::take(&mut entry));
                 continue;
+            }
+            ' ' if !quoted && !angled && is_bare_address(entry.trim()) => {
+                let next = list[at..]
+                    .trim_start()
+                    .split(|char: char| char.is_whitespace() || char == ',' || char == ';')
+                    .next();
+                if next.is_some_and(is_bare_address) {
+                    entries.push(std::mem::take(&mut entry));
+                    continue;
+                }
             }
             _ => {}
         }
@@ -442,6 +470,7 @@ impl Window {
     /// threads go on while it is open. Whether it opened: with no account to
     /// send from, it doesn't.
     pub fn compose(self: &Rc<Self>, draft: Draft) -> bool {
+        self.come_forward();
         self.compose_from(draft, Opening::default())
     }
 
@@ -663,6 +692,7 @@ impl Window {
             let (copies, files, signed) = (copies.clone(), attachments.clone(), signed.clone());
             let lock = lock.clone();
             let senders = senders.clone();
+            let answers = draft.answers;
             let (in_reply_to, references, extra) = (
                 draft.in_reply_to.clone(),
                 draft.references.clone(),
@@ -689,6 +719,7 @@ impl Window {
                         .to_string(),
                     in_reply_to: in_reply_to.clone(),
                     references: references.clone(),
+                    answers,
                     attachments: files.files(),
                     secrecy: lock.secrecy(),
                     extra: extra.clone(),
@@ -701,7 +732,7 @@ impl Window {
                 let blank = (text.is_empty()
                     || text == signed.borrow().as_deref().unwrap_or_default().trim())
                     && draft.attachments.is_empty()
-                    && (!addressed || !draft.in_reply_to.is_empty());
+                    && (!addressed || draft.answers || !draft.in_reply_to.is_empty());
                 if blank {
                     // A lock put on by itself is nothing written.
                     draft.secrecy = Secrecy::default();
@@ -917,7 +948,15 @@ impl Window {
                 }
             }
         };
-        lock.connect_changed(changed.clone());
+        let (locking, on_lock) = (Rc::downgrade(&keeper), changed.clone());
+        lock.connect_changed(move |by_itself| {
+            // Put on for the keys there are, it is no edit of a draft only
+            // opened: saved for that, it would lose its formatting.
+            let taken = by_itself && locking.upgrade().is_some_and(|keeper| keeper.take_lock());
+            if !taken {
+                on_lock();
+            }
+        });
         for row in [&to, &cc, &bcc] {
             let lock = Rc::downgrade(&lock);
             row.connect_changed(move |_| reroute(&lock));
@@ -1096,6 +1135,35 @@ mod tests {
         assert_eq!(named_address("Carl", "carl@a.test"), "Carl <carl@a.test>");
         assert_eq!(named_address(" ", "carl@a.test"), "carl@a.test");
         assert_eq!(named_address("Carl@A.test", "carl@a.test"), "carl@a.test");
+    }
+
+    #[test]
+    fn splits_addresses_as_the_core_does() {
+        assert_eq!(
+            split_addresses("Ann <ann@a.test>; \"Lee; Bo\" <bo@a.test>;cy@a.test di@a.test, "),
+            [
+                "Ann <ann@a.test>",
+                "\"Lee; Bo\" <bo@a.test>",
+                "cy@a.test",
+                "di@a.test"
+            ]
+        );
+        assert_eq!(
+            split_addresses("Ann Lee <a@a.test>"),
+            ["Ann Lee <a@a.test>"]
+        );
+        assert_eq!(
+            split_addresses("a@a.test <b@a.test>"),
+            ["a@a.test <b@a.test>"]
+        );
+    }
+
+    #[test]
+    fn splits_pasted_cells_and_lines() {
+        assert_eq!(
+            split_addresses("a@a.test\nb@a.test\tc@a.test\r\n"),
+            ["a@a.test", "b@a.test", "c@a.test"]
+        );
     }
 
     #[test]

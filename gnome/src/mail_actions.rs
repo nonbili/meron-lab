@@ -3,9 +3,11 @@
 //! with all of its mail.
 
 use super::compose::Draft;
+use super::mcp::is_feeds;
 use super::reader::MailThread;
-use super::{Load, Shown, Window, ask, label, str_of};
+use super::{Load, Mailbox, Shown, Window, ask, label, str_of};
 use adw::prelude::*;
+use base64::Engine as _;
 use gtk::glib;
 use serde_json::{Value, json};
 use std::cell::RefCell;
@@ -22,6 +24,23 @@ fn tag_of(typed: &str) -> Option<String> {
         .join("-")
         .to_lowercase();
     (!tag.is_empty()).then_some(tag)
+}
+
+/// What marks all of a folder read. A feed account is read as a whole there,
+/// whatever the folder, so one of its folders goes by the conversation of all
+/// its feeds.
+fn reading(account: &str, folder: &Value) -> (&'static str, Value) {
+    let name = str_of(folder, "name");
+    if is_feeds(account) && folder["role"] == "folder" {
+        let scope = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(&name);
+        let thread_id = format!("{account}#rss#all.{scope}");
+        return (
+            "rss.markRead",
+            json!({ "thread_id": thread_id, "seen": true }),
+        );
+    }
+    let params = json!({ "account_id": account, "folder_id": name });
+    ("mail.markAllRead", params)
 }
 
 /// The tags on any of `messages`, each once.
@@ -78,29 +97,33 @@ impl Window {
     }
 
     fn reply_to(self: &Rc<Self>, message: &Value) {
-        let subject = str_of(message, "subject");
-        let account = str_of(message, "account_id");
-        self.compose(Draft::reply(
-            &account,
-            std::slice::from_ref(message),
-            &subject,
-        ));
+        self.answer_one(message, Draft::reply);
     }
 
     fn forward_one(self: &Rc<Self>, message: &Value) {
-        let subject = str_of(message, "subject");
+        self.answer_one(message, Draft::forward);
+    }
+
+    /// Answer one message, from the address it came to.
+    fn answer_one(self: &Rc<Self>, message: &Value, make: fn(&str, &[Value], &str) -> Draft) {
         let account = str_of(message, "account_id");
-        self.compose(Draft::forward(
-            &account,
-            std::slice::from_ref(message),
-            &subject,
-        ));
+        let messages = std::slice::from_ref(message);
+        let mut draft = make(&account, messages, &str_of(message, "subject"));
+        draft.from = self
+            .accounts
+            .borrow()
+            .iter()
+            .find(|known| str_of(known, "id") == account)
+            .map(|known| super::compose::answering_alias(known, messages))
+            .unwrap_or_default();
+        self.compose(draft);
     }
 
     /// The conversation's tags, each a click away from the others that have
     /// it, and changed from its menu.
-    pub fn tag_line(self: &Rc<Self>, tags: Vec<String>) -> TagLine {
+    pub fn tag_line(self: &Rc<Self>, account: &str, tags: Vec<String>) -> TagLine {
         let line = TagLine {
+            account: account.to_string(),
             tags: Rc::new(RefCell::new(tags)),
             shown: gtk::Box::new(gtk::Orientation::Horizontal, 4),
         };
@@ -200,9 +223,14 @@ impl Window {
                             _ => return,
                         }
                     };
-                    let params = json!({ "tag": tag, "to": to, "queries": [] });
-                    if let Err(err) = w.core.call("mail.replaceTag", params).await {
-                        return w.say_in_front(&format!("Couldn't change the tag: {err}"));
+                    // Boards are kept here, so their searches follow here too.
+                    let queries = w.saved_searches();
+                    let params = json!({ "tag": tag, "to": to, "queries": queries });
+                    match w.core.call("mail.replaceTag", params).await {
+                        Ok(result) => w.follow_searches(&queries, &result["queries"]),
+                        Err(err) => {
+                            return w.say_in_front(&format!("Couldn't change the tag: {err}"));
+                        }
                     }
                     // Saved for every message already: the dialog has
                     // nothing left to say about this one.
@@ -249,10 +277,10 @@ impl Window {
     }
 
     pub fn read_folder(self: &Rc<Self>, account: &str, folder: &Value) {
-        let params = json!({ "account_id": account, "folder_id": folder["name"] });
+        let (method, params) = reading(account, folder);
         let w = self.clone();
         glib::spawn_future_local(async move {
-            if let Err(err) = w.core.call("mail.markAllRead", params).await {
+            if let Err(err) = w.core.call(method, params).await {
                 w.say(&err);
             }
             w.clone().reload_folders();
@@ -274,27 +302,68 @@ impl Window {
         });
     }
 
-    /// The starred conversations and posts, as a page of threads.
-    pub async fn starred(&self, query: &str) -> Result<Value, String> {
-        let params = json!({ "query": query, "limit": 200 });
-        let mut page = self.core.call("mail.starredItems", params).await?;
-        page["threads"] = page["items"].take();
-        Ok(page)
+    /// The starred conversations and posts, as a page of threads: the latest,
+    /// or the latest of `account`. The core gives every account's together, so
+    /// for one it is read on until enough of them are its own.
+    pub async fn starred(&self, query: &str, account: Option<&str>) -> Result<Value, String> {
+        const PAGE: usize = 200;
+        let mut params = json!({ "query": query, "limit": PAGE });
+        let mut threads: Vec<Value> = Vec::new();
+        loop {
+            let page = self.core.call("mail.starredItems", params.clone()).await?;
+            let items = page["items"].as_array().into_iter().flatten();
+            threads.extend(
+                items
+                    .filter(|item| account.is_none_or(|id| str_of(item, "account_id") == id))
+                    .cloned(),
+            );
+            let next = str_of(&page, "next_cursor");
+            if threads.len() >= PAGE || next.is_empty() || params["before_cursor"] == next.as_str()
+            {
+                return Ok(json!({ "threads": threads }));
+            }
+            params["before_cursor"] = json!(next);
+        }
     }
 
-    /// Search every folder for a tag.
-    fn show_tag(self: &Rc<Self>, tag: &str) {
+    /// Search every folder for a tag on a conversation of `account`.
+    fn show_tag(self: &Rc<Self>, tag: &str, account: &str) {
         self.show_board(false);
+        // The mailbox shown may have changed under its tab since.
+        let elsewhere =
+            matches!(&*self.mailbox.borrow(), Mailbox::Account { id, .. } if id != account);
+        if elsewhere {
+            let name = {
+                let accounts = self.accounts.borrow();
+                let own = accounts.iter().find(|one| str_of(one, "id") == account);
+                own.map(|own| str_of(own, "display_name"))
+            };
+            self.mailbox.replace(match name {
+                Some(name) => Mailbox::Account {
+                    id: account.to_string(),
+                    name,
+                    feeds: is_feeds(account),
+                },
+                None => Mailbox::Unified,
+            });
+            self.account_folders.replace(None);
+            self.render_folders();
+            self.select_shown_mailbox();
+        }
         self.folder.replace(Shown::Role(&super::FOLDERS[0]));
         self.search_everywhere.set_active(true);
         self.search.set_text(&format!("tag:{tag}"));
         self.inner.set_show_content(false);
+        self.come_forward();
+        // The search may be the one there was, which says nothing new.
+        self.clone().load_threads(Load::Show);
     }
 }
 
 /// The pills of a conversation's tags, drawn again as they change.
 #[derive(Clone)]
 pub struct TagLine {
+    account: String,
     tags: Rc<RefCell<Vec<String>>>,
     pub shown: gtk::Box,
 }
@@ -310,10 +379,10 @@ impl TagLine {
                 .tooltip_text("Show All with This Tag")
                 .css_classes(["flat", "caption", "tag"])
                 .build();
-            let (w, tag) = (Rc::downgrade(w), tag.clone());
+            let (w, tag, account) = (Rc::downgrade(w), tag.clone(), self.account.clone());
             button.connect_clicked(move |_| {
                 if let Some(w) = w.upgrade() {
-                    w.show_tag(&tag);
+                    w.show_tag(&tag, &account);
                 }
             });
             self.shown.append(&button);
@@ -330,6 +399,19 @@ mod tests {
     fn a_tag_is_kept_as_one_word() {
         assert_eq!(tag_of(" #To Do "), Some("to-do".into()));
         assert_eq!(tag_of("  "), None);
+    }
+
+    #[test]
+    fn reading_a_folder_of_feeds_leaves_the_others() {
+        let folder = json!({ "name": "News", "role": "folder" });
+        let (method, params) = reading("rss-1", &folder);
+        assert_eq!(method, "rss.markRead");
+        assert_eq!(params["thread_id"], "rss-1#rss#all.TmV3cw");
+        let inbox = json!({ "name": "INBOX", "role": "inbox" });
+        assert_eq!(reading("rss-1", &inbox).0, "mail.markAllRead");
+        let (method, params) = reading("ann-x-org", &folder);
+        assert_eq!(method, "mail.markAllRead");
+        assert_eq!(params["folder_id"], "News");
     }
 
     #[test]

@@ -533,9 +533,17 @@ impl Window {
         self.clone().load_full_calendar();
     }
 
-    pub fn leave_full_calendar(&self) {
+    pub fn leave_full_calendar(self: &Rc<Self>) {
         let before = self.before_calendar.borrow().clone();
         self.views.set_visible_child_name(&before);
+        // The board under it wasn't kept up meanwhile, or may be gone.
+        if self.on_board() && self.board.stale.get() {
+            if self.board.boards.borrow().is_empty() {
+                self.show_board(false);
+            } else {
+                self.open_board();
+            }
+        }
     }
 
     /// Everything on the calendar from `from` up to `to`, tasks due included.
@@ -717,9 +725,24 @@ impl Window {
 
     /// Shows a task in its list, opened to edit.
     pub fn show_task(self: &Rc<Self>, list: &str, task: &str) {
+        self.finish_task(task);
         self.panels.picked_list.replace(list.to_string());
         self.panels.editing.replace(task.to_string());
         self.set_panel("tasks");
+    }
+
+    /// Saves and closes the task open for editing, unless it is `but`.
+    pub fn finish_task(&self, but: &str) {
+        let open = self
+            .panels
+            .editor
+            .borrow()
+            .as_ref()
+            .filter(|(id, _, _)| id != but)
+            .map(|(_, _, editor)| editor.finish.clone());
+        if let Some(finish) = open {
+            finish();
+        }
     }
 
     pub fn load_tasks(self: Rc<Self>) {
@@ -774,6 +797,7 @@ impl Window {
                 .map(|(_, _, editor)| editor);
             if let Some(editor) = &previous {
                 editor.moving.set(true);
+                editor.finished.set(false);
             }
             let focus = previous.as_ref().and_then(|editor| {
                 gtk::prelude::GtkWindowExt::focus(&self.window)

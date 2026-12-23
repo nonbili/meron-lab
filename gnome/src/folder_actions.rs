@@ -6,7 +6,7 @@ use super::{FOLDER_FILTER_FROM, FOLDERS, Load, Mailbox, Shown, Window, folders, 
 use adw::prelude::*;
 use gtk::glib;
 use serde_json::{Value, json};
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
 /// Something done with a folder of an account.
@@ -93,6 +93,10 @@ impl Window {
         // Each row: how deep it is, its path, and the folder it stands for.
         type Row = (usize, String, Option<String>);
         let rows: Rc<RefCell<Vec<Row>>> = Rc::default();
+        // The account the rows are of, and the latest asked for: an answer
+        // for one picked before is dropped.
+        let rows_of: Rc<RefCell<String>> = Rc::default();
+        let asked = Rc::new(Cell::new(0u32));
         let (shown, needle) = (rows.clone(), filter.clone());
         list.set_filter_func(move |row| {
             let rows = shown.borrow();
@@ -114,8 +118,8 @@ impl Window {
 
         let (w, from) = (self.clone(), ids.clone());
         let (filling, filled, searching) = (list.downgrade(), rows.clone(), filter.downgrade());
-        let accounts = Rc::new(accounts);
-        let (choosing, listed) = (account.downgrade(), accounts.clone());
+        let (choosing, listed) = (account.downgrade(), accounts);
+        let filled_of = rows_of.clone();
         let fill = Rc::new(move || {
             let (w, from, filled) = (w.clone(), from.clone(), filled.clone());
             let (filling, searching) = (filling.clone(), searching.clone());
@@ -123,9 +127,24 @@ impl Window {
                 .upgrade()
                 .and_then(|account| listed.get(account.selected() as usize).cloned())
                 .map_or(from.account.clone(), |(id, _)| id);
+            let turn = asked.get().wrapping_add(1);
+            asked.set(turn);
+            // Another account's folders are no place to click meanwhile.
+            if *filled_of.borrow() != picked {
+                filled.borrow_mut().clear();
+                if let Some(list) = filling.upgrade() {
+                    list.remove_all();
+                }
+                filled_of.replace(picked.clone());
+            }
+            let asked = asked.clone();
             glib::spawn_future_local(async move {
                 let params = json!({ "account": picked, "refresh": true });
-                let listed = match w.core.call("folders.list", params).await {
+                let answer = w.core.call("folders.list", params).await;
+                if asked.get() != turn {
+                    return;
+                }
+                let listed = match answer {
                     Ok(listed) => listed["folders"].as_array().cloned().unwrap_or_default(),
                     Err(err) => {
                         w.say(&err);
@@ -194,9 +213,7 @@ impl Window {
             if let Some(popover) = closing.upgrade() {
                 popover.popdown();
             }
-            let target = accounts
-                .get(account.selected() as usize)
-                .map_or(ids.account.clone(), |(id, _)| id.clone());
+            let target = rows_of.borrow().clone();
             let params = json!({
                 "thread_id": ids.thread_id(),
                 "target_folder_id": name,
@@ -210,6 +227,10 @@ impl Window {
             let w = w.clone();
             glib::spawn_future_local(async move {
                 match w.core.call("mail.copy", params).await {
+                    // Gone from here meanwhile: there was nothing to copy.
+                    Ok(done) if done["copied"].as_i64().is_some_and(|n| n <= 0) => {
+                        w.say("Couldn't copy it: its messages weren't found");
+                    }
                     Ok(_) => w.say(&format!("Copied to {path}")),
                     Err(err) => w.say(&format!("Couldn't copy it: {err}")),
                 }

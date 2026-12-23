@@ -428,26 +428,12 @@ impl Window {
             name => name,
         };
         // Their photo, as the desktop app takes it; without one the initials
-        // stand in.
-        let photo = json!({
-            "provider": provider,
-            "access_token": profile["access_token"],
-            "refresh_token": profile["refresh_token"],
-        });
-        let avatar_url = match self.core.call("oauth.fetchPhoto", photo).await {
-            Ok(photo) => base64::engine::general_purpose::STANDARD
-                .decode(photo["data"].as_str().unwrap_or_default())
-                .ok()
-                .filter(|bytes| !bytes.is_empty() && bytes.len() <= 5 * 1024 * 1024)
-                .and_then(|bytes| {
-                    let ext = photo["ext"].as_str().unwrap_or("jpg");
-                    self.core.profile.keep_avatar(id, &bytes, ext).ok()
-                })
-                .unwrap_or_default(),
-            Err(err) => {
-                eprintln!("meron-gnome: no profile photo: {err}");
-                String::new()
-            }
+        // stand in. One it has already, maybe the user's own choice, stays:
+        // the core keeps it when given none.
+        let avatar_url = if str_of(&known, "avatar_url").is_empty() {
+            self.profile_photo(provider, profile, id).await
+        } else {
+            String::new()
         };
         let expires_in = profile["expires_in"].as_i64().unwrap_or(3600);
         // Where its mail is, as the core knows it for the provider.
@@ -474,6 +460,31 @@ impl Window {
             connect.extend(account.clone());
         }
         self.connect_account(connect).await.map(|_| ())
+    }
+
+    /// The photo of who signed in, kept as the picture of account `id`. Empty
+    /// when there is none.
+    async fn profile_photo(&self, provider: &str, profile: &Value, id: &str) -> String {
+        let photo = json!({
+            "provider": provider,
+            "access_token": profile["access_token"],
+            "refresh_token": profile["refresh_token"],
+        });
+        match self.core.call("oauth.fetchPhoto", photo).await {
+            Ok(photo) => base64::engine::general_purpose::STANDARD
+                .decode(photo["data"].as_str().unwrap_or_default())
+                .ok()
+                .filter(|bytes| !bytes.is_empty() && bytes.len() <= 5 * 1024 * 1024)
+                .and_then(|bytes| {
+                    let ext = photo["ext"].as_str().unwrap_or("jpg");
+                    self.core.profile.keep_avatar(id, &bytes, ext).ok()
+                })
+                .unwrap_or_default(),
+            Err(err) => {
+                eprintln!("meron-gnome: no profile photo: {err}");
+                String::new()
+            }
+        }
     }
 
     /// Whether Meron already has an account for this address.

@@ -234,6 +234,8 @@ struct Window {
     saving: Cell<bool>,
     /// They are saved, or the user let them go: the window may close.
     leaving: Cell<bool>,
+    /// How many times a setting was changed (see `set_pref`).
+    pref_writes: Cell<u64>,
     mailbox: RefCell<Mailbox>,
     open_thread_id: RefCell<Option<String>>,
     /// Counts the times Esc closed the pane: a conversation still loading
@@ -797,6 +799,7 @@ impl Window {
             draft_bubbles: RefCell::default(),
             saving: Cell::default(),
             leaving: Cell::default(),
+            pref_writes: Cell::default(),
             mailbox: RefCell::new(Mailbox::Unified),
             open_thread_id: RefCell::default(),
             pane_closes: Cell::default(),
@@ -849,7 +852,7 @@ impl Window {
             }
             Some(w) if !w.may_quit() => glib::Propagation::Stop,
             Some(w) => {
-                w.close_beside();
+                w.end_beside();
                 glib::Propagation::Proceed
             }
             _ => glib::Propagation::Proceed,
@@ -1209,6 +1212,8 @@ impl Window {
             } else {
                 self.open_board();
             }
+        } else {
+            self.board.stale.set(true);
         }
         // Show what is stored right away, then fetch what is new.
         self.clone().load_threads(Load::Show);
@@ -1241,7 +1246,10 @@ impl Window {
 
     /// Change one of the app's own settings. Whether it took.
     pub async fn set_pref(self: &Rc<Self>, key: &str, value: Value) -> bool {
-        let params = json!({ "key": key, "value": value });
+        // Numbered, so the core drops one overtaken by a later change.
+        let seq = self.pref_writes.get() + 1;
+        self.pref_writes.set(seq);
+        let params = json!({ "key": key, "value": value, "seq": seq });
         let result = self.core.call("app.prefsSet", params).await;
         if let Err(err) = &result {
             self.say_in_front(&format!("Couldn't change the setting: {err}"));
@@ -1305,7 +1313,8 @@ impl Window {
         self.close_tabs(|thread| thread.starts_with(&of_account));
     }
 
-    /// Close the tabs showing a conversation that `gone` says is no more.
+    /// Close the tabs and windows showing a conversation that `gone` says is
+    /// no more.
     fn close_tabs(&self, gone: impl Fn(&str) -> bool) {
         let pages: Vec<adw::TabPage> = (0..self.tabs.n_pages())
             .map(|at| self.tabs.nth_page(at))
@@ -1314,6 +1323,7 @@ impl Window {
         for page in pages {
             self.tabs.close_page(&page);
         }
+        self.beside.close_gone(gone);
     }
 
     /// Go back to the unified inbox if `account` is the one shown.
@@ -1481,7 +1491,7 @@ impl Window {
             // An account's folder is read from the account itself, the unified
             // view from every account's at once.
             let result = match account.as_ref() {
-                _ if shown == Shown::Starred => self.starred(&query).await,
+                _ if shown == Shown::Starred => self.starred(&query, account.as_deref()).await,
                 Some(id) => self.clone().load_account(id, &shown, load, params).await,
                 None => {
                     let role = match &shown {
@@ -2081,6 +2091,7 @@ impl Window {
     }
 
     fn open_thread(self: Rc<Self>, thread: Value, target: Target) {
+        self.come_forward();
         let thread_id = str_of(&thread, "thread_id");
         // A conversation already kept in a tab is shown there, never twice.
         // An earlier pick still loading is overtaken.
@@ -2114,7 +2125,9 @@ impl Window {
         }
         let opened = self.pane_closes.get();
         let title = thread_name(&thread);
-        if !is_feed_thread(&thread) {
+        // One opened by its id alone has only that to tell by.
+        let account = thread_id.split('#').next().unwrap_or_default();
+        if !is_feed_thread(&thread) && !mcp::is_feeds(account) {
             self.open_mail(thread, target, opened);
             return;
         }
@@ -2199,11 +2212,9 @@ impl Window {
             self.views.set_visible_child_name("board");
             self.open_board();
         } else if !board {
-            let left = self.on_board();
             self.views.set_visible_child_name("mail");
-            if left {
-                self.watch_columns();
-            }
+            // Left from the full calendar too, over it.
+            self.watch_columns();
         }
     }
 
@@ -2232,7 +2243,7 @@ impl Window {
     /// Everything is saved, or given up: go.
     fn leave(&self) {
         self.leaving.set(true);
-        self.close_beside();
+        self.end_beside();
         self.window.destroy();
     }
 
@@ -2352,6 +2363,7 @@ impl Window {
         let end = gio::SimpleAction::new("end-session", None);
         end.connect_activate(move |_, _| {
             if w.leaving.replace(true) {
+                w.end_beside();
                 w.window.destroy();
                 return;
             }
@@ -2359,6 +2371,7 @@ impl Window {
             glib::spawn_future_local(async move {
                 let limit = std::time::Duration::from_secs(5);
                 let _ = glib::future_with_timeout(limit, w.save_everything()).await;
+                w.end_beside();
                 w.window.destroy();
             });
         });
@@ -2700,7 +2713,12 @@ impl Window {
         });
     }
 
-    fn open_tab(&self, content: &impl IsA<gtk::Widget>, title: &str, icon: &str) -> adw::TabPage {
+    fn open_tab(
+        self: &Rc<Self>,
+        content: &impl IsA<gtk::Widget>,
+        title: &str,
+        icon: &str,
+    ) -> adw::TabPage {
         let page = self.tabs.append(content);
         page.set_title(title);
         page.set_tooltip(&glib::markup_escape_text(title));
@@ -2712,12 +2730,21 @@ impl Window {
 
     /// A tab that gets content is always seen: the calendar makes way for the
     /// view it replaced, and on the board the reading pane opens.
-    fn reveal_reader(&self) {
+    fn reveal_reader(self: &Rc<Self>) {
         if self.on_calendar() {
             self.leave_full_calendar();
         }
         self.inner.set_show_content(true);
         self.board.show_reader(true);
+    }
+
+    /// Show the main window as something is asked for, in a window beside it,
+    /// that opens here: it may be behind that one, or hidden. Not once it has
+    /// loaded: the user may have gone elsewhere, or closed it.
+    pub fn come_forward(&self) {
+        if !self.window.is_visible() || self.beside.front().is_some() {
+            self.window.present();
+        }
     }
 
     /// One post as a card: who wrote it and when, its title, and its text,

@@ -5,7 +5,7 @@
 use super::when::{When, local_of, on_day, unix_of};
 use super::{Target, Window, ask, forms, repeat, str_of};
 use adw::prelude::*;
-use chrono::{DateTime, Duration, NaiveDate, NaiveDateTime, NaiveTime};
+use chrono::{DateTime, Duration, NaiveDate, NaiveDateTime, NaiveTime, Timelike};
 use gtk::glib;
 use serde_json::{Value, json};
 use std::cell::{Cell, RefCell};
@@ -117,7 +117,10 @@ impl Fields {
             // The hours it gets if it stops being all-day.
             (on_day(utc_day(start), 0, 9), on_day(last, 0, 10))
         } else {
-            (local_of(start), local_of(end))
+            // The form has no seconds: with them, a time left alone would
+            // look changed.
+            let minute = |at: NaiveDateTime| at.with_second(0).unwrap_or(at);
+            (minute(local_of(start)), minute(local_of(end)))
         };
         Fields {
             title: str_of(item, "title"),
@@ -471,7 +474,13 @@ impl Form {
                 .to_string(),
             );
         }
-        for value in [&self.chosen.borrow().0, picked] {
+        // As picked before, unless the start has left its days since.
+        let (chosen, from) = self.chosen.borrow().clone();
+        let fits = repeat::align(&chosen, from, self.first_day()) == chosen;
+        for value in [fits.then_some(chosen.as_str()), Some(picked)]
+            .into_iter()
+            .flatten()
+        {
             if !values.iter().any(|known| known == value)
                 && let Some(rule) = repeat::parse(value)
             {
@@ -494,7 +503,9 @@ impl Form {
     }
 
     fn customize_repeat(self: &Rc<Self>) {
-        let before = self.chosen.borrow().0.clone();
+        // Moved along with the start, as the row shows it.
+        let (chosen, from) = self.chosen.borrow().clone();
+        let before = repeat::align(&chosen, from, self.first_day());
         self.offer_repeats(&before);
         let Some(dialog) = self.dialog.upgrade() else {
             return;

@@ -132,6 +132,10 @@ pub struct Board {
     /// it.
     pub listed: RefCell<BTreeMap<String, Vec<Value>>>,
     pub unreads: RefCell<BTreeMap<String, u64>>,
+    /// The boards or accounts changed while no board was shown.
+    pub stale: Cell<bool>,
+    /// How many times they were counted, for a count to know it is the last.
+    pub counts: Cell<u64>,
     /// The card being dragged and the column it is from, and whether the
     /// columns wait for it to land before they are drawn again.
     carried: RefCell<Option<(Rc<Column>, Card)>>,
@@ -395,6 +399,8 @@ impl Board {
             minimized: RefCell::default(),
             listed: RefCell::default(),
             unreads: RefCell::default(),
+            stale: Cell::new(false),
+            counts: Cell::new(0),
             carried: RefCell::default(),
             redraw: Cell::new(false),
             lock_scroll: Cell::new(false),
@@ -763,6 +769,7 @@ impl Window {
         let Some(board) = self.shown_board() else {
             return;
         };
+        self.board.stale.set(false);
         self.board.shown.replace(str_of(&board, "id"));
         self.show_board_look();
         self.draw_columns(&columns(&board));

@@ -2,7 +2,7 @@
 //! own, a message's source, and .eml files, saved, opened and printed.
 
 use super::fold::Bodies;
-use super::reader::{MailThread, readable};
+use super::reader::{MailThread, Place, readable};
 use super::thread_search::ThreadSearch;
 use super::{APP_NAME, Window, ask, scrolled, str_of};
 use adw::prelude::*;
@@ -16,31 +16,74 @@ use webkit::prelude::*;
 /// How much of a source is shown: past it is an attachment's encoding.
 const SOURCE_SHOWN: usize = 1024 * 1024;
 
-/// The windows open beside the main one, each with what it says over.
+/// A window beside the main one.
+struct Other {
+    window: glib::WeakRef<adw::Window>,
+    /// What it says over.
+    toasts: adw::ToastOverlay,
+    /// The conversation it shows, if it is one's.
+    thread: String,
+}
+
+/// The windows open beside the main one.
 #[derive(Default)]
-pub struct Beside(RefCell<Vec<(glib::WeakRef<adw::Window>, adw::ToastOverlay)>>);
+pub struct Beside(RefCell<Vec<Other>>);
 
 impl Beside {
     /// The one the user is in, if it isn't the main window.
     pub fn front(&self) -> Option<(adw::Window, adw::ToastOverlay)> {
-        self.0.borrow().iter().find_map(|(window, toasts)| {
-            let window = window.upgrade().filter(|window| window.is_active())?;
-            Some((window, toasts.clone()))
+        self.0.borrow().iter().find_map(|other| {
+            let window = other.window.upgrade().filter(|window| window.is_active())?;
+            Some((window, other.toasts.clone()))
         })
     }
 
     /// The one showing `widget`.
     fn around(&self, widget: &gtk::Widget) -> Option<adw::Window> {
-        self.0
-            .borrow()
-            .iter()
-            .find_map(|(window, _)| window.upgrade().filter(|window| widget.is_ancestor(window)))
+        self.0.borrow().iter().find_map(|other| {
+            let window = other.window.upgrade();
+            window.filter(|window| widget.is_ancestor(window))
+        })
     }
 
-    fn close_all(&self) {
-        let open: Vec<_> = self.0.take();
-        for window in open.iter().filter_map(|(window, _)| window.upgrade()) {
+    /// Close those showing a conversation that `gone` says is no more.
+    pub fn close_gone(&self, gone: impl Fn(&str) -> bool) {
+        let closing: Vec<adw::Window> = {
+            let open = self.0.borrow();
+            open.iter()
+                .filter(|other| !other.thread.is_empty() && gone(&other.thread))
+                .filter_map(|other| other.window.upgrade())
+                .collect()
+        };
+        for window in closing {
+            // With a dialog open, closing would only close that.
+            while let Some(dialog) = window.visible_dialog() {
+                dialog.force_close();
+                if window.visible_dialog().as_ref() == Some(&dialog) {
+                    break;
+                }
+            }
             window.close();
+        }
+    }
+
+    /// Whether anything can be done in them.
+    pub fn set_sensitive(&self, sensitive: bool) {
+        let open: Vec<adw::Window> = {
+            let open = self.0.borrow();
+            open.iter()
+                .filter_map(|other| other.window.upgrade())
+                .collect()
+        };
+        for content in open.iter().filter_map(|window| window.content()) {
+            content.set_sensitive(sensitive);
+        }
+    }
+
+    fn destroy_all(&self) {
+        let open: Vec<_> = self.0.take();
+        for window in open.iter().filter_map(|other| other.window.upgrade()) {
+            window.destroy();
         }
     }
 }
@@ -109,11 +152,12 @@ fn print_page(message: &Value) -> String {
 
 impl Window {
     /// A window beside the main one, over which the app says things while it
-    /// is in front.
+    /// is in front. `thread` is the conversation it shows, or empty.
     fn beside_window(
         self: &Rc<Self>,
         title: &str,
         size: (i32, i32),
+        thread: &str,
     ) -> (adw::Window, adw::ToolbarView) {
         let view = adw::ToolbarView::new();
         let toasts = adw::ToastOverlay::new();
@@ -133,14 +177,20 @@ impl Window {
         ));
         window.add_controller(keys);
         let mut open = self.beside.0.borrow_mut();
-        open.retain(|(window, _)| window.upgrade().is_some());
-        open.push((window.downgrade(), toasts));
+        open.retain(|other| other.window.upgrade().is_some());
+        open.push(Other {
+            window: window.downgrade(),
+            toasts,
+            thread: thread.to_string(),
+        });
         (window, view)
     }
 
-    /// Close the windows beside the main one as it goes.
-    pub fn close_beside(&self) {
-        self.beside.close_all();
+    /// Take the windows beside the main one away as it goes, asking nothing:
+    /// the app goes on for as long as one is open, and closing one with a
+    /// dialog open only closes the dialog.
+    pub fn end_beside(&self) {
+        self.beside.destroy_all();
     }
 
     /// Close the window of its own that `widget` is in. Whether there was one.
@@ -154,9 +204,29 @@ impl Window {
         }
     }
 
+    /// Bring forward the window of its own that `widget` is in. Whether there
+    /// was one.
+    pub fn show_beside_with(&self, widget: &gtk::Widget) -> bool {
+        let around = self.beside.around(widget);
+        match around.filter(|window| window.is_visible()) {
+            Some(window) => {
+                window.present();
+                true
+            }
+            None => false,
+        }
+    }
+
     // feature: mail.thread-window
-    /// Show a conversation in a window of its own.
-    pub fn open_in_window(self: &Rc<Self>, ids: &MailThread, subject: &str, starred: bool) {
+    /// Show a conversation in a window of its own. `place` is where it was
+    /// opened from: its messages may each be in another folder.
+    pub fn open_in_window(
+        self: &Rc<Self>,
+        ids: &MailThread,
+        subject: &str,
+        starred: bool,
+        place: Place,
+    ) {
         let (w, ids, subject) = (self.clone(), ids.clone(), subject.to_string());
         glib::spawn_future_local(async move {
             let thread_id = ids.thread_id();
@@ -167,17 +237,19 @@ impl Window {
                 Ok(read) => read["messages"].as_array().cloned().unwrap_or_default(),
                 Err(err) => return w.say(&err),
             };
-            let (window, view) = w.beside_window(titled(&subject), (820, 720));
-            let page = w.conversation_page(&ids, &subject, &messages, starred);
+            let (window, view) = w.beside_window(titled(&subject), (820, 720), &thread_id);
+            let page = w.conversation_page(&ids, &subject, &messages, starred, place);
             view.add_top_bar(&adw::HeaderBar::new());
             view.set_content(Some(&page));
             let (weak, page) = (Rc::downgrade(&w), page.downgrade());
-            window.connect_close_request(move |_| {
-                // A reply begun here is kept as a draft.
-                if let (Some(w), Some(page)) = (weak.upgrade(), page.upgrade()) {
-                    w.leave_writing(page.upcast_ref());
+            window.connect_close_request(move |window| {
+                // A reply begun here is kept as a draft first.
+                match (weak.upgrade(), page.upgrade()) {
+                    (Some(w), Some(page)) if !w.may_close_beside(window, page.upcast_ref()) => {
+                        glib::Propagation::Stop
+                    }
+                    _ => glib::Propagation::Proceed,
                 }
-                glib::Propagation::Proceed
             });
             window.present();
         });
@@ -224,7 +296,7 @@ impl Window {
                 Err(err) => return w.say(&format!("Couldn't read the source: {err}")),
             };
             let subject = str_of(&message, "subject");
-            let (window, view) = w.beside_window(titled(&subject), (820, 720));
+            let (window, view) = w.beside_window(titled(&subject), (820, 720), "");
             let cut = raw.len() > SOURCE_SHOWN;
             let text = String::from_utf8_lossy(&raw[..raw.len().min(SOURCE_SHOWN)]);
             // GTK ends text at a zero byte.
@@ -356,16 +428,19 @@ impl Window {
                 }
             });
             let held = RefCell::new(Some((kept, printing.clone())));
-            let done = move || {
+            let done = Rc::new(move || {
                 // After the signal: it is still running in the operation.
                 let held = held.take();
                 glib::idle_add_local_once(move || drop(held));
-            };
+            });
             printing.connect_finished({
-                let done = Rc::new(done);
+                let done = done.clone();
                 move |_| done()
             });
-            printing.run_dialog(Some(&over));
+            // Canceled, nothing is printed, so nothing finishes.
+            if printing.run_dialog(Some(&over)) == webkit::PrintOperationResponse::Cancel {
+                done();
+            }
         });
         web.load_html(&print_page(message), Some(super::reader::MAIL_BASE));
     }
@@ -411,7 +486,7 @@ impl Window {
                 }
             };
             let subject = str_of(&message, "subject");
-            let (window, view) = w.beside_window(titled(&subject), (820, 720));
+            let (window, view) = w.beside_window(titled(&subject), (820, 720), "");
             let column = gtk::Box::new(gtk::Orientation::Vertical, 14);
             let title = super::label(titled(&subject), &["title-3"]);
             title.set_wrap(true);

@@ -98,6 +98,9 @@ pub fn short_names() -> gtk::SignalListItemFactory {
     factory
 }
 
+/// A note typed and not saved yet.
+type Typed = Rc<RefCell<Option<String>>>;
+
 /// A field for a note of several lines.
 fn note_field(text: &str) -> (gtk::TextView, gtk::ScrolledWindow) {
     let field = gtk::TextView::builder()
@@ -313,7 +316,10 @@ impl Window {
             .content_height(620)
             .child(&view)
             .build();
-        let shown: Rc<RefCell<Vec<adw::PreferencesGroup>>> = Rc::default();
+        // Held by the page alone: their buttons hold what fills it.
+        let shown: Rc<RefCell<Vec<glib::WeakRef<adw::PreferencesGroup>>>> = Rc::default();
+        // A private note typed and not saved, for when the card is redrawn.
+        let typed: Typed = Rc::default();
         let again: Rc<RefCell<Option<Then>>> = Rc::default();
         let fill: Rc<dyn Fn()> = {
             let (w, page, dialog) = (Rc::downgrade(self), page.downgrade(), dialog.downgrade());
@@ -331,21 +337,22 @@ impl Window {
                 let Some(again) = again.borrow().clone() else {
                     return;
                 };
-                let (address, name, shown) = (address.clone(), name.clone(), shown.clone());
+                let (address, name) = (address.clone(), name.clone());
+                let (shown, typed) = (shown.clone(), typed.clone());
                 glib::spawn_future_local(async move {
-                    let groups = w.card_groups(&address, &name, &dialog, again).await;
+                    let groups = w.card_groups(&address, &name, &dialog, &typed, again).await;
                     // What had the focus may be about to go. Kept in the
                     // dialog, so that Escape still closes it.
                     if let Some(view) = dialog.child() {
                         view.grab_focus();
                     }
-                    for old in shown.take() {
+                    for old in shown.take().iter().filter_map(glib::WeakRef::upgrade) {
                         page.remove(&old);
                     }
                     for group in &groups {
                         page.add(group);
                     }
-                    shown.replace(groups);
+                    shown.replace(groups.iter().map(|group| group.downgrade()).collect());
                 });
             })
         };
@@ -362,6 +369,7 @@ impl Window {
         address: &str,
         name: &str,
         dialog: &adw::Dialog,
+        typed: &Typed,
         again: Rc<dyn Fn()>,
     ) -> Vec<adw::PreferencesGroup> {
         let cards = self
@@ -469,7 +477,7 @@ impl Window {
         match note {
             Ok(note) => {
                 let note = str_of(&note["prefs"], &key);
-                groups.push(self.private_note(&key, &note, cards.first(), again));
+                groups.push(self.private_note(&key, &note, cards.first(), typed, again));
             }
             // Shown empty, saving would replace one unseen.
             Err(err) => self.say(&format!("Couldn't read the note: {err}")),
@@ -544,18 +552,19 @@ impl Window {
         group
     }
 
-    /// The note kept only on this computer. It can move to the contact in an
+    /// The note kept beside the address books. It can move to the contact in an
     /// address book, where whoever shares the book sees it.
     fn private_note(
         self: &Rc<Self>,
         key: &str,
         note: &str,
         card: Option<&Value>,
+        typed: &Typed,
         again: Rc<dyn Fn()>,
     ) -> adw::PreferencesGroup {
         let group = adw::PreferencesGroup::builder()
             .title("Private Note")
-            .description("Kept on this computer")
+            .description("Not in any address book. Synced with App Settings, if you use sync.")
             .build();
         let (field, scroll) = note_field(note);
         let save = gtk::Button::builder()
@@ -569,11 +578,14 @@ impl Window {
             .margin_top(6)
             .build();
         let before = Rc::new(RefCell::new(note.trim().to_string()));
-        let (saving, old) = (save.downgrade(), before.clone());
+        let (saving, old, unsaved) = (save.downgrade(), before.clone(), typed.clone());
         field.buffer().connect_changed(move |buffer| {
+            let text = text_of(buffer);
+            let changed = text != *old.borrow();
             if let Some(save) = saving.upgrade() {
-                save.set_sensitive(text_of(buffer) != *old.borrow());
+                save.set_sensitive(changed);
             }
+            unsaved.replace(changed.then_some(text));
         });
         if let Some(card) = card.filter(|_| !note.trim().is_empty()) {
             let move_it = gtk::Button::builder()
@@ -618,13 +630,21 @@ impl Window {
         group.add(&all);
         forms::submit_on_shortcut(&all, &save);
         let (w, key, buffer) = (self.clone(), key.to_string(), field.buffer());
+        let left = typed.borrow().clone();
+        if let Some(left) = left {
+            buffer.set_text(&left);
+        }
+        let typed = typed.clone();
         save.connect_clicked(move |save| {
             let (w, key, text) = (w.clone(), key.clone(), text_of(&buffer));
+            let typed = typed.clone();
             let (save, before, again) = (save.clone(), before.clone(), again.clone());
             save.set_sensitive(false);
             glib::spawn_future_local(async move {
                 match w.set_note(&key, &text).await {
                     Ok(()) => {
+                        // Unless more was typed as it was saved.
+                        typed.borrow_mut().take_if(|typed| *typed == text);
                         before.replace(text);
                         again();
                     }

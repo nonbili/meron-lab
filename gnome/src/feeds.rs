@@ -188,6 +188,8 @@ impl Window {
                     name: str_of(account, "display_name"),
                     feeds: true,
                 });
+                // The folder open was another account's.
+                w.folder.replace(super::Shown::Role(&super::FOLDERS[0]));
                 w.account_folders.replace(None);
                 w.show_board(false);
                 w.clone().load_accounts();

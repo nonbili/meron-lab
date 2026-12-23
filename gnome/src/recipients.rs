@@ -18,7 +18,9 @@ fn token_at(text: &str, cursor: usize) -> (usize, usize) {
     for (at, char) in text.chars().enumerate() {
         match char {
             '"' => quoted = !quoted,
-            ',' | ';' if !quoted => {
+            // Pasted lists may have one to a line.
+            ',' | ';' | '\t' | '\r' | '\n' if !quoted || char.is_whitespace() => {
+                quoted = false;
                 if at >= cursor {
                     end = at;
                     break;
@@ -52,9 +54,13 @@ fn complete(text: &str, cursor: usize, recipient: &str) -> (String, usize) {
     let (start, end) = token_at(text, cursor);
     let before: String = text.chars().take(start).collect();
     let after: String = text.chars().skip(end).collect();
-    let after = after.trim_start_matches([',', ';', ' ']);
+    let after = after.trim_start_matches([',', ';', ' ', '\t', '\r', '\n']);
     let mut done = before.trim_end().to_string();
     if !done.is_empty() {
+        // A line break or a tab stood between them.
+        if !done.ends_with([',', ';']) {
+            done.push(',');
+        }
         done.push(' ');
     }
     done.push_str(recipient);
@@ -62,6 +68,22 @@ fn complete(text: &str, cursor: usize, recipient: &str) -> (String, usize) {
     let at = done.chars().count();
     done.push_str(after);
     (done, at)
+}
+
+/// The people to offer for `query`. None once someone among them is typed out:
+/// another whose address only contains theirs would take their place.
+fn offered(people: Vec<Value>, query: &str) -> Vec<Value> {
+    let typed_out = |person: &Value| {
+        let (name, addr) = (str_of(person, "name"), str_of(person, "addr"));
+        addr.eq_ignore_ascii_case(query) || as_recipient(&name, &addr) == query
+    };
+    if people.iter().any(typed_out) {
+        return Vec::new();
+    }
+    people
+        .into_iter()
+        .filter(|person| !str_of(person, "addr").is_empty())
+        .collect()
 }
 
 impl Window {
@@ -115,6 +137,9 @@ impl Window {
         list.connect_row_activated(move |_, row| taking(row.index() as usize));
 
         let round = Rc::new(Cell::new(0u32));
+        // The round the list was filled in.
+        let listed = Rc::new(Cell::new(0u32));
+        let (latest, listing) = (round.clone(), listed.clone());
         let (w, shown, rows) = (Rc::downgrade(self), popover.downgrade(), list.downgrade());
         let filled = found.clone();
         let account = Rc::new(account);
@@ -126,7 +151,7 @@ impl Window {
             if quiet.get() {
                 return;
             }
-            let (this, rounds) = (round.get(), round.clone());
+            let (this, rounds, listing) = (round.get(), round.clone(), listing.clone());
             let (w, rows, filled) = (w.clone(), rows.clone(), filled.clone());
             let (entry, account) = (entry.downgrade(), account.clone());
             glib::spawn_future_local(async move {
@@ -157,16 +182,8 @@ impl Window {
                 let Some(rows) = rows.upgrade().filter(|_| rounds.get() == this) else {
                     return;
                 };
-                // One who is typed out already needs no suggesting.
-                let people: Vec<Value> = people
-                    .into_iter()
-                    .filter(|person| {
-                        let (name, addr) = (str_of(person, "name"), str_of(person, "addr"));
-                        !addr.is_empty()
-                            && !addr.eq_ignore_ascii_case(&query)
-                            && as_recipient(&name, &addr) != query
-                    })
-                    .collect();
+                let people = offered(people, &query);
+                listing.set(this);
                 filled.replace(
                     people
                         .iter()
@@ -208,6 +225,13 @@ impl Window {
             }
             let at = rows.selected_row().map_or(0, |row| row.index());
             match key {
+                // Typed on since: these were found for other letters.
+                gdk::Key::Return | gdk::Key::KP_Enter | gdk::Key::Tab
+                    if listed.get() != latest.get() =>
+                {
+                    popover.popdown();
+                    return glib::Propagation::Proceed;
+                }
                 gdk::Key::Down | gdk::Key::Up => {
                     let next = if key == gdk::Key::Down {
                         at + 1
@@ -256,6 +280,27 @@ mod tests {
         assert_eq!(at, text.chars().count());
         let (text, _) = complete("bo, a@x.org", 2, "b@x.org");
         assert_eq!(text, "b@x.org, a@x.org");
+    }
+
+    #[test]
+    fn a_name_typed_under_a_pasted_list_leaves_it() {
+        assert_eq!(token_at("a@x.org\nbo", 10), (8, 10));
+        assert_eq!(token_at("a@x.org\tbo, c@x.org", 10), (8, 10));
+        let (text, _) = complete("a@x.org\nbo", 10, "Bob <b@x.org>");
+        assert_eq!(text, "a@x.org, Bob <b@x.org>, ");
+    }
+
+    #[test]
+    fn nobody_takes_the_place_of_one_typed_out() {
+        let people = || {
+            vec![
+                json!({ "name": "Ann", "addr": "ann@x.org" }),
+                json!({ "name": "", "addr": "mary-ann@x.org" }),
+            ]
+        };
+        assert_eq!(offered(people(), "ann").len(), 2);
+        assert!(offered(people(), "Ann@x.org").is_empty());
+        assert!(offered(people(), "Ann <ann@x.org>").is_empty());
     }
 
     #[test]

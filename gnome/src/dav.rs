@@ -205,7 +205,15 @@ impl Window {
             async move {
                 ready?;
                 let method = format!("{}.add", kind.method);
-                w.core.call(&method, params).await?;
+                let added = w.core.call(&method, params).await?;
+                if kind.method == "carddav" {
+                    // Calendars are read as one is added; contacts wait to be
+                    // asked for. The account is there even if that fails.
+                    let account = json!({ "account_id": added["account_id"] });
+                    if let Err(err) = w.core.call("carddav.sync", account).await {
+                        w.say_in_front(&format!("Couldn't read the contacts: {err}"));
+                    }
+                }
                 then();
                 Ok(())
             }
@@ -252,7 +260,14 @@ impl Window {
             };
             let method = format!("{}.addGoogle", kind.method);
             match w.connect_google(kind.google, &method, &email, &id).await {
-                Ok(Some(_)) => then(),
+                Ok(Some(answer)) => {
+                    then();
+                    // Connected, but its first sync failed.
+                    let failed = str_of(&answer, "sync_error");
+                    if !failed.is_empty() {
+                        w.say_in_front(&format!("Couldn't sync the {}: {failed}", kind.what));
+                    }
+                }
                 Ok(None) => {}
                 Err(err) => w.say_in_front(&format!(
                     "Couldn't connect the {} account: {err}",

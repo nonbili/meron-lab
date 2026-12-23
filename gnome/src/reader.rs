@@ -103,7 +103,7 @@ fn with(mut params: Value, extra: Value) -> Value {
 }
 
 impl Window {
-    pub fn open_mail(self: Rc<Self>, thread: Value, target: Target, opened: u64) {
+    pub fn open_mail(self: Rc<Self>, mut thread: Value, target: Target, opened: u64) {
         let thread_id = str_of(&thread, "thread_id");
         let subject = str_of(&thread, "subject");
         let Some(ids) = MailThread::parse(&thread_id) else {
@@ -116,8 +116,10 @@ impl Window {
             return;
         };
         glib::spawn_future_local(async move {
-            let in_drafts = str_of(&thread, "folder_role") == "drafts" && ids.account != "local";
-            if in_drafts {
+            let in_drafts = |thread: &Value| {
+                str_of(thread, "folder_role") == "drafts" && ids.account != "local"
+            };
+            if in_drafts(&thread) {
                 // One being saved right now is read once it is in.
                 self.saves_settled().await;
             }
@@ -132,9 +134,10 @@ impl Window {
             if !self.still_wanted(&thread_id, target, opened) {
                 return;
             }
+            fill_in(&mut thread, &ids.folder, &messages);
             // A draft of a new message opens in the editor, as in Meron; one
             // answering a conversation is shown in it, to edit from there.
-            if in_drafts
+            if in_drafts(&thread)
                 && messages.iter().all(is_draft)
                 && let Some(draft) = messages
                     .last()
@@ -169,9 +172,8 @@ impl Window {
         subject: &str,
         messages: &[Value],
         starred: bool,
+        place: Place,
     ) -> gtk::Box {
-        let first = messages.first().cloned().unwrap_or_default();
-        let place = Place::of(&first, ids);
         self.clone()
             .conversation(ids, &ids.thread_id(), subject, messages, starred, place)
     }
@@ -579,7 +581,7 @@ impl Window {
             &format!("{count} · {}", people.join(", ")),
             &["caption", "dim-label"],
         ));
-        let tags = self.tag_line(crate::mail_actions::tags_on(messages));
+        let tags = self.tag_line(&ids.account, crate::mail_actions::tags_on(messages));
         names.append(&tags.shown);
 
         let actions = gtk::Box::new(gtk::Orientation::Horizontal, 2);
@@ -603,6 +605,8 @@ impl Window {
         );
         let (w, params) = (self.clone(), ids.params());
         delete.connect_clicked(move |button| {
+            // The window it is in, which may be one of its own.
+            let over = button.clone();
             if !place.delete_is_final {
                 w.clone().remove_thread(
                     button,
@@ -631,7 +635,7 @@ impl Window {
                     );
                 }
             });
-            ask.present(Some(&w.window));
+            ask.present(Some(&over));
         });
         actions.append(&delete);
         actions.append(&self.move_button(ids));
@@ -834,7 +838,7 @@ impl Window {
             "window-new-symbolic",
             (
                 "Open in New Window",
-                Rc::new(move || opening(&|w, ids| w.open_in_window(ids, &name, starred))),
+                Rc::new(move || opening(&|w, ids| w.open_in_window(ids, &name, starred, place))),
             ),
         ));
         let all = messages.to_vec();
@@ -1022,7 +1026,7 @@ impl Window {
         };
         *slot.borrow_mut() = new_keeper();
         let changed = can_send.clone();
-        lock.connect_changed(changed);
+        lock.connect_changed(move |_| changed());
         let adding = attachments.downgrade();
         self.look_after(Writing {
             place: card.clone().upcast::<gtk::Widget>().downgrade(),
@@ -1050,6 +1054,7 @@ impl Window {
             // Taken out of the box only once the editor has them, with the
             // draft kept of them.
             let keeper = moving_slot.borrow().clone();
+            w.come_forward();
             let opened = w.compose_from(
                 Draft {
                     body,
@@ -1412,6 +1417,7 @@ impl Window {
     /// Edit a draft shown in its conversation, read again first: it may have
     /// changed, or gone, since it was drawn.
     fn edit_shown_draft(self: Rc<Self>, ids: &MailThread, thread_id: &str, id: &str) {
+        self.come_forward();
         let (ids, id) = (ids.clone(), id.to_string());
         let params = with(ids.params(), json!({ "thread_id": thread_id, "limit": 50 }));
         glib::spawn_future_local(async move {
@@ -1728,9 +1734,28 @@ pub fn serve_media(core: &Arc<Core>) {
     });
 }
 
+/// What a list says of a conversation in `folder`, read from its messages
+/// for one opened by its id alone, as from an event.
+fn fill_in(thread: &mut Value, folder: &str, messages: &[Value]) {
+    if thread["folder_role"].is_null()
+        && let Some(here) = messages
+            .iter()
+            .find(|message| str_of(message, "folder_id") == folder)
+    {
+        thread["folder_role"] = here["folder_role"].clone();
+    }
+    if thread["starred"].is_null() {
+        thread["starred"] = json!(messages.iter().any(|message| message["starred"] == true));
+    }
+    if thread["unread_count"].is_null() {
+        let unread = messages.iter().filter(|message| message["unread"] == true);
+        thread["unread_count"] = json!(unread.count());
+    }
+}
+
 /// Where a conversation sits, which decides what archiving and deleting do.
 #[derive(Clone, Copy)]
-struct Place {
+pub struct Place {
     /// Not for mail that's already archived, nor for local folders, which
     /// have no Archive.
     archivable: bool,
@@ -2167,6 +2192,24 @@ const QUOTE_FOLD_SCRIPT: &str = "
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_conversation_opened_by_its_id_is_where_its_folder_is() {
+        let messages = [
+            json!({ "folder_id": "INBOX", "folder_role": "inbox", "unread": false }),
+            json!({ "folder_id": "Trash", "folder_role": "trash", "unread": true, "starred": true }),
+        ];
+        let mut thread = json!({ "thread_id": "a#Trash#7" });
+        fill_in(&mut thread, "Trash", &messages);
+        assert_eq!(thread["folder_role"], "trash");
+        assert_eq!(thread["starred"], true);
+        assert_eq!(thread["unread_count"], 1);
+        // What a list said stands.
+        let mut listed = json!({ "folder_role": "inbox", "starred": false, "unread_count": 0 });
+        let same = listed.clone();
+        fill_in(&mut listed, "Trash", &messages);
+        assert_eq!(listed, same);
+    }
 
     #[test]
     fn thread_ids_are_read_and_written_back() {

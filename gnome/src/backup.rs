@@ -101,9 +101,16 @@ impl Window {
             }
         });
         let ready = {
-            let (with, first, again) = (with.clone(), first.clone(), again.clone());
+            // The rows run this themselves: held here, they and the
+            // passphrase typed would outlive the form.
+            let (with, first, again) = (with.downgrade(), first.downgrade(), again.downgrade());
             let done = done.downgrade();
             move || {
+                let (Some(with), Some(first), Some(again)) =
+                    (with.upgrade(), first.upgrade(), again.upgrade())
+                else {
+                    return;
+                };
                 // Passwords never go into a file anyone can read.
                 let needed = with.is_active() && first.text().is_empty();
                 if let Some(done) = done.upgrade() {
@@ -129,7 +136,7 @@ impl Window {
     fn restore(self: &Rc<Self>, _over: &gtk::Widget) {
         let w = self.clone();
         glib::spawn_future_local(async move {
-            let picked = ask::open_file(&w.window, "Open Backup", "Meron Backups", &["*.json"]);
+            let picked = ask::open_file(&w.window, "Open Backup", "Meron Backups", &["json"]);
             let Some(path) = picked.await else { return };
             let text = match ask::read_text(&path).await {
                 Ok(text) => text,

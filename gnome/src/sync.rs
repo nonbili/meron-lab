@@ -43,7 +43,7 @@ const CATEGORIES: [Category; 12] = [
     Category {
         key: "settings",
         title: "App Settings",
-        hint: "General preferences, boards and pinned contacts",
+        hint: "General preferences, boards, pinned contacts and private notes",
     },
     Category {
         key: "appearance",
@@ -405,15 +405,23 @@ impl Window {
     /// Ask how to remove an account other devices have too.
     pub async fn ask_removal(&self, over: &adw::PreferencesDialog, account: &Value) -> Removal {
         let call = |method: &'static str| self.core.call(method, json!({}));
-        let Ok(status) = call("sync.status").await else {
-            return Removal::Here;
+        let status = match call("sync.status").await {
+            Ok(status) => status,
+            Err(err) => {
+                self.say_in_front(&format!("Couldn't check whether it is synced: {err}"));
+                return Removal::Canceled;
+            }
         };
         if status["enabled"] != true {
             return Removal::Here;
         }
-        let choices = match call("sync.get_choices").await {
+        // Unread, they are taken for what sync starts with, all accounts: the
+        // removal still goes to the other devices once sync works again.
+        let read = call("sync.get_choices").await;
+        let known = read.is_ok();
+        let choices = match read {
             Ok(answer) => answer["choices"].clone(),
-            Err(_) => return Removal::Here,
+            Err(_) => json!({ "mail_accounts": true, "rss": true, "scope": { "all": true } }),
         };
         if !is_shared(account, &status, &choices) {
             return Removal::Here;
@@ -433,7 +441,9 @@ impl Window {
             1 => "It is synced: removing it takes it from your other device too.".to_string(),
             many => format!("It is synced: removing it takes it from {many} other devices too."),
         };
-        if choices["scope"]["all"] == true {
+        if !known {
+            body.push_str("\n\nTo remove it only here, get sync working again first.");
+        } else if choices["scope"]["all"] == true {
             body.push_str(
                 "\n\nRemoved only here, sync goes on with the accounts you have now: new ones \
                  have to be switched on.",
@@ -441,12 +451,13 @@ impl Window {
         }
         let title = format!("Remove {}?", str_of(account, "display_name"));
         let ask = adw::AlertDialog::new(Some(&title), Some(&body));
-        ask.add_responses(&[
-            ("cancel", "_Cancel"),
-            ("here", "Remove Only _Here"),
-            ("all", "Remove _Everywhere"),
-        ]);
-        ask.set_response_appearance("here", adw::ResponseAppearance::Destructive);
+        ask.add_response("cancel", "_Cancel");
+        // Only here takes a change to the choices.
+        if known {
+            ask.add_response("here", "Remove Only _Here");
+            ask.set_response_appearance("here", adw::ResponseAppearance::Destructive);
+        }
+        ask.add_response("all", "Remove _Everywhere");
         ask.set_response_appearance("all", adw::ResponseAppearance::Destructive);
         ask.set_close_response("cancel");
         ask.set_prefer_wide_layout(false);
@@ -1115,6 +1126,8 @@ impl Page {
 
     fn choose(self: &Rc<Self>, choices: Value) {
         // Shown at once, and what the next change starts from.
+        // One being read now is from before it.
+        self.loads.set(self.loads.get() + 1);
         self.state.borrow_mut().choices = choices.clone();
         self.draw();
         self.run("sync.set_choices", json!({ "choices": choices }));
