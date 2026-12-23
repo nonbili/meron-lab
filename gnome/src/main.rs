@@ -28,6 +28,9 @@ mod folder_actions;
 mod folders;
 mod forms;
 mod local_folders;
+mod mail_actions;
+mod mailto;
+mod message_window;
 mod panels;
 mod readable;
 mod reader;
@@ -88,22 +91,53 @@ fn main() -> glib::ExitCode {
         unsafe { std::env::set_var("GNOTIFICATION_BACKEND", "freedesktop") };
     }
     glib::set_application_name(APP_NAME);
-    let app = adw::Application::builder().application_id(APP_ID).build();
+    let app = adw::Application::builder()
+        .application_id(APP_ID)
+        .flags(gio::ApplicationFlags::HANDLES_OPEN)
+        .build();
     app.connect_startup(|_| style::load());
-    app.connect_activate(|app| {
-        // Started again: the open window comes forward instead of a second one.
-        if let Some(window) = app.active_window() {
-            window.present();
-            return;
+    // The app's one window, and what it was asked to open before it could.
+    let main: Rc<RefCell<std::rc::Weak<Window>>> = Rc::default();
+    let start = {
+        let main = main.clone();
+        move |app: &adw::Application| -> Option<Rc<Window>> {
+            // Started again: the open window comes forward instead of a
+            // second one.
+            if let Some(w) = main.borrow().upgrade() {
+                w.window.present();
+                return Some(w);
+            }
+            let profile = Profile::named(&std::env::var("MERON_PROFILE").unwrap_or(PROFILE.into()));
+            match Core::start(profile) {
+                Ok(core) => {
+                    let w = Window::build(app, core);
+                    main.replace(Rc::downgrade(&w));
+                    Some(w)
+                }
+                Err(err) => {
+                    eprintln!("meron-gnome: cannot start meron-core: {err}");
+                    None
+                }
+            }
         }
-        let profile = Profile::named(&std::env::var("MERON_PROFILE").unwrap_or(PROFILE.into()));
-        match Core::start(profile) {
-            Ok(core) => Window::build(app, core),
-            Err(err) => eprintln!("meron-gnome: cannot start meron-core: {err}"),
+    };
+    let opening = start.clone();
+    app.connect_activate(move |app| {
+        start(app);
+    });
+    // An .eml file, or a mailto: address, given to the app.
+    app.connect_open(move |app, files, _| {
+        let Some(w) = opening(app) else { return };
+        for file in files {
+            w.open_given(file);
         }
     });
     app.run()
 }
+
+/// A line of the folder switcher: how deep it is, its name, icon and unread
+/// count, what it shows (none for a heading), and its path.
+type FolderLine = (usize, String, &'static str, u64, Option<Shown>, String);
 
 /// Which threads the middle pane shows.
 #[derive(Clone, PartialEq)]
@@ -119,6 +153,10 @@ enum Mailbox {
 
 struct Window {
     core: Arc<Core>,
+    /// The windows open beside this one.
+    beside: message_window::Beside,
+    /// "All Folders" among the search's options.
+    search_everywhere: gtk::ToggleButton,
     window: adw::ApplicationWindow,
     toasts: adw::ToastOverlay,
     accounts: RefCell<Vec<Value>>,
@@ -260,13 +298,19 @@ const FOLDERS: [Folder; 6] = [
 #[derive(Clone, PartialEq)]
 enum Shown {
     Role(&'static Folder),
-    Own { name: String, leaf: String },
+    /// Starred conversations and posts, from every folder.
+    Starred,
+    Own {
+        name: String,
+        leaf: String,
+    },
 }
 
 impl Shown {
     fn label(&self) -> &str {
         match self {
             Shown::Role(folder) => folder.label,
+            Shown::Starred => "Starred",
             Shown::Own { leaf, .. } => leaf,
         }
     }
@@ -274,6 +318,7 @@ impl Shown {
     fn icon(&self) -> &'static str {
         match self {
             Shown::Role(folder) => folder.icon,
+            Shown::Starred => "starred-symbolic",
             Shown::Own { .. } => "folder-symbolic",
         }
     }
@@ -314,7 +359,7 @@ enum Target {
 }
 
 impl Window {
-    fn build(app: &adw::Application, core: Arc<Core>) {
+    fn build(app: &adw::Application, core: Arc<Core>) -> Rc<Window> {
         // Left: a slim strip of icons, as in Meron. Compose on top, then one
         // icon per mailbox (names in tooltips), the calendar at the bottom.
         let compose = gtk::Button::from_icon_name("document-edit-symbolic");
@@ -665,6 +710,8 @@ impl Window {
             core,
             window: window.clone(),
             toasts,
+            beside: Default::default(),
+            search_everywhere: gtk::ToggleButton::with_label("All Folders"),
             accounts: RefCell::default(),
             threads: RefCell::default(),
             app_signature: RefCell::default(),
@@ -720,6 +767,10 @@ impl Window {
         let w = Rc::downgrade(&this);
         window.connect_close_request(move |_| match w.upgrade() {
             Some(w) if !w.may_quit() => glib::Propagation::Stop,
+            Some(w) => {
+                w.close_beside();
+                glib::Propagation::Proceed
+            }
             _ => glib::Propagation::Proceed,
         });
         this.wire_board();
@@ -995,6 +1046,7 @@ impl Window {
         this.render_mailboxes(&Value::Null);
         window.present();
         this.clone().load_accounts();
+        this
     }
 
     fn load_accounts(self: Rc<Self>) {
@@ -1176,7 +1228,7 @@ impl Window {
             .xalign(0.0)
             .build();
         let folder = gtk::ToggleButton::with_label("Current Folder");
-        let all = gtk::ToggleButton::with_label("All Folders");
+        let all = self.search_everywhere.clone();
         all.set_group(Some(&folder));
         folder.set_active(true);
         let choice = gtk::Box::new(gtk::Orientation::Horizontal, 0);
@@ -1204,9 +1256,14 @@ impl Window {
         // comes back to it: feeds have their inbox, and folders of their own.
         let shown = match self.folder.borrow().clone() {
             Shown::Role(_) if feeds => Shown::Role(&FOLDERS[0]),
+            // Local folders' own store has no such list.
+            Shown::Starred if matches!(&mailbox, Mailbox::Account { id, .. } if id == "local") => {
+                Shown::Role(&FOLDERS[0])
+            }
             shown => shown,
         };
         let (title, account) = match &mailbox {
+            Mailbox::Unified if shown == Shown::Starred => (shown.label().to_string(), None),
             Mailbox::Unified => (format!("Unified {}", shown.label().to_lowercase()), None),
             Mailbox::Account {
                 id,
@@ -1250,11 +1307,12 @@ impl Window {
             // An account's folder is read from the account itself, the unified
             // view from every account's at once.
             let result = match account.as_ref() {
+                _ if shown == Shown::Starred => self.starred(&query).await,
                 Some(id) => self.clone().load_account(id, &shown, load, params).await,
                 None => {
                     let role = match &shown {
                         Shown::Role(folder) => folder.role,
-                        Shown::Own { .. } => FOLDERS[0].role,
+                        _ => FOLDERS[0].role,
                     };
                     let params = with_param(params, "folder_role", json!(role));
                     let result = self.core.call("messages.unifiedRecent", params).await;
@@ -1375,6 +1433,11 @@ impl Window {
                 )
             } else if !query.is_empty() {
                 ("No Results".to_string(), Some("Try different words"))
+            } else if shown == Shown::Starred {
+                (
+                    "Nothing Starred".to_string(),
+                    Some("Star what you want to find again"),
+                )
             } else if feeds && shown.is_inbox() {
                 ("No Feeds".to_string(), Some("Add a feed to start reading"))
             } else if shown.is_inbox() {
@@ -1443,6 +1506,7 @@ impl Window {
         let name = match shown {
             Shown::Own { name, .. } => Some(name.clone()),
             Shown::Role(folder) => folders::for_role(&listed, folder.role),
+            Shown::Starred => None,
         };
         self.show_account_folders(account, listed);
         let Some(name) = name else {
@@ -1517,7 +1581,7 @@ impl Window {
     /// view, or the selected account's own as a tree, as in Meron. The folder
     /// shown is the selected row.
     fn render_folders(self: &Rc<Self>) {
-        let mut rows = Vec::new();
+        let mut rows: Vec<FolderLine> = Vec::new();
         self.new_folder
             .set_visible(matches!(&*self.mailbox.borrow(), Mailbox::Account { .. }));
         match &*self.mailbox.borrow() {
@@ -1532,6 +1596,7 @@ impl Window {
                         folder.label.to_string(),
                     ));
                 }
+                rows.insert(1, starred_row());
             }
             Mailbox::Account { id, .. } => {
                 let account_folders = self.account_folders.borrow();
@@ -1582,6 +1647,9 @@ impl Window {
                         path,
                     ));
                 }
+                if id != "local" {
+                    rows.insert(rows.len().min(1), starred_row());
+                }
             }
         }
         let current = self.folder.borrow().clone();
@@ -1598,16 +1666,22 @@ impl Window {
             if unread > 0 {
                 row_box.append(&label(&unread.to_string(), &["caption", "dim-label"]));
             }
-            if let Some(Shown::Own { name, .. }) = &shown {
+            if let Mailbox::Account { feeds, .. } = &*self.mailbox.borrow() {
                 let account_folders = self.account_folders.borrow();
-                let folder = account_folders
+                let listed = account_folders
+                    .as_ref()
+                    .map(|(_, listed)| listed.as_slice())
+                    .unwrap_or_default();
+                let name = match &shown {
+                    Some(Shown::Own { name, .. }) => Some(name.clone()),
+                    Some(Shown::Role(known)) => folders::for_role(listed, known.role),
+                    _ => None,
+                };
+                let folder = listed
                     .iter()
-                    .flat_map(|(_, listed)| listed)
-                    .find(|folder| str_of(folder, "name") == *name)
-                    // Only plain folders: the server's special ones stay.
-                    .filter(|folder| str_of(folder, "role") == "folder");
+                    .find(|folder| Some(str_of(folder, "name")) == name);
                 if let Some(folder) = folder {
-                    row_box.append(&self.folder_menu(folder));
+                    row_box.append(&self.folder_menu(folder, *feeds));
                 }
             }
             let row = gtk::ListBoxRow::builder()
@@ -1714,6 +1788,12 @@ impl Window {
         let subject = label(&str_of(thread, line), bold);
         subject.set_hexpand(true);
         subject_line.append(&subject);
+        for tag in mail_actions::tags_on(std::slice::from_ref(thread))
+            .iter()
+            .take(2)
+        {
+            subject_line.append(&mail_actions::tag_pill(tag));
+        }
         if unread > 0 {
             let badge = gtk::Label::new(Some(&unread.to_string()));
             badge.add_css_class("count-badge");
@@ -1975,6 +2055,7 @@ impl Window {
         self.window.add_action(&self.panel_action);
         self.wire_task_lists();
         self.action("add-feed", |w| w.add_feed());
+        self.action("open-eml", |w| w.pick_eml());
 
         let w = self.clone();
         let full = gio::SimpleAction::new("calendar-full", None);
@@ -2706,10 +2787,7 @@ fn main_menu() -> gio::Menu {
         "New Board…",
         "New boards aren't available yet",
     ));
-    add.append_item(&notice_item(
-        "Open Message File…",
-        "Opening .eml files isn't available yet",
-    ));
+    add.append(Some("Open Message File…"), Some("win.open-eml"));
     add.append(Some("Sync Mailboxes"), Some("win.sync"));
     let app = gio::Menu::new();
     app.append_item(&notice_item(
@@ -2784,6 +2862,18 @@ fn scrolled(child: &impl IsA<gtk::Widget>) -> gtk::ScrolledWindow {
         .vexpand(true)
         .child(child)
         .build()
+}
+
+/// The row for Starred in the folder switcher.
+fn starred_row() -> FolderLine {
+    (
+        0,
+        Shown::Starred.label().to_string(),
+        Shown::Starred.icon(),
+        0,
+        Some(Shown::Starred),
+        Shown::Starred.label().to_string(),
+    )
 }
 
 /// Whether a thread is a feed, or all of an account's feeds as one.

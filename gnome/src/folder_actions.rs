@@ -2,14 +2,15 @@
 //! making, renaming and deleting them from the folder switcher.
 
 use super::reader::MailThread;
-use super::{
-    FOLDER_FILTER_FROM, FOLDERS, Load, Mailbox, Shown, Window, folders, label, str_of, with_param,
-};
+use super::{FOLDER_FILTER_FROM, FOLDERS, Load, Mailbox, Shown, Window, folders, label, str_of};
 use adw::prelude::*;
 use gtk::glib;
 use serde_json::{Value, json};
 use std::cell::RefCell;
 use std::rc::Rc;
+
+/// Something done with a folder of an account.
+type OnFolder = Rc<dyn Fn(&Rc<Window>, &str, &Value)>;
 
 /// The folder's name as the user reads it, with the path it sits under.
 fn shown_name(folder: &Value) -> String {
@@ -61,13 +62,29 @@ impl Window {
             .max_content_height(420)
             .child(&list)
             .build();
+        // The accounts to pick a folder of, its own first.
+        let mut accounts: Vec<(String, String)> = self
+            .accounts
+            .borrow()
+            .iter()
+            .filter(|account| !super::is_feeds(account))
+            .map(|account| (str_of(account, "id"), str_of(account, "display_name")))
+            .collect();
+        accounts.sort_by_key(|(id, _)| *id != ids.account);
+        let names: Vec<&str> = accounts.iter().map(|(_, name)| name.as_str()).collect();
+        let account = gtk::DropDown::from_strings(&names);
+        account.set_visible(accounts.len() > 1);
+        account.set_tooltip_text(Some("Account"));
+        let copy = gtk::CheckButton::with_label("Keep It Here Too");
         let content = gtk::Box::new(gtk::Orientation::Vertical, 6);
+        content.append(&account);
         content.append(&filter);
         content.append(&scroll);
+        content.append(&copy);
         let popover = gtk::Popover::builder().child(&content).build();
         let button = gtk::MenuButton::builder()
             .icon_name("go-jump-symbolic")
-            .tooltip_text("Move to Folder")
+            .tooltip_text("Move or Copy to Folder")
             .popover(&popover)
             .build();
         button.add_css_class("flat");
@@ -97,11 +114,17 @@ impl Window {
 
         let (w, from) = (self.clone(), ids.clone());
         let (filling, filled, searching) = (list.downgrade(), rows.clone(), filter.downgrade());
-        popover.connect_show(move |_| {
+        let accounts = Rc::new(accounts);
+        let (choosing, listed) = (account.downgrade(), accounts.clone());
+        let fill = Rc::new(move || {
             let (w, from, filled) = (w.clone(), from.clone(), filled.clone());
             let (filling, searching) = (filling.clone(), searching.clone());
+            let picked = choosing
+                .upgrade()
+                .and_then(|account| listed.get(account.selected() as usize).cloned())
+                .map_or(from.account.clone(), |(id, _)| id);
             glib::spawn_future_local(async move {
-                let params = json!({ "account": from.account, "refresh": false });
+                let params = json!({ "account": picked, "refresh": true });
                 let listed = match w.core.call("folders.list", params).await {
                     Ok(listed) => listed["folders"].as_array().cloned().unwrap_or_default(),
                     Err(err) => {
@@ -117,7 +140,8 @@ impl Window {
                 for row in folders::tree(&listed) {
                     let name = row.folder.as_ref().map(|folder| str_of(folder, "name"));
                     // Where it is already is no place to move it to.
-                    let name = name.filter(|name| !same_folder(name, &from.folder));
+                    let name = name
+                        .filter(|name| picked != from.account || !same_folder(name, &from.folder));
                     let path = row.folder.as_ref().map(shown_name).unwrap_or_default();
                     let role = row
                         .folder
@@ -148,6 +172,9 @@ impl Window {
                 list.invalidate_filter();
             });
         });
+        let filling = fill.clone();
+        account.connect_selected_notify(move |_| filling());
+        popover.connect_show(move |_| fill());
         let clearing = filter.downgrade();
         popover.connect_closed(move |_| {
             if let Some(filter) = clearing.upgrade() {
@@ -167,12 +194,27 @@ impl Window {
             if let Some(popover) = closing.upgrade() {
                 popover.popdown();
             }
-            w.clone().remove_thread(
-                &from,
-                "messages.move",
-                with_param(ids.params(), "target_folder", json!(name)),
-                &format!("Moved to {path}"),
-            );
+            let target = accounts
+                .get(account.selected() as usize)
+                .map_or(ids.account.clone(), |(id, _)| id.clone());
+            let params = json!({
+                "thread_id": ids.thread_id(),
+                "target_folder_id": name,
+                "target_account_id": target,
+            });
+            if !copy.is_active() {
+                let done = format!("Moved to {path}");
+                w.clone().remove_thread(&from, "mail.move", params, &done);
+                return;
+            }
+            let w = w.clone();
+            glib::spawn_future_local(async move {
+                match w.core.call("mail.copy", params).await {
+                    Ok(_) => w.say(&format!("Copied to {path}")),
+                    Err(err) => w.say(&format!("Couldn't copy it: {err}")),
+                }
+                w.reload_quiet();
+            });
         });
         button
     }
@@ -214,41 +256,59 @@ impl Window {
         });
     }
 
-    /// Rename and Delete for one of the account's own folders, beside it in
-    /// the switcher.
-    pub fn folder_menu(self: &Rc<Self>, folder: &Value) -> gtk::MenuButton {
-        let choices = gtk::Box::new(gtk::Orientation::Vertical, 0);
-        let popover = gtk::Popover::builder()
-            .child(&choices)
-            .has_arrow(false)
-            .build();
-        let menu = gtk::MenuButton::builder()
-            .icon_name("view-more-symbolic")
-            .tooltip_text("Folder Actions")
-            .valign(gtk::Align::Center)
-            .popover(&popover)
-            .build();
-        menu.add_css_class("flat");
-        menu.add_css_class("circular");
-        for (text, delete) in [("Rename…", false), ("Delete…", true)] {
-            let item = gtk::Button::builder()
-                .child(&label(text, &[]))
-                .css_classes(["flat"])
-                .build();
-            let (w, folder) = (Rc::downgrade(self), folder.clone());
-            item.connect_clicked(move |_| {
+    /// What can be done with one of the account's folders, beside it in the
+    /// switcher.
+    pub fn folder_menu(self: &Rc<Self>, folder: &Value, feeds: bool) -> gtk::MenuButton {
+        let account = self.folder_account().unwrap_or_default();
+        let role = str_of(folder, "role");
+        let run = |run: OnFolder| -> Rc<dyn Fn()> {
+            let (w, folder, account) = (Rc::downgrade(self), folder.clone(), account.clone());
+            Rc::new(move || {
                 let Some(w) = w.upgrade() else { return };
                 // This closes the menu with it.
                 w.folder_popover.popdown();
-                if delete {
-                    w.delete_folder(&folder);
+                run(&w, &account, &folder);
+            })
+        };
+        let mut items: Vec<crate::ask::Choice> = vec![(
+            "Mark All as Read",
+            run(Rc::new(|w, account, folder| w.read_folder(account, folder))),
+        )];
+        // feature: mail.folder-notify
+        // The inbox always tells of new mail; local folders get none.
+        if role == "folder" && !feeds && account != "local" {
+            let on = folder["notify"] == true;
+            items.push((
+                if on {
+                    "Stop Notifying About New Mail"
                 } else {
-                    w.rename_folder(&folder);
-                }
-            });
-            choices.append(&item);
+                    "Notify About New Mail"
+                },
+                run(Rc::new(move |w, account, folder| {
+                    w.notify_of_folder(account, folder, !on)
+                })),
+            ));
         }
-        menu
+        if matches!(role.as_str(), "trash" | "junk") {
+            items.push((
+                "Empty…",
+                run(Rc::new(|w, account, folder| {
+                    w.empty_folder(account, folder)
+                })),
+            ));
+        }
+        // The server's special folders stay.
+        if role == "folder" {
+            items.push((
+                "Rename…",
+                run(Rc::new(|w, _, folder| w.rename_folder(folder))),
+            ));
+            items.push((
+                "Delete…",
+                run(Rc::new(|w, _, folder| w.delete_folder(folder))),
+            ));
+        }
+        crate::ask::menu("view-more-symbolic", "Folder Actions", items)
     }
 
     fn rename_folder(self: &Rc<Self>, folder: &Value) {
@@ -269,7 +329,7 @@ impl Window {
                 Ok(result) => {
                     let shown = match &*w.folder.borrow() {
                         Shown::Own { name, .. } => Some(name.clone()),
-                        Shown::Role(_) => None,
+                        _ => None,
                     };
                     // The folder on screen stays there under its new name.
                     let moved = shown

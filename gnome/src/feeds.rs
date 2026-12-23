@@ -59,7 +59,7 @@ fn feed_address(typed: &str) -> Option<String> {
 
 /// A small form over the window: its rows, and the button that sends it. The
 /// dialog closes once `send` succeeds, and says so if it fails.
-fn form<F: Future<Output = Result<(), String>> + 'static>(
+pub fn form<F: Future<Output = Result<(), String>> + 'static>(
     title: &str,
     action: &str,
     groups: &[&adw::PreferencesGroup],
@@ -217,7 +217,7 @@ impl Window {
         // Filed in the folder on screen.
         let folder = match &*self.folder.borrow() {
             super::Shown::Own { name, .. } => Some(name.clone()),
-            super::Shown::Role(_) => None,
+            _ => None,
         };
         let (w, typed) = (self.clone(), address.clone());
         let title = format!("Add Feed to {name}");

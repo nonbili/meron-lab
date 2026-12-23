@@ -185,6 +185,12 @@ impl Profile {
         self.beside_media(key, "gnome-opened")
     }
 
+    /// Where the core puts the attachments of an .eml file it reads as
+    /// `session`.
+    pub fn eml_files(&self, session: &str) -> PathBuf {
+        self.media.join("_eml").join(session)
+    }
+
     /// Where a draft's files are kept while it is edited.
     pub fn draft_files(&self, key: &str) -> PathBuf {
         self.beside_media(key, "gnome-drafts")

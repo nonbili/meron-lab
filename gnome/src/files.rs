@@ -3,7 +3,8 @@
 //! core keeps them by number and may drop them.
 
 use super::Window;
-use gtk::{gio, glib};
+use adw::prelude::*;
+use gtk::{gdk, gio, glib};
 use std::io;
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
@@ -96,6 +97,26 @@ fn prune(root: &Path, cutoff: SystemTime) {
 }
 
 impl Window {
+    // feature: mail.drag-attachment
+    /// Let `button` be dragged to another app or folder as the file it
+    /// stands for.
+    pub fn drag_attachment(self: &Rc<Self>, button: &gtk::Button, key: &str, name: &str) {
+        let drag = gtk::DragSource::builder()
+            .actions(gdk::DragAction::COPY)
+            .build();
+        let (w, key, name) = (Rc::downgrade(self), key.to_string(), name.to_string());
+        drag.connect_prepare(move |_, _, _| {
+            let w = w.upgrade()?;
+            let source = w.core.profile.media_file(&key)?;
+            // Under its own name, for this one drag.
+            let root = w.core.profile.opened_files(&key);
+            let copy = copy_out(&source, &root, &name).ok()?;
+            let files = gdk::FileList::from_array(&[gio::File::for_path(copy)]);
+            Some(gdk::ContentProvider::for_value(&files.to_value()))
+        });
+        button.add_controller(drag);
+    }
+
     // feature: mail.open-attachment
     /// Open an attachment in its app, or offer to save one of a type that
     /// isn't safe to open from mail.

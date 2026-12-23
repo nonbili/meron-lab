@@ -1,0 +1,494 @@
+//! Mail outside the main window's tabs: a conversation in a window of its
+//! own, a message's source, and .eml files, saved, opened and printed.
+
+use super::fold::Bodies;
+use super::reader::{MailThread, readable};
+use super::thread_search::ThreadSearch;
+use super::{APP_NAME, Window, ask, scrolled, str_of};
+use adw::prelude::*;
+use gtk::{gio, glib};
+use serde_json::{Value, json};
+use std::cell::RefCell;
+use std::path::{Path, PathBuf};
+use std::rc::Rc;
+use webkit::prelude::*;
+
+/// How much of a source is shown: past it is an attachment's encoding.
+const SOURCE_SHOWN: usize = 1024 * 1024;
+
+/// The windows open beside the main one, each with what it says over.
+#[derive(Default)]
+pub struct Beside(RefCell<Vec<(glib::WeakRef<adw::Window>, adw::ToastOverlay)>>);
+
+impl Beside {
+    /// The one the user is in, if it isn't the main window.
+    pub fn front(&self) -> Option<(adw::Window, adw::ToastOverlay)> {
+        self.0.borrow().iter().find_map(|(window, toasts)| {
+            let window = window.upgrade().filter(|window| window.is_active())?;
+            Some((window, toasts.clone()))
+        })
+    }
+
+    /// The one showing `widget`.
+    fn around(&self, widget: &gtk::Widget) -> Option<adw::Window> {
+        self.0
+            .borrow()
+            .iter()
+            .find_map(|(window, _)| window.upgrade().filter(|window| widget.is_ancestor(window)))
+    }
+
+    fn close_all(&self) {
+        let open: Vec<_> = self.0.take();
+        for window in open.iter().filter_map(|(window, _)| window.upgrade()) {
+            window.close();
+        }
+    }
+}
+
+/// Where a message's own text is read from: its account, folder and number.
+pub fn raw_of(message: &Value) -> Option<Value> {
+    let (account, folder) = (str_of(message, "account_id"), str_of(message, "folder_id"));
+    let uid: u32 = str_of(message, "id").rsplit('#').next()?.parse().ok()?;
+    (!account.is_empty() && !folder.is_empty())
+        .then(|| json!({ "account": account, "folder": folder, "uid": uid }))
+}
+
+/// A subject as the title of a window.
+fn titled(subject: &str) -> &str {
+    if subject.trim().is_empty() {
+        "(No Subject)"
+    } else {
+        subject
+    }
+}
+
+/// The page a message is printed as: who wrote it and when, then its own
+/// formatting, or its text.
+fn print_page(message: &Value) -> String {
+    let escaped = |text: &str| glib::markup_escape_text(text).to_string();
+    let date = super::long_date(message["date"].as_i64().unwrap_or(0));
+    let from = match (str_of(message, "from_name"), str_of(message, "from_addr")) {
+        (name, address) if name.is_empty() => address,
+        (name, address) => format!("{name} <{address}>"),
+    };
+    let mut head = format!(
+        "<h2 style=\"margin:0 0 8px\">{}</h2>",
+        escaped(titled(&str_of(message, "subject")))
+    );
+    for (name, value) in [
+        ("From", from),
+        ("To", str_of(message, "to")),
+        ("Cc", str_of(message, "cc")),
+        ("Date", date),
+    ] {
+        if !value.is_empty() {
+            head.push_str(&format!("<div><b>{name}:</b> {}</div>", escaped(&value)));
+        }
+    }
+    let head = format!(
+        "<div style=\"font:11pt sans-serif;color:#000;border-bottom:1px solid #999;\
+         padding-bottom:8px;margin-bottom:12px\">{head}</div>"
+    );
+    let html = str_of(message, "body_html");
+    if html.is_empty() {
+        let text = escaped(&str_of(message, "body"));
+        return format!(
+            "<!doctype html><meta charset=\"utf-8\"><body>{head}\
+             <div style=\"font:11pt sans-serif;white-space:pre-wrap\">{text}</div></body>"
+        );
+    }
+    // Inside its own page, so its styles and its policy still hold.
+    match html
+        .find("<body")
+        .and_then(|at| html[at..].find('>').map(|end| at + end + 1))
+    {
+        Some(at) => format!("{}{head}{}", &html[..at], &html[at..]),
+        None => format!("{head}{html}"),
+    }
+}
+
+impl Window {
+    /// A window beside the main one, over which the app says things while it
+    /// is in front.
+    fn beside_window(
+        self: &Rc<Self>,
+        title: &str,
+        size: (i32, i32),
+    ) -> (adw::Window, adw::ToolbarView) {
+        let view = adw::ToolbarView::new();
+        let toasts = adw::ToastOverlay::new();
+        toasts.set_child(Some(&view));
+        let window = adw::Window::builder()
+            .title(format!("{title} — {APP_NAME}"))
+            .default_width(size.0)
+            .default_height(size.1)
+            .content(&toasts)
+            .build();
+        window.set_application(self.window.application().as_ref());
+        let keys = gtk::ShortcutController::new();
+        keys.set_scope(gtk::ShortcutScope::Managed);
+        keys.add_shortcut(gtk::Shortcut::new(
+            gtk::ShortcutTrigger::parse_string("<Control>w|Escape"),
+            Some(gtk::NamedAction::new("window.close")),
+        ));
+        window.add_controller(keys);
+        let mut open = self.beside.0.borrow_mut();
+        open.retain(|(window, _)| window.upgrade().is_some());
+        open.push((window.downgrade(), toasts));
+        (window, view)
+    }
+
+    /// Close the windows beside the main one as it goes.
+    pub fn close_beside(&self) {
+        self.beside.close_all();
+    }
+
+    /// Close the window of its own that `widget` is in. Whether there was one.
+    pub fn close_beside_with(&self, widget: &gtk::Widget) -> bool {
+        match self.beside.around(widget) {
+            Some(window) => {
+                window.close();
+                true
+            }
+            None => false,
+        }
+    }
+
+    // feature: mail.thread-window
+    /// Show a conversation in a window of its own.
+    pub fn open_in_window(self: &Rc<Self>, ids: &MailThread, subject: &str, starred: bool) {
+        let (w, ids, subject) = (self.clone(), ids.clone(), subject.to_string());
+        glib::spawn_future_local(async move {
+            let thread_id = ids.thread_id();
+            let mut params = ids.params();
+            params["thread_id"] = json!(thread_id);
+            params["limit"] = json!(50);
+            let messages = match w.core.call("messages.thread", params).await {
+                Ok(read) => read["messages"].as_array().cloned().unwrap_or_default(),
+                Err(err) => return w.say(&err),
+            };
+            let (window, view) = w.beside_window(titled(&subject), (820, 720));
+            let page = w.conversation_page(&ids, &subject, &messages, starred);
+            view.add_top_bar(&adw::HeaderBar::new());
+            view.set_content(Some(&page));
+            let (weak, page) = (Rc::downgrade(&w), page.downgrade());
+            window.connect_close_request(move |_| {
+                // A reply begun here is kept as a draft.
+                if let (Some(w), Some(page)) = (weak.upgrade(), page.upgrade()) {
+                    w.leave_writing(page.upcast_ref());
+                }
+                glib::Propagation::Proceed
+            });
+            window.present();
+        });
+    }
+
+    /// Write a message as the server has it to `path`.
+    async fn write_raw(&self, message: &Value, path: &Path) -> Result<(), String> {
+        let mut params = raw_of(message).ok_or("it isn't on a server")?;
+        params["path"] = json!(path);
+        self.core.call("messages.saveRaw", params).await.map(|_| ())
+    }
+
+    /// A folder of its own for a file on its way, for this user only.
+    fn passing_folder(&self) -> Result<PathBuf, String> {
+        use std::os::unix::fs::DirBuilderExt;
+        let root = self.core.profile.opened_files("");
+        let dir = root.join(glib::uuid_string_random().as_str());
+        std::fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(&dir)
+            .map_err(|err| err.to_string())?;
+        Ok(dir)
+    }
+
+    /// The bytes of a message as the server has it.
+    async fn raw_bytes(&self, message: &Value) -> Result<Vec<u8>, String> {
+        let dir = self.passing_folder()?;
+        let path = dir.join("message.eml");
+        let read = match self.write_raw(message, &path).await {
+            Ok(()) => ask::read_bytes(&path).await,
+            Err(err) => Err(err),
+        };
+        let _ = std::fs::remove_dir_all(&dir);
+        read
+    }
+
+    // feature: mail.source
+    pub fn view_source(self: &Rc<Self>, message: &Value) {
+        let (w, message) = (self.clone(), message.clone());
+        glib::spawn_future_local(async move {
+            let raw = match w.raw_bytes(&message).await {
+                Ok(raw) => raw,
+                Err(err) => return w.say(&format!("Couldn't read the source: {err}")),
+            };
+            let subject = str_of(&message, "subject");
+            let (window, view) = w.beside_window(titled(&subject), (820, 720));
+            let cut = raw.len() > SOURCE_SHOWN;
+            let text = String::from_utf8_lossy(&raw[..raw.len().min(SOURCE_SHOWN)]);
+            // GTK ends text at a zero byte.
+            let text = text.replace('\0', "\u{fffd}").replace("\r\n", "\n");
+            let buffer = gtk::TextBuffer::builder().text(&*text).build();
+            let shown = gtk::TextView::with_buffer(&buffer);
+            shown.set_editable(false);
+            shown.set_monospace(true);
+            shown.set_wrap_mode(gtk::WrapMode::WordChar);
+            for margin in ["left-margin", "right-margin", "top-margin", "bottom-margin"] {
+                shown.set_property(margin, 12);
+            }
+            let banner = adw::Banner::builder()
+                .title("Only the start is shown. Save it to see the rest.")
+                .revealed(cut)
+                .build();
+            let copy = gtk::Button::from_icon_name("edit-copy-symbolic");
+            copy.set_tooltip_text(Some("Copy"));
+            let whole = String::from_utf8_lossy(&raw).to_string();
+            copy.connect_clicked(move |button| button.clipboard().set_text(&whole));
+            let save = gtk::Button::from_icon_name("document-save-symbolic");
+            save.set_tooltip_text(Some("Save as File…"));
+            let weak = Rc::downgrade(&w);
+            save.connect_clicked(move |_| {
+                if let Some(w) = weak.upgrade() {
+                    w.save_message(&message);
+                }
+            });
+            let header = adw::HeaderBar::new();
+            header.pack_start(&copy);
+            header.pack_start(&save);
+            header.set_title_widget(Some(&adw::WindowTitle::new("Source", &subject)));
+            view.add_top_bar(&header);
+            view.add_top_bar(&banner);
+            view.set_content(Some(&scrolled(&shown)));
+            window.present();
+        });
+    }
+
+    // feature: mail.export-eml
+    /// Save one message as a file other mail apps open.
+    pub fn save_message(self: &Rc<Self>, message: &Value) {
+        let (w, message) = (self.clone(), message.clone());
+        glib::spawn_future_local(async move {
+            let name = ask::file_name(titled(&str_of(&message, "subject")), "eml");
+            let Some(path) = ask::save_as(&w.front_window(), "Save Message", &name).await else {
+                return;
+            };
+            let saved = match w.raw_bytes(&message).await {
+                Ok(raw) => ask::write_file(&path, raw, true).await,
+                Err(err) => Err(err),
+            };
+            w.say(&match saved {
+                Ok(()) => "Message saved".to_string(),
+                Err(err) => format!("Couldn't save the message: {err}"),
+            });
+        });
+    }
+
+    /// Save every message of a conversation, each as a file, in a folder the
+    /// user picks.
+    pub fn save_messages(self: &Rc<Self>, messages: &[Value]) {
+        let messages: Vec<Value> = messages
+            .iter()
+            .filter(|message| raw_of(message).is_some())
+            .cloned()
+            .collect();
+        if let [only] = messages.as_slice() {
+            return self.save_message(only);
+        }
+        let w = self.clone();
+        glib::spawn_future_local(async move {
+            let dialog = gtk::FileDialog::builder()
+                .title("Save Messages to a Folder")
+                .modal(true)
+                .build();
+            let picked = dialog
+                .select_folder_future(Some(&w.front_window()))
+                .await
+                .ok()
+                .and_then(|folder| folder.path());
+            let Some(folder) = picked else { return };
+            let mut saved = 0;
+            let mut failed = None;
+            for (index, message) in messages.iter().enumerate() {
+                let subject = str_of(message, "subject");
+                let name = format!("{:02} {}", index + 1, titled(&subject));
+                let result = match free_path(&folder, &ask::file_name(&name, "eml")) {
+                    Some(path) => match w.raw_bytes(message).await {
+                        Ok(raw) => ask::write_file(&path, raw, true).await,
+                        Err(err) => Err(err),
+                    },
+                    None => Err("too many files there have this name".to_string()),
+                };
+                match result {
+                    Ok(()) => saved += 1,
+                    Err(err) => failed = Some(err),
+                }
+            }
+            w.say(&match failed {
+                None => format!("{saved} messages saved"),
+                Some(err) => format!("{saved} of {} messages saved: {err}", messages.len()),
+            });
+        });
+    }
+
+    // feature: mail.print
+    /// Print a message, with its own formatting where it has any.
+    pub fn print_message(self: &Rc<Self>, message: &Value) {
+        super::reader::serve_media(&self.core);
+        let web = webkit::WebView::new();
+        if let Some(settings) = WebViewExt::settings(&web) {
+            settings.set_enable_javascript(false);
+        }
+        let over = self.front_window();
+        let weak = Rc::downgrade(self);
+        // Holds the view until the page is with the printer.
+        let kept = RefCell::new(Some(web.clone()));
+        web.connect_load_changed(move |web, event| {
+            if event != webkit::LoadEvent::Finished {
+                return;
+            }
+            let Some(kept) = kept.take() else { return };
+            let printing = webkit::PrintOperation::new(web);
+            let weak = weak.clone();
+            printing.connect_failed(move |_, err| {
+                if let Some(w) = weak.upgrade() {
+                    w.say(&format!("Couldn't print: {}", err.message()));
+                }
+            });
+            let held = RefCell::new(Some((kept, printing.clone())));
+            let done = move || {
+                // After the signal: it is still running in the operation.
+                let held = held.take();
+                glib::idle_add_local_once(move || drop(held));
+            };
+            printing.connect_finished({
+                let done = Rc::new(done);
+                move |_| done()
+            });
+            printing.run_dialog(Some(&over));
+        });
+        web.load_html(&print_page(message), Some(super::reader::MAIL_BASE));
+    }
+
+    /// Have the user pick an .eml file, and show it.
+    pub fn pick_eml(self: &Rc<Self>) {
+        let w = self.clone();
+        glib::spawn_future_local(async move {
+            let kinds = ["eml"];
+            let title = "Open Message File";
+            if let Some(path) = ask::open_file(&w.window, title, "Messages", &kinds).await {
+                w.open_eml(path);
+            }
+        });
+    }
+
+    // feature: mail.open-eml
+    /// Show a message kept as a file, in a window of its own.
+    pub fn open_eml(self: &Rc<Self>, path: PathBuf) {
+        let w = self.clone();
+        glib::spawn_future_local(async move {
+            let session = format!("gnome-{}", glib::uuid_string_random());
+            // The core puts its attachments here, and takes a copy to read.
+            let dir = w.core.profile.eml_files(&session);
+            let copied = {
+                let (path, dir) = (path.clone(), dir.clone());
+                gio::spawn_blocking(move || crate::files::copy_out(&path, &dir, "message.eml"))
+                    .await
+            };
+            let read = match copied {
+                Ok(Ok(copy)) => {
+                    let params = json!({ "path": copy, "session": session });
+                    w.core.call("eml.read", params).await
+                }
+                Ok(Err(err)) => Err(err.to_string()),
+                Err(_) => Err("something went wrong".to_string()),
+            };
+            let message = match read {
+                Ok(message) => message,
+                Err(err) => {
+                    let _ = std::fs::remove_dir_all(&dir);
+                    return w.say(&format!("Couldn't open the file: {err}"));
+                }
+            };
+            let subject = str_of(&message, "subject");
+            let (window, view) = w.beside_window(titled(&subject), (820, 720));
+            let column = gtk::Box::new(gtk::Orientation::Vertical, 14);
+            let title = super::label(titled(&subject), &["title-3"]);
+            title.set_wrap(true);
+            column.append(&title);
+            let scroll = scrolled(&readable(&column, "conversation"));
+            let (bodies, shown) = Bodies::new(&scroll, false);
+            let search = ThreadSearch::new(&bodies);
+            let row = w.bubble(&message, true, &bodies, &search, None::<fn()>);
+            column.append(&row);
+            let header = adw::HeaderBar::new();
+            let file = path.file_name().map(|name| name.to_string_lossy());
+            header.set_title_widget(Some(&adw::WindowTitle::new(
+                titled(&subject),
+                &file.unwrap_or_default(),
+            )));
+            view.add_top_bar(&header);
+            view.set_content(Some(&shown));
+            // Its attachments last as long as it is open.
+            window.connect_destroy(move |_| {
+                let _ = std::fs::remove_dir_all(&dir);
+            });
+            window.present();
+        });
+    }
+
+    /// The window the user is in, to put a dialog over.
+    pub fn front_window(&self) -> gtk::Window {
+        match self.beside.front() {
+            Some((window, _)) => window.upcast(),
+            None => self.window.clone().upcast(),
+        }
+    }
+}
+
+/// `name` in `folder`, with a number where a file there has it already.
+fn free_path(folder: &Path, name: &str) -> Option<PathBuf> {
+    let (stem, ext) = name.rsplit_once('.').unwrap_or((name, ""));
+    std::iter::once(folder.join(name))
+        .chain((2..1000).map(|n| folder.join(format!("{stem} ({n}).{ext}"))))
+        .find(|path| !path.exists())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_mail_on_a_server_has_a_source() {
+        let message = json!({ "id": "a#INBOX#3", "account_id": "a", "folder_id": "INBOX" });
+        assert_eq!(raw_of(&message).unwrap()["uid"], 3);
+        let sending = json!({ "id": "a#INBOX#local-x", "account_id": "a", "folder_id": "INBOX" });
+        assert_eq!(raw_of(&sending), None);
+        assert_eq!(raw_of(&json!({ "id": "3" })), None);
+    }
+
+    #[test]
+    fn a_printed_message_says_whose_it_is() {
+        let page = print_page(&json!({
+            "subject": "A <b>", "from_addr": "bob@example.org", "body": "1 < 2",
+        }));
+        assert!(page.contains("A &lt;b&gt;") && page.contains("1 &lt; 2"));
+        assert!(!page.contains("Cc:"));
+        let page = print_page(&json!({
+            "subject": "Hi", "body_html": "<html><head></head><body class=\"x\"><p>One</p></body></html>",
+        }));
+        let (head, body) = page.split_once("<p>One</p>").unwrap();
+        assert!(head.contains("<body class=\"x\">") && head.contains("Hi"));
+        assert!(body.starts_with("</body>"));
+    }
+
+    #[test]
+    fn a_saved_file_replaces_none() {
+        let dir = std::env::temp_dir().join(format!("meron-gnome-free-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        assert_eq!(free_path(&dir, "a.eml"), Some(dir.join("a.eml")));
+        std::fs::write(dir.join("a.eml"), "").unwrap();
+        assert_eq!(free_path(&dir, "a.eml"), Some(dir.join("a (2).eml")));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+}

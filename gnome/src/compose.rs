@@ -876,7 +876,10 @@ impl Window {
     pub fn say(&self, text: &str) {
         let toast = adw::Toast::new(text);
         toast.set_use_markup(false);
-        self.toasts.add_toast(toast);
+        match self.beside.front() {
+            Some((_, toasts)) => toasts.add_toast(toast),
+            None => self.toasts.add_toast(toast),
+        }
     }
 
     async fn sure_to_discard(&self) -> bool {

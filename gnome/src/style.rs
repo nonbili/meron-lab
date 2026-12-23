@@ -97,6 +97,20 @@ const CSS: &str = r#"
   padding: 1px 7px;
 }
 
+/* A tag, on a conversation and in lists. */
+.tag {
+  padding: 1px 8px;
+  min-height: 0;
+  border-radius: 999px;
+  background: alpha(currentColor, 0.1);
+}
+/* A message's own menu keeps its time line as low as it was. */
+.message-menu,
+.message-menu > button {
+  min-height: 20px;
+  min-width: 20px;
+  padding: 0 2px;
+}
 /* A picture behind a conversation is toned down, so what lies on it reads. */
 .wallpaper {
   opacity: 0.35;

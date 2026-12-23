@@ -23,7 +23,7 @@ use webkit::prelude::*;
 /// Where a mail's HTML is loaded from, so the `/media/<key>` addresses the
 /// core gives its inline images point at the `meron-media` scheme, which
 /// serves the attachment files.
-const MAIL_BASE: &str = "meron-media://mail/";
+pub const MAIL_BASE: &str = "meron-media://mail/";
 
 /// How much of a conversation's top the floating actions cover: their
 /// 12px gap above and their pill, as in Meron (see style.rs).
@@ -69,6 +69,11 @@ impl MailThread {
             folder: thread_id[first + 1..last].to_string(),
             key: String::from_utf8(key).ok()?,
         })
+    }
+
+    pub fn thread_id(&self) -> String {
+        let key = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(&self.key);
+        format!("{}#{}#t.{key}", self.account, self.folder)
     }
 
     /// The parameters every thread call takes.
@@ -142,6 +147,20 @@ impl Window {
                 self.reload_quiet();
             }
         });
+    }
+
+    /// The whole conversation, for a window of its own.
+    pub fn conversation_page(
+        self: &Rc<Self>,
+        ids: &MailThread,
+        subject: &str,
+        messages: &[Value],
+        starred: bool,
+    ) -> gtk::Box {
+        let first = messages.first().cloned().unwrap_or_default();
+        let place = Place::of(&first, ids);
+        self.clone()
+            .conversation(ids, &ids.thread_id(), subject, messages, starred, place)
     }
 
     /// The whole conversation: its header, the bubbles, the quick reply.
@@ -513,6 +532,8 @@ impl Window {
             &format!("{count} · {}", people.join(", ")),
             &["caption", "dim-label"],
         ));
+        let tags = self.tag_line(crate::mail_actions::tags_on(messages));
+        names.append(&tags.shown);
 
         let actions = gtk::Box::new(gtk::Orientation::Horizontal, 2);
         if place.archivable {
@@ -740,6 +761,50 @@ impl Window {
                 w.reload_quiet();
             });
         });
+        more_box.append(&gtk::Separator::new(gtk::Orientation::Horizontal));
+        // Each with its icon.
+        let mut others: Vec<(&str, crate::ask::Choice)> = Vec::new();
+        let (w, of) = (Rc::downgrade(&self), ids.clone());
+        let run = Rc::new(move |run: &dyn Fn(&Rc<Window>, &MailThread)| {
+            if let Some(w) = w.upgrade() {
+                run(&w, &of);
+            }
+        });
+        if ids.account != "local" {
+            let (run, tags) = (run.clone(), tags.clone());
+            others.push((
+                "meron-tag-symbolic",
+                (
+                    "Tags…",
+                    Rc::new(move || run(&|w, ids| w.edit_tags(ids, &tags))),
+                ),
+            ));
+        }
+        let (opening, name) = (run.clone(), subject.to_string());
+        others.push((
+            "window-new-symbolic",
+            (
+                "Open in New Window",
+                Rc::new(move || opening(&|w, ids| w.open_in_window(ids, &name, starred))),
+            ),
+        ));
+        let all = messages.to_vec();
+        others.push((
+            "document-save-symbolic",
+            (
+                "Save as File…",
+                Rc::new(move || run(&|w, _| w.save_messages(&all))),
+            ),
+        ));
+        for (icon, (text, run)) in others {
+            let menu = more.downgrade();
+            item(icon, text).connect_clicked(move |_| {
+                if let Some(menu) = menu.upgrade() {
+                    menu.popdown();
+                }
+                run();
+            });
+        }
         let more_pill = gtk::Box::new(gtk::Orientation::Horizontal, 2);
         more_pill.append(&more);
 
@@ -1142,6 +1207,8 @@ impl Window {
                         .find(|page| from.is_ancestor(&page.child()));
                     if let Some(page) = page {
                         self.tabs.close_page(&page);
+                    } else {
+                        self.close_beside_with(&from);
                     }
                     self.say(&done);
                     self.reload_quiet();
@@ -1298,7 +1365,7 @@ impl Window {
     /// avatar, yours on the right, drafts dashed. `formatted` shows its
     /// original formatting where it has any, else the text the core reads out
     /// of it.
-    fn bubble(
+    pub fn bubble(
         self: &Rc<Self>,
         message: &Value,
         formatted: bool,
@@ -1319,7 +1386,7 @@ impl Window {
         } else {
             plain_body(message, &fold, Some(search));
         }
-        let card = bubble_card(message, &body, formatted);
+        let card = bubble_card(message, &body, formatted, &self.message_menu(message));
         let files = self.attachment_list(message, &html);
         if let Some(files) = files {
             card.append(&files);
@@ -1408,6 +1475,9 @@ impl Window {
             }
             let (w, opening, named) = (self.clone(), key.clone(), name.clone());
             button.connect_clicked(move |_| w.open_attachment(&opening, &named));
+            if !key.is_empty() {
+                self.drag_attachment(&button, &key, &name);
+            }
             if !opens {
                 list.append(&button);
                 continue;
@@ -1445,6 +1515,30 @@ impl Window {
             fold_quote_in_page(&content, &web, fold);
             thread_search::searchable(&content);
         }
+        // feature: mail.copy-image
+        // WebKit's own menu copies and saves an image. What would open here,
+        // where there is nowhere to open it, goes.
+        web.connect_context_menu(|_, menu, _| {
+            use webkit::ContextMenuAction as Action;
+            for item in menu.items() {
+                if matches!(
+                    item.stock_action(),
+                    Action::OpenImageInNewWindow
+                        | Action::CopyImageUrlToClipboard
+                        | Action::OpenLinkInNewWindow
+                        | Action::OpenFrameInNewWindow
+                        | Action::DownloadLinkToDisk
+                        | Action::GoBack
+                        | Action::GoForward
+                        | Action::Stop
+                        | Action::Reload
+                ) {
+                    menu.remove(&item);
+                }
+            }
+            // Nothing left to offer: no empty menu.
+            menu.n_items() == 0
+        });
         web.load_html(html, Some(MAIL_BASE));
         crate::open_links_outside(&web);
         // A web view doesn't grow with its page, so it takes the page's height
@@ -1473,7 +1567,7 @@ impl Window {
 
 /// Serve the attachment files to the web views showing mail, at
 /// meron-media://mail/media/<key>. Set up once, the first time it's needed.
-fn serve_media(core: &Arc<Core>) {
+pub fn serve_media(core: &Arc<Core>) {
     thread_local!(static SERVING: Cell<bool> = const { Cell::new(false) });
     if SERVING.replace(true) {
         return;
@@ -1530,7 +1624,12 @@ impl Place {
 
 /// The bubble's card: who wrote it and when, then the message, as text or in
 /// `web` with its original formatting.
-fn bubble_card(message: &Value, body: &gtk::Box, formatted: bool) -> gtk::Box {
+fn bubble_card(
+    message: &Value,
+    body: &gtk::Box,
+    formatted: bool,
+    menu: &gtk::MenuButton,
+) -> gtk::Box {
     let outgoing = message["outgoing"].as_bool().unwrap_or(false);
     let draft = str_of(message, "folder_role") == "drafts";
     let name = sender_name(message);
@@ -1564,6 +1663,7 @@ fn bubble_card(message: &Value, body: &gtk::Box, formatted: bool) -> gtk::Box {
     when.set_hexpand(true);
     when.set_xalign(1.0);
     head.append(&when);
+    head.append(menu);
 
     let card = gtk::Box::new(gtk::Orientation::Vertical, 4);
     card.add_css_class("bubble");

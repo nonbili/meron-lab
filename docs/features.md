@@ -46,26 +46,26 @@ than the core, so other frontends can't use it as it is
 | Mark as read or unread | ✓ | ✓ | ✓ |
 | Mark everything as read | ✓ | ✓ | ✓ |
 | Star messages | ✓ | ✓ | ✓ |
-| List of starred messages | ✓ | – | ✓ |
+| List of starred messages | ✓ | ✓ | ✓ |
 | Archive | ✓ | ✓ | ✓ |
 | Delete | ✓ | ✓ | ✓ |
-| Move and copy to folders | ✓ | ◐ | ✓ |
+| Move and copy to folders | ✓ | ✓ | ✓ |
 | Folder list | ✓ | ✓ | ✓ |
 | Create, rename and delete folders | ✓ | ✓ | ✓ |
-| Notifications per folder | ✓ | – | ✓ |
-| Empty a folder | ✓ | – | ✓ |
+| Notifications per folder | ✓ | ✓ | ✓ |
+| Empty a folder | ✓ | ✓ | ✓ |
 | Check for new mail now | ✓ | ✓ | ✓ |
-| Tags | ✓ | – | ✓ |
+| Tags | ✓ | ✓ | ✓ |
 | Conversations with a contact | ✓ | – | ✓ |
 | Open attachments | ✓ | ✓ | ✓ |
 | Save attachments ⚙ | ✓ | ✓ | – |
-| Drag attachments out of the app ⚙ | ✓ | – | – |
-| View a message's source | ✓ | – | ✓ |
-| Save messages as .eml files ⚙ | ✓ | – | – |
-| Open .eml files ⚙ | ✓ | – | – |
-| Print ⚙ | ✓ | – | – |
-| Copy images from a message ⚙ | ✓ | – | – |
-| Open a conversation in its own window ⚙ | ✓ | – | – |
+| Drag attachments out of the app ⚙ | ✓ | ✓ | – |
+| View a message's source | ✓ | ✓ | ✓ |
+| Save messages as .eml files ⚙ | ✓ | ✓ | – |
+| Open .eml files ⚙ | ✓ | ✓ | – |
+| Print ⚙ | ✓ | ✓ | – |
+| Copy images from a message ⚙ | ✓ | ✓ | – |
+| Open a conversation in its own window ⚙ | ✓ | ✓ | – |
 | Translate messages ⚙ | ✓ | – | – |
 | Set up the translation helper ⚙ | ✓ | – | – |
 
@@ -79,7 +79,7 @@ than the core, so other frontends can't use it as it is
 | Suggest recipients | ✓ | ✓ | ✓ |
 | Attach files ⚙ | ✓ | ✓ | – |
 | Paste images ⚙ | ✓ | – | – |
-| Open mailto links ⚙ | ✓ | – | – |
+| Open mailto links ⚙ | ✓ | ✓ | – |
 
 ## Search and rules
 
@@ -199,9 +199,11 @@ belongs to a feature there, or under `infrastructure`.
 | `account.setRSSRetention` | ✓ | ✓ | ✓ |
 | `app.holdQuit` | ✓ | – | – |
 | `calendar.get` | ✓ | – | ✓ |
+| `eml.read` | – | ✓ | – |
 | `mail.react` | ✓ | – | ✓ |
 | `mail.readAttachment` | – | – | ✓ |
 | `mail.search` | ✓ | – | ✓ |
+| `messages.saveRaw` | – | ✓ | – |
 | `oauth.gmailBegin` | ✓ | – | ✓ |
 | `oauth.gmailPollProfile` | ✓ | – | – |
 | `oauth.outlookBegin` | ✓ | – | ✓ |
@@ -215,9 +217,10 @@ belongs to a feature there, or under `infrastructure`.
 | `system.openURL` | ✓ | – | – |
 | `tasks.listReorder` | ✓ | – | ✓ |
 | `translate.html` | ✓ | – | – |
+| `window.close` | – | ✓ | – |
 
 ## Totals
 
 | | Desktop & Web | GNOME | Mobile |
 |---|:---:|:---:|:---:|
-| Features supported | 120 of 123 | 60 of 123 | 94 of 123 |
+| Features supported | 120 of 123 | 73 of 123 | 94 of 123 |
