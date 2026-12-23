@@ -1501,6 +1501,7 @@ impl Window {
             plain_body(message, &fold, Some(search));
         }
         let card = bubble_card(message, &body, formatted, &self.message_menu(message));
+        self.place_translation(message, &card, &body);
         if let Some(strip) = self.seal_strip(message) {
             card.insert_child_after(&strip, card.first_child().as_ref());
         }
@@ -1811,7 +1812,7 @@ fn is_draft(message: &Value) -> bool {
     message["folder_role"].as_str() == Some("drafts")
 }
 
-fn body_label(text: &str) -> gtk::Label {
+pub(crate) fn body_label(text: &str) -> gtk::Label {
     gtk::Label::builder()
         .label(text)
         .xalign(0.0)
@@ -2017,7 +2018,7 @@ fn recipients_line(
 
 /// `text` cut at `at`, counted in UTF-16 units as the core gives quote
 /// offsets; None where that is not inside it.
-fn split_at_utf16(text: &str, at: usize) -> Option<(&str, &str)> {
+pub(crate) fn split_at_utf16(text: &str, at: usize) -> Option<(&str, &str)> {
     thread_search::byte_at_utf16(text, at)
         .filter(|&index| index > 0 && index < text.len())
         .map(|index| text.split_at(index))

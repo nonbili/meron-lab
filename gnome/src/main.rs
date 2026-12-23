@@ -47,6 +47,7 @@ mod logs;
 mod mail_actions;
 mod mailto;
 mod mcp;
+mod meronpan;
 mod message_window;
 mod outbox;
 mod palette;
@@ -72,6 +73,7 @@ mod task_editor;
 mod task_lists;
 mod task_notice;
 mod thread_search;
+mod translation;
 mod whats_new;
 mod when;
 mod window_state;
@@ -216,6 +218,8 @@ struct Window {
     syncing: sync::Syncing,
     here: here::Here,
     assistants: mcp::Assistants,
+    meronpan: meronpan::Meronpan,
+    translations: translation::Translations,
     /// Quitting for good, not only closing the window.
     quitting: Cell<bool>,
     /// Another Meron app has the accounts, so there is nothing to go on with.
@@ -784,6 +788,8 @@ impl Window {
             syncing: sync::Syncing::default(),
             here,
             assistants: mcp::Assistants::default(),
+            meronpan: meronpan::Meronpan::new(),
+            translations: translation::Translations::default(),
             quitting: Cell::new(false),
             blocked: Cell::new(false),
             locks_when_possible: Cell::new(true),

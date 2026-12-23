@@ -66,8 +66,8 @@ than the core, so other frontends can't use it as it is
 | Print ⚙ | ✓ | ✓ | – |
 | Copy images from a message ⚙ | ✓ | ✓ | – |
 | Open a conversation in its own window ⚙ | ✓ | ✓ | – |
-| Translate messages ⚙ | ✓ | – | – |
-| Set up the translation helper ⚙ | ✓ | – | – |
+| Translate messages ⚙ | ✓ | ✓ | – |
+| Set up the translation helper ⚙ | ✓ | ✓ | – |
 
 ## Writing
 
@@ -220,10 +220,13 @@ belongs to a feature there, or under `infrastructure`.
 | `tags.list` | – | ✓ | – |
 | `tasks.listReorder` | ✓ | – | ✓ |
 | `translate.html` | ✓ | – | – |
+| `translate.tokenDelete` | – | ✓ | – |
+| `translate.tokenGet` | – | ✓ | – |
+| `translate.tokenSet` | – | ✓ | – |
 | `window.close` | – | ✓ | – |
 
 ## Totals
 
 | | Desktop & Web | GNOME | Mobile |
 |---|:---:|:---:|:---:|
-| Features supported | 120 of 123 | 114 of 123 | 94 of 123 |
+| Features supported | 120 of 123 | 116 of 123 | 94 of 123 |

@@ -64,6 +64,9 @@ impl Window {
             items.push(("Reply", run(Window::reply_to)));
             items.push(("Forward", run(Window::forward_one)));
         }
+        if let Some(translate) = self.translate_choice(message) {
+            items.push(("Translate", translate));
+        }
         if crate::message_window::raw_of(message).is_some() {
             items.push(("View Source", run(Window::view_source)));
             items.push(("Save as File…", run(Window::save_message)));
