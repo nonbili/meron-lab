@@ -540,6 +540,10 @@ button.event-chip.more-chip {
   border-radius: 22px;
   padding: 4px;
 }
+/* The one message a reply answers, over its text. */
+.reply-chosen {
+  padding: 4px 4px 4px 12px;
+}
 /* A conversation's details, in a panel at its side, as in Meron. */
 .details-side {
   border-left: 1px solid var(--border-color);

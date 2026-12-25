@@ -62,6 +62,10 @@ pub fn tags_on(messages: &[Value]) -> Vec<String> {
 
 const QUOTE: &str = "Quote in Reply";
 
+/// A conversation's action to answer one of its messages, by its ID, from the
+/// box below.
+pub const CHOOSE: &str = "reply.choose";
+
 /// Offer it in a plain text's own menu, for what is selected in it.
 fn quote_from_label(label: &gtk::Label, quote: impl Fn(&str) + 'static) {
     let menu = gio::Menu::new();
@@ -147,9 +151,27 @@ impl Window {
             })
         };
         let mut items: Vec<ask::Choice> = Vec::new();
+        let at = Rc::new(glib::WeakRef::<gtk::MenuButton>::new());
         // One read from a file is in no account to answer from.
         if !str_of(message, "account_id").is_empty() {
-            items.push(("Reply", run(Window::reply_to)));
+            // From the box below its conversation, where it is in one.
+            let (w, at, answered) = (Rc::downgrade(self), at.clone(), message.clone());
+            items.push((
+                "Reply",
+                Rc::new(move || {
+                    let known = !str_of(&answered, "message_id").is_empty();
+                    let chosen = at.upgrade().filter(|_| known).is_some_and(|menu| {
+                        let id = str_of(&answered, "id").to_variant();
+                        menu.activate_action(CHOOSE, Some(&id)).is_ok()
+                    });
+                    if let Some(w) = w.upgrade().filter(|_| !chosen) {
+                        w.answer_one(&answered, Draft::reply, "");
+                    }
+                }),
+            ));
+            if !super::compose::reply_all_extras(std::slice::from_ref(message)).is_empty() {
+                items.push(("Reply All", run(Window::reply_all_to)));
+            }
             items.push(("Forward", run(Window::forward_one)));
         }
         if let Some(translate) = self.translate_choice(message) {
@@ -161,6 +183,7 @@ impl Window {
         }
         items.push(("Print…", run(Window::print_message)));
         let menu = ask::menu("view-more-symbolic", "Message Actions", items);
+        at.set(Some(&menu));
         menu.add_css_class("message-menu");
         // The core says which can be reacted to.
         if message["can_react"] == true
@@ -172,8 +195,8 @@ impl Window {
         menu
     }
 
-    fn reply_to(self: &Rc<Self>, message: &Value) {
-        self.answer_one(message, Draft::reply, "");
+    fn reply_all_to(self: &Rc<Self>, message: &Value) {
+        self.answer_one(message, Draft::reply_all, "");
     }
 
     fn forward_one(self: &Rc<Self>, message: &Value) {

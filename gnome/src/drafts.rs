@@ -132,6 +132,11 @@ impl Keeper {
                 .is_some_and(|copy| same_id(&copy.id, id))
     }
 
+    /// Whether Drafts has a copy of it.
+    pub fn has_copy(&self) -> bool {
+        self.copy.borrow().is_some()
+    }
+
     /// The message as it is now, unless it is sent or thrown away.
     pub fn written(&self) -> Option<Written> {
         if self.ended.get() {
@@ -414,7 +419,8 @@ impl Window {
         })
     }
 
-    fn forget(&self, gone: &[Writing]) {
+    /// Look after these no longer.
+    pub fn forget(&self, gone: &[Writing]) {
         for writing in gone {
             writing.keeper().close();
         }

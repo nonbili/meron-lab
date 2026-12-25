@@ -82,6 +82,15 @@ impl Draft {
         }
     }
 
+    /// The same to everyone else it reached too.
+    pub fn reply_all(account: &str, messages: &[Value], subject: &str) -> Draft {
+        let reply = Draft::reply(account, messages, subject);
+        Draft {
+            cc: cc_with(&reply.cc, &reply_all_extras(messages)),
+            ..reply
+        }
+    }
+
     /// The conversation's latest message, passed on with its headers.
     pub fn forward(account: &str, messages: &[Value], subject: &str) -> Draft {
         let message = latest_sent(messages).filter(|message| may_quote(message));
@@ -451,6 +460,23 @@ pub fn reply_quote(messages: &[Value]) -> String {
         sender(message),
         quoted.join("\n")
     )
+}
+
+/// The message without the earlier mail it quotes under its own text, which
+/// says nothing of what is answered. One of nothing else stays whole.
+pub fn without_quoted_tail(message: &Value) -> Value {
+    let body = text(message, "body");
+    let own = message["body_quote_start"]
+        .as_u64()
+        .and_then(|at| super::reader::split_at_utf16(&body, at as usize))
+        .map(|(own, _)| own.trim_end())
+        .filter(|own| !own.is_empty());
+    let mut message = message.clone();
+    if let Some(own) = own {
+        message["body"] = json!(own);
+        message["body_quote_start"] = Value::Null;
+    }
+    message
 }
 
 /// A passage picked in a message, quoted for the reply written under it. The
@@ -1310,6 +1336,19 @@ mod tests {
         message["crypto"] = json!({ "encrypted": true });
         assert_eq!(reply_quote(&[message]), "");
         assert_eq!(reply_quote(&[json!({ "body": " " })]), "");
+    }
+
+    #[test]
+    fn a_chosen_message_is_quoted_without_what_it_quotes() {
+        let message = json!({
+            "from_name": "Ann", "from_addr": "ann@x.org", "date": 0,
+            "body": "Yés.\n\nOn Monday, Bob wrote:\n> Lunch?", "body_quote_start": 6,
+        });
+        let quote = reply_quote(&[without_quoted_tail(&message)]);
+        assert!(quote.ends_with("wrote:\n> Yés."), "{quote}");
+        // One with nothing of its own is quoted as it is.
+        let message = json!({ "body": "> Lunch?", "body_quote_start": 0 });
+        assert_eq!(without_quoted_tail(&message), message);
     }
 
     #[test]
