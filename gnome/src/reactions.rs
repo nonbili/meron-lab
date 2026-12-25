@@ -217,7 +217,10 @@ impl Window {
             let _ = w.core.call("mail.react", params).await;
         });
         let (undoing, of, with) = (Rc::downgrade(self), id.clone(), emoji.to_string());
-        let toast = self.offer_undo(&format!("Reacting with {emoji}"), move || {
+        // Over the window reacted in, which stays.
+        let place = self.beside.front().map(|(_, toasts)| toasts);
+        let place = place.unwrap_or_else(|| self.toasts.clone());
+        let toast = self.offer_undo(&place, &format!("Reacting with {emoji}"), move || {
             if let Some(w) = undoing.upgrade()
                 && w.stop_waiting(&of, &with)
             {

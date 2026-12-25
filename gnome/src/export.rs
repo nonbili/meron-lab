@@ -49,6 +49,10 @@ fn encoded_word(text: &str) -> Option<(String, usize)> {
     let mut parts = text.strip_prefix("=?")?.splitn(4, '?');
     let (charset, how, data) = (parts.next()?, parts.next()?, parts.next()?);
     parts.next()?.strip_prefix('=')?;
+    // GLib takes no text with a NUL in it.
+    if charset.contains('\0') || data.contains('\0') {
+        return None;
+    }
     let length = 2 + charset.len() + 1 + how.len() + 1 + data.len() + 2;
     let bytes = match how {
         "b" | "B" => glib::base64_decode(data),
@@ -125,21 +129,26 @@ fn name_of(raw: &[u8]) -> String {
 }
 
 /// Move the messages fetched to `from` into `to`, each under its own name. How
-/// many were.
-fn put(from: &Path, uids: &[u64], to: &Path) -> Result<usize, String> {
-    let mut done = 0;
-    for uid in uids {
-        let path = from.join(format!("{uid}.eml"));
-        let raw = std::fs::read(&path).map_err(|err| err.to_string())?;
-        let name = name_of(&raw);
-        let free = crate::message_window::free_path(to, &name)
-            // Very many alike: its number tells it apart.
-            .unwrap_or_else(|| to.join(format!("{uid} {name}")));
-        ask::write_whole(&free, &raw, true).map_err(|err| err.to_string())?;
-        let _ = std::fs::remove_file(&path);
-        done += 1;
+/// many were, and what stopped it before the rest.
+fn put(from: &Path, uids: &[u64], to: &Path) -> (usize, Option<String>) {
+    for (done, uid) in uids.iter().enumerate() {
+        if let Err(err) = put_one(from, *uid, to) {
+            return (done, Some(err));
+        }
     }
-    Ok(done)
+    (uids.len(), None)
+}
+
+fn put_one(from: &Path, uid: u64, to: &Path) -> Result<(), String> {
+    let path = from.join(format!("{uid}.eml"));
+    let raw = std::fs::read(&path).map_err(|err| err.to_string())?;
+    let name = name_of(&raw);
+    let free = crate::message_window::free_path(to, &name)
+        // Very many alike: its number tells it apart.
+        .unwrap_or_else(|| to.join(format!("{uid} {name}")));
+    ask::write_whole(&free, &raw, true).map_err(|err| err.to_string())?;
+    let _ = std::fs::remove_file(&path);
+    Ok(())
 }
 
 /// How an export ended.
@@ -236,7 +245,7 @@ impl Window {
                 "uids": batch,
                 "dir": passing,
             });
-            let written = match self.core.call("messages.saveRawBatch", params).await {
+            let (written, stopped) = match self.core.call("messages.saveRawBatch", params).await {
                 Ok(saved) => {
                     failures = 0;
                     let saved: Vec<u64> = saved["saved"]
@@ -248,26 +257,22 @@ impl Window {
                     let (from, to) = (passing.clone(), into.clone());
                     gio::spawn_blocking(move || put(&from, &saved, &to))
                         .await
-                        .unwrap_or_else(|_| Err("something went wrong".to_string()))
+                        .unwrap_or_else(|_| (0, Some("something went wrong".to_string())))
                 }
                 Err(err) => {
                     failures += 1;
                     why = Some(err);
-                    Ok(0)
+                    (0, None)
                 }
             };
-            match written {
-                Ok(written) => {
-                    end.done += written;
-                    end.skipped += batch.len() - written;
-                }
+            end.done += written;
+            if let Some(err) = stopped {
                 // Nowhere to write to: the rest would go the same way.
-                Err(err) => {
-                    why = Some(err);
-                    end.skipped = uids.len() - end.done;
-                    break;
-                }
+                why = Some(err);
+                end.skipped = uids.len() - end.done;
+                break;
             }
+            end.skipped += batch.len() - written;
             toast.set_title(&progress(end.done + end.skipped, uids.len()));
         }
         toast.dismiss();
@@ -320,6 +325,9 @@ mod tests {
         // What isn't one stays as it is.
         assert_eq!(decoded("a =? b"), "a =? b");
         assert_eq!(decoded("=?utf-8?x?a?="), "=?utf-8?x?a?=");
+        for broken in ["=?utf-8\0?q?a?=", "=?utf-8?b?w6\0k=?="] {
+            assert_eq!(decoded(broken), broken);
+        }
         assert_eq!(decoded("=?utf-8?q?=C?="), "=?utf-8?q?=C?=");
     }
 }

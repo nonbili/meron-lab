@@ -19,8 +19,8 @@ const SOURCE_SHOWN: usize = 1024 * 1024;
 /// A window beside the main one.
 struct Other {
     window: glib::WeakRef<adw::Window>,
-    /// What it says over.
-    toasts: adw::ToastOverlay,
+    /// What it says over. Held weakly, as all it shows is in it.
+    toasts: glib::WeakRef<adw::ToastOverlay>,
     /// The conversation it shows, if it is one's.
     thread: String,
 }
@@ -34,7 +34,7 @@ impl Beside {
     pub fn front(&self) -> Option<(adw::Window, adw::ToastOverlay)> {
         self.0.borrow().iter().find_map(|other| {
             let window = other.window.upgrade().filter(|window| window.is_active())?;
-            Some((window, other.toasts.clone()))
+            Some((window, other.toasts.upgrade()?))
         })
     }
 
@@ -140,7 +140,7 @@ fn print_pages(messages: &[Value]) -> String {
             print_text(message)
         } else {
             // Nothing in it ends its tree early.
-            let html = html.replace("</template", "&lt;/template");
+            let html = without_template_ends(&html);
             format!("<div><template shadowrootmode=\"open\">{html}</template></div>")
         };
         page.push_str(&format!(
@@ -149,6 +149,19 @@ fn print_pages(messages: &[Value]) -> String {
         ));
     }
     page + "</body>"
+}
+
+/// The page with what would end a template, in any case, as text.
+fn without_template_ends(html: &str) -> String {
+    let lower = html.to_ascii_lowercase();
+    let mut out = String::with_capacity(html.len());
+    let mut from = 0;
+    for (at, _) in lower.match_indices("</template") {
+        out.push_str(&html[from..at]);
+        out.push_str("&lt;");
+        from = at + 1;
+    }
+    out + &html[from..]
 }
 
 fn print_text(message: &Value) -> String {
@@ -216,7 +229,7 @@ impl Window {
         open.retain(|other| other.window.upgrade().is_some());
         open.push(Other {
             window: window.downgrade(),
-            toasts,
+            toasts: toasts.downgrade(),
             thread: thread.to_string(),
         });
         (window, view)
@@ -357,7 +370,7 @@ impl Window {
                 .build();
             let copy = gtk::Button::from_icon_name("edit-copy-symbolic");
             copy.set_tooltip_text(Some("Copy"));
-            let whole = String::from_utf8_lossy(&raw).to_string();
+            let whole = String::from_utf8_lossy(&raw).replace('\0', "\u{fffd}");
             copy.connect_clicked(move |button| button.clipboard().set_text(&whole));
             let save = gtk::Button::from_icon_name("document-save-symbolic");
             save.set_tooltip_text(Some("Save as File…"));
@@ -623,6 +636,15 @@ mod tests {
         let (head, body) = page.split_once("<p>One</p>").unwrap();
         assert!(head.contains("<body class=\"x\">") && head.contains("Hi"));
         assert!(body.starts_with("</body>"));
+    }
+
+    #[test]
+    fn no_message_ends_its_tree() {
+        assert_eq!(
+            without_template_ends("é</TEMPLATE><b>x</b></template>"),
+            "é&lt;/TEMPLATE><b>x</b>&lt;/template>"
+        );
+        assert_eq!(without_template_ends("<p>x</p>"), "<p>x</p>");
     }
 
     #[test]

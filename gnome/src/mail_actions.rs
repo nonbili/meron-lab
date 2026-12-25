@@ -303,6 +303,38 @@ impl Window {
                 names.insert(str_of(tag, "tag"));
             }
             let chosen = Rc::new(RefCell::new(had.clone()));
+            let had = Rc::new(RefCell::new(had));
+            // One renamed or deleted from its menu is so here at once, saved
+            // or not: under its old name, saving would bring it back.
+            let rows: Rc<RefCell<Vec<TagRow>>> = Rc::default();
+            let replaced: Replaced = {
+                let (w, line) = (Rc::downgrade(&w), line.clone());
+                let rows = rows.clone();
+                let (chosen, had) = (chosen.clone(), had.clone());
+                Rc::new(move |tag, to| {
+                    for tags in [&chosen, &had] {
+                        let mut tags = tags.borrow_mut();
+                        if tags.remove(tag) {
+                            tags.extend(to.map(str::to_string));
+                        }
+                    }
+                    // Renamed to one that is listed: its switch says so.
+                    let other = rows
+                        .borrow()
+                        .iter()
+                        .find(|(name, _)| Some(name.as_str()) == to)
+                        .and_then(|(_, row)| row.upgrade());
+                    if let (Some(row), Some(to)) = (other, to) {
+                        let on = chosen.borrow().contains(to);
+                        row.set_active(on);
+                    }
+                    let tags = with_replaced(&line.tags.borrow(), tag, to);
+                    line.tags.replace(tags);
+                    if let Some(w) = w.upgrade() {
+                        line.draw(&w);
+                    }
+                })
+            };
             let new = adw::EntryRow::builder().title("New Tag").build();
             let group = adw::PreferencesGroup::new();
             group.add(&new);
@@ -310,9 +342,10 @@ impl Window {
                 let row = adw::SwitchRow::builder()
                     .title(&tag)
                     .use_markup(false)
-                    .active(had.contains(&tag))
+                    .active(had.borrow().contains(&tag))
                     .build();
-                row.add_prefix(&w.tag_menu(&tag, &row));
+                row.add_prefix(&w.tag_menu(&tag, &row, &replaced));
+                rows.borrow_mut().push((tag.clone(), row.downgrade()));
                 let (chosen, tag) = (chosen.clone(), tag);
                 row.connect_active_notify(move |row| {
                     if row.is_active() {
@@ -325,6 +358,7 @@ impl Window {
             }
             let (sender, typed) = (w.clone(), new.clone());
             let send = move || {
+                let had = had.borrow();
                 let mut wanted = chosen.borrow().clone();
                 wanted.extend(typed.text().split(',').filter_map(tag_of));
                 let add: Vec<&String> = wanted.difference(&had).collect();
@@ -351,19 +385,31 @@ impl Window {
                 }
             };
             let (dialog, done) = crate::feeds::form("Tags", "Save", &[&group], send);
-            new.connect_entry_activated(move |_| done.emit_clicked());
+            // The button keeps the entry, which mustn't keep the button.
+            let done = done.downgrade();
+            new.connect_entry_activated(move |_| {
+                if let Some(done) = done.upgrade() {
+                    done.emit_clicked();
+                }
+            });
             dialog.present(Some(&w.front()));
             new.grab_focus();
         });
     }
 
     /// Rename or delete a tag wherever it is.
-    fn tag_menu(self: &Rc<Self>, tag: &str, row: &adw::SwitchRow) -> gtk::MenuButton {
+    fn tag_menu(
+        self: &Rc<Self>,
+        tag: &str,
+        row: &adw::SwitchRow,
+        replaced: &Replaced,
+    ) -> gtk::MenuButton {
         let change = |delete: bool| -> Rc<dyn Fn()> {
             let (w, tag, row) = (Rc::downgrade(self), tag.to_string(), row.downgrade());
+            let replaced = replaced.clone();
             Rc::new(move || {
                 let Some(w) = w.upgrade() else { return };
-                let (tag, row) = (tag.clone(), row.clone());
+                let (tag, row, replaced) = (tag.clone(), row.clone(), replaced.clone());
                 glib::spawn_future_local(async move {
                     let to = if delete {
                         let title = format!("Delete the Tag {tag}?");
@@ -384,11 +430,16 @@ impl Window {
                     let queries = w.saved_searches();
                     let params = json!({ "tag": tag, "to": to, "queries": queries });
                     match w.core.call("mail.replaceTag", params).await {
-                        Ok(result) => w.follow_searches(&queries, &result["queries"]),
+                        Ok(result) => {
+                            w.follow_searches(&queries, &result["queries"]);
+                            // The core has changed those of smart folders.
+                            w.reread_views();
+                        }
                         Err(err) => {
                             return w.say_in_front(&format!("Couldn't change the tag: {err}"));
                         }
                     }
+                    replaced(&tag, to.as_deref());
                     // Saved for every message already: the dialog has
                     // nothing left to say about this one.
                     if let Some(row) = row.upgrade() {
@@ -461,10 +512,11 @@ impl Window {
 
     /// The starred conversations and posts, as a page of threads: the latest,
     /// or the latest of `account`. The core gives every account's together, so
-    /// for one it is read on until enough of them are its own.
-    pub async fn starred(&self, query: &str, account: Option<&str>) -> Result<Value, String> {
+    /// for one it is read on until enough of them are its own. `params` has
+    /// the search and the list's filter.
+    pub async fn starred(&self, mut params: Value, account: Option<&str>) -> Result<Value, String> {
         const PAGE: usize = 200;
-        let mut params = json!({ "query": query, "limit": PAGE });
+        params["limit"] = json!(PAGE);
         let mut threads: Vec<Value> = Vec::new();
         loop {
             let page = self.core.call("mail.starredItems", params.clone()).await?;
@@ -487,8 +539,15 @@ impl Window {
     fn show_tag(self: &Rc<Self>, tag: &str, account: &str) {
         self.show_board(false);
         // The mailbox shown may have changed under its tab since.
-        let elsewhere =
-            matches!(&*self.mailbox.borrow(), Mailbox::Account { id, .. } if id != account);
+        // A smart folder would only be searched for what it has itself.
+        let elsewhere = match &*self.mailbox.borrow() {
+            Mailbox::Account { id, .. } => id != account,
+            Mailbox::View { .. } => true,
+            // Which may be left out of the unified list.
+            Mailbox::Unified => self
+                .account(account)
+                .is_some_and(|account| account["included_in_unified"] == false),
+        };
         if elsewhere {
             let name = {
                 let accounts = self.accounts.borrow();
@@ -515,6 +574,28 @@ impl Window {
         // The search may be the one there was, which says nothing new.
         self.clone().load_threads(Load::Show);
     }
+}
+
+/// A tag's name, and its switch in the dialog.
+type TagRow = (String, glib::WeakRef<adw::SwitchRow>);
+
+/// Told a tag's name, and its new one unless it was deleted.
+type Replaced = Rc<dyn Fn(&str, Option<&str>)>;
+
+/// `tags` with `tag` called `to`, or gone, and none twice.
+fn with_replaced(tags: &[String], tag: &str, to: Option<&str>) -> Vec<String> {
+    let mut now: Vec<String> = Vec::new();
+    for known in tags {
+        let name = if known == tag {
+            to
+        } else {
+            Some(known.as_str())
+        };
+        if let Some(name) = name.filter(|name| !now.iter().any(|one| one == name)) {
+            now.push(name.to_string());
+        }
+    }
+    now
 }
 
 /// The pills of a conversation's tags, drawn again as they change.
@@ -551,6 +632,15 @@ impl TagLine {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_replaced_tag_is_there_once() {
+        let tags = ["a".to_string(), "b".to_string()];
+        assert_eq!(with_replaced(&tags, "a", Some("c")), ["c", "b"]);
+        assert_eq!(with_replaced(&tags, "a", Some("b")), ["b"]);
+        assert_eq!(with_replaced(&tags, "a", None), ["b"]);
+        assert_eq!(with_replaced(&tags, "x", Some("y")), ["a", "b"]);
+    }
 
     #[test]
     fn a_tag_is_kept_as_one_word() {

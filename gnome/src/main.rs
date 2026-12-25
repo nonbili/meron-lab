@@ -1623,7 +1623,14 @@ impl Window {
             // An account's folder is read from the account itself, the unified
             // view from every account's at once.
             let result = match account.as_ref() {
-                _ if shown == Shown::Starred => self.starred(&query, account.as_deref()).await,
+                _ if shown == Shown::Starred => {
+                    let asked = json!({
+                        "query": query,
+                        "filter": filter.name(),
+                        "attachments": with_files,
+                    });
+                    self.starred(asked, account.as_deref()).await
+                }
                 Some(id) => self.clone().load_account(id, &shown, load, params).await,
                 None => {
                     let role = match &shown {
@@ -1723,7 +1730,7 @@ impl Window {
                 // The conversation being read stays, though it isn't unread
                 // any more, as in Meron.
                 Some(open) if filtered && load != Load::Show => {
-                    keeping(&shown_threads, threads, open)
+                    keeping(&shown_threads, threads, open, filter)
                 }
                 _ => threads,
             };
@@ -3189,9 +3196,10 @@ const PREVIEW_HINT: &str = "Follows the selection in the list";
 /// Call `then` with the index of a row double-clicked in `list`.
 pub fn on_double_click(list: &gtk::ListBox, then: impl Fn(usize) + 'static) {
     let click = gtk::GestureClick::new();
-    let rows = list.clone();
+    let rows = list.downgrade();
     click.connect_pressed(move |_, presses, _, y| {
         if presses == 2
+            && let Some(rows) = rows.upgrade()
             && let Some(row) = rows.row_at_y(y as i32)
         {
             then(row.index() as usize);
@@ -3332,16 +3340,22 @@ fn scrolled(child: &impl IsA<gtk::Widget>) -> gtk::ScrolledWindow {
         .build()
 }
 
-/// The row for Starred in the folder switcher.
 /// The list as `now` has it, with the conversation `open` where `before` had
-/// it, should it be gone.
-fn keeping(before: &[Value], mut now: Vec<Value>, open: &str) -> Vec<Value> {
+/// it, should it be gone: it no longer is what `filter` lets through.
+fn keeping(before: &[Value], mut now: Vec<Value>, open: &str, filter: board::Filter) -> Vec<Value> {
     let is_open = |thread: &Value| str_of(thread, "thread_id") == open;
     if !now.iter().any(is_open)
         && let Some(at) = before.iter().position(is_open)
     {
         let mut thread = before[at].clone();
-        thread["unread_count"] = json!(0);
+        match filter {
+            board::Filter::Unread => thread["unread_count"] = json!(0),
+            board::Filter::Starred => {
+                thread["starred"] = json!(false);
+                thread["has_starred_items"] = json!(false);
+            }
+            board::Filter::All => {}
+        }
         now.insert(at.min(now.len()), thread);
     }
     now

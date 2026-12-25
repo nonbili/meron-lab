@@ -550,7 +550,12 @@ impl Window {
     }
 
     /// The same for a message being written already.
-    pub fn compose_from(self: &Rc<Self>, draft: Draft, opening: Opening) -> bool {
+    pub fn compose_from(self: &Rc<Self>, mut draft: Draft, opening: Opening) -> bool {
+        // Local Folders send nothing: an answer to mail there goes out from
+        // any account, as in Meron.
+        if draft.account == "local" {
+            draft.account.clear();
+        }
         let accounts: Vec<Value> = self
             .accounts
             .borrow()

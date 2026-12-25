@@ -121,6 +121,14 @@ pub fn sign_reply(body: &str, signature: &str) -> String {
     }
 }
 
+/// Where `signature` is in the text, with the blank line before it.
+pub fn place(body: &str, signature: &str) -> Option<usize> {
+    let block = format!("\n\n{signature}");
+    body.match_indices(&block)
+        .map(|(at, _)| at)
+        .find(|at| matches!(body[at + block.len()..].chars().next(), None | Some('\n')))
+}
+
 /// The text with the signature `old`, where this app put it, changed for
 /// `new`, as the message goes to another account. None when it isn't there
 /// as it was: what was edited is the user's. An unsigned text is signed.
@@ -128,11 +136,8 @@ pub fn swap(body: &str, old: &str, new: &str) -> Option<String> {
     if old.is_empty() {
         return Some(sign(body, new));
     }
+    let at = place(body, old)?;
     let block = format!("\n\n{old}");
-    let at = body
-        .match_indices(&block)
-        .map(|(at, _)| at)
-        .find(|at| matches!(body[at + block.len()..].chars().next(), None | Some('\n')))?;
     let signed = if new.is_empty() {
         String::new()
     } else {

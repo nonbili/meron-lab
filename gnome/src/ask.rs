@@ -336,7 +336,12 @@ pub fn file_name(name: &str, extension: &str) -> String {
     let name = name.split_whitespace().collect::<Vec<_>>().join(" ");
     let name = name.trim_matches('.').trim();
     let name = if name.is_empty() { "Untitled" } else { name };
-    format!("{name}.{extension}")
+    // File systems count bytes, up to 255 with what is put around the name.
+    let end = (0..=name.len().min(180))
+        .rev()
+        .find(|at| name.is_char_boundary(*at))
+        .unwrap_or_default();
+    format!("{}.{extension}", name[..end].trim_end())
 }
 
 /// Something a menu offers: what it says, and what it does.
@@ -405,6 +410,8 @@ mod tests {
         assert_eq!(file_name("Re: a/b", "eml"), "Re a b.eml");
         assert_eq!(file_name(" ../ ", "ics"), "Untitled.ics");
         assert!(file_name(&"é".repeat(300), "eml").len() < 200);
+        assert!(file_name(&"🌱".repeat(300), "eml").len() < 200);
+        assert!(file_name(&"庭".repeat(300), "eml").len() < 200);
     }
 
     #[test]

@@ -357,12 +357,18 @@ impl Window {
             .set_show_week_numbers(self.prefs.week_numbers());
     }
 
-    /// Change a setting, and what is drawn by it. Whether it took.
+    /// Change a setting, and what is drawn by it. Whether it took. It reads as
+    /// changed from the start, so a change made to it meanwhile adds to this
+    /// one.
     pub async fn change_pref(self: &Rc<Self>, key: &str, value: Value) -> bool {
+        let before = self.prefs.get(key);
+        self.prefs.put(key, value.clone());
         if !self.set_pref(key, value.clone()).await {
+            if self.prefs.get(key) == value {
+                self.prefs.put(key, before);
+            }
             return false;
         }
-        self.prefs.put(key, value);
         self.follow_prefs();
         match key {
             AVATARS | PREVIEW => {
@@ -589,31 +595,44 @@ impl Window {
             .title("Top of Conversation")
             .subtitle("What isn't there is in the conversation's menu")
             .build();
-        self.fill_toolbar(&toolbar, &Rc::default());
+        let pinned = Rc::new(RefCell::new(prefs.toolbar()));
+        self.fill_toolbar(&toolbar, &pinned, &Rc::default());
         group.add(&toolbar);
         group
     }
 
     /// What can be at the top of a conversation: what is, in its order, then
-    /// the rest, each with a switch.
+    /// the rest, each with a switch. `chosen` has each change at once, so one
+    /// made while another is being kept adds to it.
     fn fill_toolbar(
         self: &Rc<Self>,
         list: &adw::ExpanderRow,
+        chosen: &Rc<RefCell<Vec<&'static str>>>,
         rows: &Rc<RefCell<Vec<adw::ActionRow>>>,
     ) {
         for row in rows.take() {
             list.remove(&row);
         }
-        let pinned = self.prefs.toolbar();
+        let pinned = chosen.borrow().clone();
         let change = {
-            let (w, list, rows) = (Rc::downgrade(self), list.downgrade(), rows.clone());
-            Rc::new(move |tools: Vec<&'static str>| {
-                let (w, list, rows) = (w.clone(), list.clone(), rows.clone());
+            let (w, list) = (Rc::downgrade(self), list.downgrade());
+            let (chosen, rows) = (chosen.clone(), rows.clone());
+            Rc::new(move |edit: &dyn Fn(&mut Vec<&'static str>)| {
+                edit(&mut chosen.borrow_mut());
+                let (w, list) = (w.clone(), list.clone());
+                let (chosen, rows) = (chosen.clone(), rows.clone());
                 glib::spawn_future_local(async move {
                     let Some(w) = w.upgrade() else { return };
-                    w.change_pref(TOOLBAR, json!(tools)).await;
-                    if let Some(list) = list.upgrade() {
-                        w.fill_toolbar(&list, &rows);
+                    let draw = || {
+                        if let Some(list) = list.upgrade() {
+                            w.fill_toolbar(&list, &chosen, &rows);
+                        }
+                    };
+                    draw();
+                    let tools = chosen.borrow().clone();
+                    if !w.change_pref(TOOLBAR, json!(tools)).await {
+                        chosen.replace(w.prefs.toolbar());
+                        draw();
                     }
                 });
             })
@@ -639,13 +658,14 @@ impl Window {
                     .visible(is_pinned)
                     .sensitive(to.is_some())
                     .build();
-                let (change, pinned) = (change.clone(), pinned.clone());
+                let change = change.clone();
                 button.connect_clicked(move |_| {
-                    if let Some(to) = to {
-                        let mut pinned = pinned.clone();
-                        pinned.swap(at, to);
-                        change(pinned);
-                    }
+                    change(&|pinned| {
+                        let at = pinned.iter().position(|pinned| pinned == id);
+                        if let (Some(at), Some(to)) = (at, to.filter(|to| *to < pinned.len())) {
+                            pinned.swap(at, to);
+                        }
+                    });
                 });
                 row.add_suffix(&button);
             }
@@ -653,14 +673,15 @@ impl Window {
                 .valign(gtk::Align::Center)
                 .active(is_pinned)
                 .build();
-            let (change, pinned) = (change.clone(), pinned.clone());
+            let change = change.clone();
             switch.connect_active_notify(move |switch| {
-                let mut pinned = pinned.clone();
-                pinned.retain(|pinned| pinned != id);
-                if switch.is_active() {
-                    pinned.push(id);
-                }
-                change(pinned);
+                let on = switch.is_active();
+                change(&|pinned| {
+                    pinned.retain(|pinned| pinned != id);
+                    if on {
+                        pinned.push(id);
+                    }
+                });
             });
             row.add_suffix(&switch);
             row.set_activatable_widget(Some(&switch));
@@ -751,6 +772,9 @@ impl Window {
             .title("Accounts")
             .subtitle("Mail of one left out is still in the unified inbox")
             .build();
+        // Has each change at once, so one made while another is being kept
+        // adds to it.
+        let hidden = Rc::new(RefCell::new(prefs.list(HIDDEN_ACCOUNTS)));
         for account in self.accounts.borrow().iter() {
             let id = str_of(account, "id");
             let row = adw::SwitchRow::builder()
@@ -758,14 +782,26 @@ impl Window {
                 .use_markup(false)
                 .active(!prefs.hides(&id))
                 .build();
-            let w = Rc::downgrade(self);
+            let (w, hidden) = (Rc::downgrade(self), hidden.clone());
+            let putting_back = Rc::new(Cell::new(false));
             row.connect_active_notify(move |row| {
-                let (Some(w), shown, id) = (w.upgrade(), row.is_active(), id.clone()) else {
+                if putting_back.get() {
                     return;
-                };
+                }
+                let Some(w) = w.upgrade() else { return };
+                let shown = row.is_active();
+                let next = with_item(hidden.take(), &id, !shown);
+                hidden.replace(next.clone());
+                let (row, id) = (row.clone(), id.clone());
+                let (hidden, putting_back) = (hidden.clone(), putting_back.clone());
                 glib::spawn_future_local(async move {
-                    let hidden = with_item(w.prefs.list(HIDDEN_ACCOUNTS), &id, !shown);
-                    w.change_pref(HIDDEN_ACCOUNTS, json!(hidden)).await;
+                    if !w.change_pref(HIDDEN_ACCOUNTS, json!(next)).await {
+                        let before = with_item(hidden.take(), &id, shown);
+                        hidden.replace(before);
+                        putting_back.set(true);
+                        row.set_active(!shown);
+                        putting_back.set(false);
+                    }
                 });
             });
             accounts.add_row(&row);
@@ -782,40 +818,58 @@ impl Window {
                 "No new-mail notifications during these hours, every day. Mail still arrives.",
             )
             .build();
-        let rows: Rc<RefCell<Vec<gtk::Widget>>> = Rc::default();
-        self.fill_quiet_hours(&group, &rows);
+        let ranges = Rc::new(RefCell::new(self.stored_quiet_hours()));
+        self.fill_quiet_hours(&group, &ranges, &Rc::default());
         group
     }
 
+    fn stored_quiet_hours(&self) -> Vec<Value> {
+        self.prefs
+            .get(QUIET_HOURS)
+            .as_array()
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    /// `ranges` has each change at once: a time is kept as its entry is left,
+    /// which may be for a button that changes them too.
     fn fill_quiet_hours(
         self: &Rc<Self>,
         group: &adw::PreferencesGroup,
+        ranges: &Rc<RefCell<Vec<Value>>>,
         rows: &Rc<RefCell<Vec<gtk::Widget>>>,
     ) {
         for row in rows.take() {
             group.remove(&row);
         }
-        let ranges = self
-            .prefs
-            .get(QUIET_HOURS)
-            .as_array()
-            .cloned()
-            .unwrap_or_default();
-        // Keeps the ranges, then draws them as they are now.
+        // Keeps the ranges as they are now. The rows are only drawn again when
+        // there are more or fewer: a time may be being typed in one.
         let keep = {
-            let (w, group, rows) = (Rc::downgrade(self), group.downgrade(), rows.clone());
-            Rc::new(move |ranges: Vec<Value>| {
-                let (w, group, rows) = (w.clone(), group.clone(), rows.clone());
+            let (w, group) = (Rc::downgrade(self), group.downgrade());
+            let (ranges, rows) = (ranges.clone(), rows.clone());
+            Rc::new(move |redraw: bool| {
+                let (w, group) = (w.clone(), group.clone());
+                let (ranges, rows) = (ranges.clone(), rows.clone());
                 glib::spawn_future_local(async move {
                     let Some(w) = w.upgrade() else { return };
-                    w.change_pref(QUIET_HOURS, json!(ranges)).await;
-                    if let Some(group) = group.upgrade() {
-                        w.fill_quiet_hours(&group, &rows);
+                    let draw = || {
+                        if let Some(group) = group.upgrade() {
+                            w.fill_quiet_hours(&group, &ranges, &rows);
+                        }
+                    };
+                    if redraw {
+                        draw();
+                    }
+                    let now = ranges.borrow().clone();
+                    if !w.change_pref(QUIET_HOURS, json!(now)).await {
+                        ranges.replace(w.stored_quiet_hours());
+                        draw();
                     }
                 });
             })
         };
-        for (at, range) in ranges.iter().enumerate() {
+        let drawn = ranges.borrow().clone();
+        for (at, range) in drawn.iter().enumerate() {
             let row = adw::ActionRow::builder().title("From").build();
             for (key, tooltip) in [("start", "From"), ("end", "Until")] {
                 let entry = gtk::Entry::builder()
@@ -828,16 +882,23 @@ impl Window {
                 // Kept once it is a time: with Enter, or as the entry is left.
                 let commit = {
                     let (keep, ranges, entry) = (keep.clone(), ranges.clone(), entry.downgrade());
+                    let rows = rows.clone();
                     move || {
                         let Some(entry) = entry.upgrade() else { return };
-                        let was = str_of(&ranges[at], key);
-                        match clock(&entry.text()) {
-                            Some(time) if time != was => {
-                                let mut ranges = ranges.clone();
-                                ranges[at][key] = json!(time);
-                                keep(ranges);
-                            }
-                            _ => entry.set_text(&was),
+                        // Left because its row is taken away: `at` may be
+                        // another's by now.
+                        if rows.borrow().is_empty() || entry.root().is_none() {
+                            return;
+                        }
+                        let Some(was) = ranges.borrow().get(at).map(|range| str_of(range, key))
+                        else {
+                            return;
+                        };
+                        let time = clock(&entry.text()).unwrap_or_else(|| was.clone());
+                        entry.set_text(&time);
+                        if time != was {
+                            ranges.borrow_mut()[at][key] = json!(time);
+                            keep(false);
                         }
                     }
                 };
@@ -858,9 +919,10 @@ impl Window {
                 .build();
             let (keeping, changed) = (keep.clone(), ranges.clone());
             on.connect_active_notify(move |on| {
-                let mut ranges = changed.clone();
-                ranges[at]["enabled"] = json!(on.is_active());
-                keeping(ranges);
+                if let Some(range) = changed.borrow_mut().get_mut(at) {
+                    range["enabled"] = json!(on.is_active());
+                }
+                keeping(false);
             });
             let remove = gtk::Button::builder()
                 .icon_name("user-trash-symbolic")
@@ -870,9 +932,10 @@ impl Window {
                 .build();
             let (keeping, left) = (keep.clone(), ranges.clone());
             remove.connect_clicked(move |_| {
-                let mut ranges = left.clone();
-                ranges.remove(at);
-                keeping(ranges);
+                if at < left.borrow().len() {
+                    left.borrow_mut().remove(at);
+                }
+                keeping(true);
             });
             row.add_suffix(&on);
             row.add_suffix(&remove);
@@ -883,10 +946,11 @@ impl Window {
             .title("Add Range")
             .start_icon_name("list-add-symbolic")
             .build();
+        let ranges = ranges.clone();
         add.connect_activated(move |_| {
-            let mut ranges = ranges.clone();
-            ranges.push(json!({ "enabled": true, "start": "22:00", "end": "07:00" }));
-            keep(ranges);
+            let range = json!({ "enabled": true, "start": "22:00", "end": "07:00" });
+            ranges.borrow_mut().push(range);
+            keep(true);
         });
         group.add(&add);
         rows.borrow_mut().push(add.upcast());

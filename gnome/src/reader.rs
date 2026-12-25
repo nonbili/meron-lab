@@ -152,10 +152,17 @@ impl Window {
                 && let Some(draft) = messages
                     .last()
                     .filter(|draft| str_of(draft, "references").trim().is_empty())
-                && self.edit_draft(&ids, draft).await
             {
-                self.drop_pick();
-                return;
+                let wanted = || self.still_wanted(&thread_id, target, opened);
+                let edited = self.edit_draft(&ids, draft, wanted).await;
+                // Another may have been picked while its files were copied.
+                let still = self.still_wanted(&thread_id, target, opened);
+                if edited && self.open_thread_id.borrow().as_deref() == Some(&*thread_id) {
+                    self.drop_pick();
+                }
+                if edited || !still {
+                    return;
+                }
             }
             let starred = thread["starred"].as_bool().unwrap_or(false);
             let place = Place::of(&thread, &ids);
@@ -350,17 +357,8 @@ impl Window {
             .any(|message| !str_of(message, "body_html").is_empty())
             .then(|| fill.clone());
         let (header, actions, more) = self.clone().conversation_header(
-            ids,
-            thread_id,
-            subject,
-            &messages.borrow(),
-            starred,
-            &other,
-            &reply,
-            &forward,
-            place,
-            formatting,
-            stack,
+            ids, thread_id, subject, &messages, starred, &other, &reply, &forward, place,
+            formatting, stack,
         );
         column.append(&header);
         column.append(&bubbles);
@@ -385,25 +383,30 @@ impl Window {
                 }
             })
         };
-        let reply = self.quick_reply(
-            &other,
-            &reply,
-            crate::compose::reply_all_extras(messages.borrow().as_slice()),
-            sent,
-        );
+        // As in Meron, Local Folders have no box: they send nothing
+        // themselves, so an answer is written in the full editor.
+        let reply = (ids.account != "local").then(|| {
+            self.quick_reply(
+                &other,
+                &reply,
+                crate::compose::reply_all_extras(messages.borrow().as_slice()),
+                sent,
+            )
+        });
         // The box, or the buttons in its place. With neither, the box comes
         // when it is asked for by its key.
         let footer = gtk::Box::new(gtk::Orientation::Vertical, 0);
-        footer.append(&reply);
-        match self.prefs.footer() {
-            "actions" => {
-                let bar = action_bar(&actions, &more);
-                footer.append(&bar);
-                reply.set_visible(false);
+        let choice = self.prefs.footer();
+        if let Some(reply) = &reply {
+            footer.append(reply);
+            reply.set_visible(!matches!(choice, "actions" | "none"));
+        }
+        if choice == "actions" {
+            let bar = action_bar(&actions, &more);
+            footer.append(&bar);
+            if let Some(reply) = &reply {
                 reply.connect_visible_notify(move |reply| bar.set_visible(!reply.is_visible()));
             }
-            "none" => reply.set_visible(false),
-            _ => {}
         }
         let width = gtk::SizeGroup::new(gtk::SizeGroupMode::Horizontal);
         width.add_widget(&column);
@@ -602,7 +605,7 @@ impl Window {
         ids: &MailThread,
         thread_id: &str,
         subject: &str,
-        messages: &[Value],
+        conversation: &Rc<RefCell<Vec<Value>>>,
         starred: bool,
         other: &str,
         reply: &Draft,
@@ -611,6 +614,16 @@ impl Window {
         formatting: Option<ShowFormatted>,
         stack: Option<Rc<Stack>>,
     ) -> (gtk::Box, gtk::Box, gtk::Box) {
+        let messages = conversation.borrow();
+        let messages = messages.as_slice();
+        // The messages as they are by then, with replies sent from here.
+        let as_shown = {
+            let shown = Rc::downgrade(conversation);
+            move || {
+                let shown = shown.upgrade();
+                shown.map(|all| all.borrow().clone()).unwrap_or_default()
+            }
+        };
         let mut people: Vec<String> = Vec::new();
         for message in messages {
             let name = sender_name(message);
@@ -659,7 +672,7 @@ impl Window {
                 self.clone(),
                 json!({ "thread_id": thread_id, "account_id": ids.account }),
             );
-            spam.connect_clicked(move |_| w.mark_spam(&thread));
+            spam.connect_clicked(move |button| w.mark_spam(&thread, Some(button.clone().upcast())));
             tools.push(("spam", spam));
         }
         let delete = round_button(
@@ -777,12 +790,12 @@ impl Window {
         tools.push(("star", star.upcast()));
 
         let print = round_button("document-print-symbolic", "Print…");
-        let (w, all) = (self.clone(), messages.to_vec());
-        print.connect_clicked(move |_| w.print_messages(&all));
+        let (w, all) = (self.clone(), as_shown.clone());
+        print.connect_clicked(move |_| w.print_messages(&all()));
         tools.push(("print", print));
         let save = round_button("document-save-symbolic", "Save as File…");
-        let (w, all) = (self.clone(), messages.to_vec());
-        save.connect_clicked(move |_| w.save_messages(&all));
+        let (w, all) = (self.clone(), as_shown);
+        save.connect_clicked(move |_| w.save_messages(&all()));
         tools.push(("saveEml", save));
         let window = round_button("window-new-symbolic", "Open in New Window");
         let (w, of, name) = (self.clone(), ids.clone(), subject.to_string());
@@ -822,6 +835,13 @@ impl Window {
                     .build(),
             )
             .build();
+        // What is in the menu must not hold it: a closed conversation would
+        // stay in memory with it.
+        let close = |menu: &glib::WeakRef<gtk::MenuButton>| {
+            if let Some(menu) = menu.upgrade() {
+                menu.popdown();
+            }
+        };
         more.add_css_class("flat");
         more.add_css_class("circular");
         let item = |icon: &str, text: &str| {
@@ -841,9 +861,9 @@ impl Window {
         let reply_button = item("mail-reply-sender-symbolic", "Reply");
         reply_button.set_widget_name(hotkeys::REPLY);
         let (w, draft) = (self.clone(), reply.clone());
-        let menu = more.clone();
+        let menu = more.downgrade();
         reply_button.connect_clicked(move |_| {
-            menu.popdown();
+            close(&menu);
             w.compose(draft.clone());
         });
         let extras = crate::compose::reply_all_extras(messages);
@@ -854,18 +874,18 @@ impl Window {
                 cc: crate::compose::cc_with(&reply.cc, &extras),
                 ..reply.clone()
             };
-            let (w, menu) = (self.clone(), more.clone());
+            let (w, menu) = (self.clone(), more.downgrade());
             all_button.connect_clicked(move |_| {
-                menu.popdown();
+                close(&menu);
                 w.compose(draft.clone());
             });
         }
         let forward_button = item("mail-forward-symbolic", "Forward");
         forward_button.set_widget_name(hotkeys::FORWARD);
         let (w, draft) = (self.clone(), forward.clone());
-        let menu = more.clone();
+        let menu = more.downgrade();
         forward_button.connect_clicked(move |_| {
-            menu.popdown();
+            close(&menu);
             w.compose(draft.clone());
         });
         more_box.append(&gtk::Separator::new(gtk::Orientation::Horizontal));
@@ -888,10 +908,10 @@ impl Window {
         }
         if let Some(stack) = stack {
             let all = item("view-list-symbolic", "Expand All");
-            let menu = more.clone();
+            let menu = more.downgrade();
             let opening = stack.clone();
             all.connect_clicked(move |_| {
-                menu.popdown();
+                close(&menu);
                 opening.show_all(opening.any_closed());
             });
             more.popover().expect("popover set").connect_show(move |_| {
@@ -908,23 +928,25 @@ impl Window {
         // Only while the conversation is in the tab that follows the list.
         let keep = item("tab-new-symbolic", "Keep Open");
         let w = self.clone();
-        let menu = more.clone();
+        let menu = more.downgrade();
         keep.connect_clicked(move |_| {
-            menu.popdown();
+            close(&menu);
             w.keep_current();
         });
         let w = self.clone();
-        let (shown, owner) = (keep.clone(), more.clone());
-        more.popover()
-            .expect("popover set")
-            .connect_show(move |_| shown.set_visible(w.in_current_tab(&owner)));
+        let (shown, owner) = (keep.clone(), more.downgrade());
+        more.popover().expect("popover set").connect_show(move |_| {
+            if let Some(owner) = owner.upgrade() {
+                shown.set_visible(w.in_current_tab(&owner));
+            }
+        });
         let unread = item("mail-unread-symbolic", "Mark as Unread");
         unread.set_widget_name(hotkeys::UNREAD);
         let w = self.clone();
         let unread_ids = ids.clone();
-        let menu = more.clone();
+        let menu = more.downgrade();
         unread.connect_clicked(move |_| {
-            menu.popdown();
+            close(&menu);
             let w = w.clone();
             let params = with(unread_ids.params(), json!({ "seen": false }));
             glib::spawn_future_local(async move {
@@ -972,16 +994,20 @@ impl Window {
                 own.tooltip_text().unwrap_or_default(),
             );
             let entry = item(&icon, &text);
-            let (menu, pressed) = (more.downgrade(), own.clone());
+            let (menu, pressed) = (more.downgrade(), own.downgrade());
             entry.connect_clicked(move |_| {
                 if let Some(menu) = menu.upgrade() {
                     menu.popdown();
                 }
-                pressed.emit_clicked();
+                if let Some(pressed) = pressed.upgrade() {
+                    pressed.emit_clicked();
+                }
             });
             // A star says what pressing it would do now.
+            let entry = entry.downgrade();
             own.connect_tooltip_text_notify(move |own| {
-                if let Some(look) = entry.child().and_downcast::<adw::ButtonContent>() {
+                let look = entry.upgrade().and_then(|entry| entry.child());
+                if let Some(look) = look.and_downcast::<adw::ButtonContent>() {
                     look.set_label(&own.tooltip_text().unwrap_or_default());
                     look.set_icon_name(&own.icon_name().unwrap_or_default());
                 }
@@ -1069,17 +1095,21 @@ impl Window {
         let buffer = text.buffer();
         // Something to send: words, or files alone. The card says so, for
         // whatever would close it.
-        // The attachments keep this, so it holds them, and the card, weakly.
+        // The attachments, the text and the lock keep this, so it holds what
+        // it looks at weakly: a closed conversation would stay in memory.
         let slot = Rc::new(RefCell::new(Keeper::new(&self.core)));
         let can_send = {
             let keeper = Rc::downgrade(&slot);
             let (buffer, attachments, ready, unsent) = (
-                buffer.clone(),
+                buffer.downgrade(),
                 attachments.downgrade(),
-                send.clone(),
+                send.downgrade(),
                 card.downgrade(),
             );
             move || {
+                let (Some(buffer), Some(ready)) = (buffer.upgrade(), ready.upgrade()) else {
+                    return;
+                };
                 let words = !buffer
                     .text(&buffer.start_iter(), &buffer.end_iter(), false)
                     .trim()
@@ -1232,8 +1262,9 @@ impl Window {
         let (w, draft) = (self.clone(), reply.clone());
         let (sending_slot, starting) = (slot.clone(), new_keeper.clone());
         let plain_again = plain_again.clone();
-        let (sending, button) = (buffer.clone(), send.clone());
-        let (writing, to_full) = (text.clone(), full.clone());
+        // The button keeps this, which mustn't keep the button.
+        let (sending, button) = (buffer.clone(), send.downgrade());
+        let (writing, to_full) = (text.downgrade(), full.clone());
         let (files, attaching) = (attachments.clone(), attach.clone());
         // Whom it goes to opens the full editor, or changes the Cc: not while
         // the reply goes out.
@@ -1242,6 +1273,9 @@ impl Window {
         let (reply_secrecy, quoted) = (reply.secrecy.clone(), reply.quote.clone());
         let busy = Rc::new(Cell::new(false));
         let do_send = move || {
+            let (Some(button), Some(writing)) = (button.upgrade(), writing.upgrade()) else {
+                return;
+            };
             let body = sending
                 .text(&sending.start_iter(), &sending.end_iter(), false)
                 .to_string();
@@ -1278,8 +1312,8 @@ impl Window {
             let (w, sending, button, writing, to_full, attaching, files, busy, sent) = (
                 w.clone(),
                 sending.clone(),
-                button.clone(),
-                writing.clone(),
+                button,
+                writing,
                 to_full.clone(),
                 attaching.clone(),
                 files.clone(),
@@ -1533,7 +1567,13 @@ impl Window {
 
     /// Open a draft in the editor, carrying on where it was left. Whether it
     /// could: one that can't be read whole would lose the rest as it is saved.
-    async fn edit_draft(self: &Rc<Self>, ids: &MailThread, draft: &Value) -> bool {
+    /// It doesn't once it is no longer `wanted`.
+    async fn edit_draft(
+        self: &Rc<Self>,
+        ids: &MailThread,
+        draft: &Value,
+        wanted_still: impl Fn() -> bool,
+    ) -> bool {
         let id = str_of(draft, "message_id");
         if self.show_writing(&id) {
             return true;
@@ -1574,6 +1614,9 @@ impl Window {
             (Vec::new(), Some(err))
         });
         keeper.owns_files(copies.iter().map(|(path, _)| path.clone()).collect());
+        if !wanted_still() {
+            return false;
+        }
         if let Some(err) = failed {
             self.say(&format!(
                 "A file of this draft couldn't be read, so it can't be edited here: {err}"
@@ -1641,7 +1684,7 @@ impl Window {
                 .find(|message| is_draft(message) && str_of(message, "message_id") == id);
             match draft {
                 Some(draft) => {
-                    self.edit_draft(&ids, draft).await;
+                    self.edit_draft(&ids, draft, || true).await;
                 }
                 None => self.say("This draft was sent or deleted"),
             }
@@ -2360,9 +2403,11 @@ fn recipients_line(
         row.append(&label(&crate::compose::address_name(&entry), &[]));
         let copy = item(row.upcast_ref());
         copy.set_tooltip_text(Some(&entry));
-        let (added, show, menu) = (added.clone(), show.clone(), popover.clone());
+        let (added, show, menu) = (added.clone(), show.clone(), popover.downgrade());
         copy.connect_clicked(move |copy| {
-            menu.popdown();
+            if let Some(menu) = menu.upgrade() {
+                menu.popdown();
+            }
             copy.set_visible(false);
             added.borrow_mut().push(entry.clone());
             show();
@@ -2378,9 +2423,11 @@ fn recipients_line(
             .build()
             .upcast_ref(),
     );
-    let menu = popover.clone();
+    let menu = popover.downgrade();
     edit.connect_clicked(move |_| {
-        menu.popdown();
+        if let Some(menu) = menu.upgrade() {
+            menu.popdown();
+        }
         if full.is_sensitive() {
             full.emit_clicked();
         }

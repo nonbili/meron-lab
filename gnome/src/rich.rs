@@ -471,8 +471,9 @@ impl Reader {
                 self.in_item = true;
                 self.item = Some(match self.list.as_mut()? {
                     Some(number) => {
-                        *number += 1;
-                        format!("{}. ", *number - 1)
+                        let this = *number;
+                        *number = number.saturating_add(1);
+                        format!("{this}. ")
                     }
                     None => "• ".to_string(),
                 });
@@ -721,19 +722,27 @@ impl Rich {
     }
 
     /// Show the formatting of a signature on its text, where the message has
-    /// it.
+    /// it, and no other: what stayed of the one before may have had its own.
     pub fn show_signature(&self, html: &str) {
-        let Some(lines) = from_html(html).filter(|_| self.on.get()) else {
+        if !self.on.get() {
             return;
-        };
+        }
         let buffer = self.view.buffer();
         let whole = buffer.text(&buffer.start_iter(), &buffer.end_iter(), false);
         let signature = super::signature::to_text(html);
-        let block = format!("\n\n{signature}");
-        let Some(at) = whole.find(&block).filter(|_| !signature.is_empty()) else {
+        if signature.is_empty() {
+            return;
+        }
+        let Some(at) = super::signature::place(&whole, &signature) else {
             return;
         };
         let offset = whole[..at].chars().count() + 2;
+        let end = offset + signature.chars().count();
+        buffer.remove_all_tags(
+            &buffer.iter_at_offset(offset as i32),
+            &buffer.iter_at_offset(end as i32),
+        );
+        let lines = from_html(html).unwrap_or_default();
         // Its text has no blank lines between paragraphs, the lines do.
         let mut lines = lines.iter().filter(|line| !line.is_empty());
         let mut offset = offset;
@@ -1212,9 +1221,14 @@ impl Rich {
         let had = buffer.text(&from, &to, false).to_string();
         let (from, to) = (from.offset(), to.offset());
         let old = here.map(|(link, _, _)| link);
-        let text = adw::EntryRow::builder().title("Text").text(&had).build();
-        // One line would put several together: they stay as they are.
-        text.set_visible(!had.contains('\n'));
+        let text = adw::EntryRow::builder().title("Text").build();
+        // One line can't hold several: they stay as they are.
+        let several = had.contains('\n');
+        if several {
+            text.set_visible(false);
+        } else {
+            text.set_text(&had);
+        }
         let address = adw::EntryRow::builder()
             .title("Link Address")
             .text(old.as_deref().unwrap_or_default())
@@ -1237,7 +1251,7 @@ impl Rich {
                         } else {
                             text
                         };
-                        let text = (text != had).then_some(text);
+                        let text = (!several && text != had).then_some(text);
                         this.put_link(from, to, text.as_deref(), Some(&link));
                     }
                     Ok(())
@@ -1287,6 +1301,8 @@ impl Rich {
             buffer.delete(&mut first, &mut last);
             buffer.insert(&mut first, text);
             let from = buffer.iter_at_offset(from);
+            // Within another link, it came with that one's.
+            buffer.remove_all_tags(&from, &first);
             self.put_marks(&marks, &from, &first);
         } else {
             let mut at = first;
@@ -1295,8 +1311,10 @@ impl Rich {
                 let mut next = at;
                 next.forward_to_tag_toggle(None::<&gtk::TextTag>);
                 let end = if next > last { last } else { next };
-                if let Some(old) = marks_at(&at).link {
-                    buffer.remove_tag(&self.tag(&format!("{LINK}{old}")), &at, &end);
+                for tag in at.tags() {
+                    if tag.name().is_some_and(|name| name.starts_with(LINK)) {
+                        buffer.remove_tag(&tag, &at, &end);
+                    }
                 }
                 at = next;
             }

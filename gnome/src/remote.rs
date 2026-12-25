@@ -48,7 +48,7 @@ pub fn is_blocked(html: &str) -> bool {
     let allowed = html[policy.clone()]
         .split(';')
         .any(|directive| loads_media(directive) && directive.contains(" https:"));
-    let rest = &html[policy.end..];
+    let rest = html[policy.end..].to_ascii_lowercase();
     !allowed && (LOADS.iter().any(|start| rest.contains(start)) || rest.contains("url(\"http"))
 }
 
@@ -167,6 +167,7 @@ mod tests {
             "<a href=\"https://example.org\">x</a>"
         )));
         assert!(!is_blocked(PIXEL));
+        assert!(is_blocked(&page("'self' data:", &PIXEL.to_uppercase())));
     }
 
     #[test]

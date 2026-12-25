@@ -3,7 +3,7 @@
 //! way back.
 
 use super::reader::{MailThread, Place};
-use super::{Shown, Target, Window, ask, folders, is_feed_thread, label, str_of, thread_name};
+use super::{Target, Window, ask, folders, is_feed_thread, label, str_of, thread_name};
 use adw::prelude::*;
 use gtk::{gdk, glib};
 use serde_json::{Value, json};
@@ -181,10 +181,12 @@ fn nothing_done(result: &Value) -> Option<&'static str> {
     if result["already_archived"] == true {
         return Some("it is archived already");
     }
-    ["moved", "copied", "deleted"]
+    // A move of Local Folders counts what it copied too, which is none.
+    let counts: Vec<i64> = ["moved", "copied", "deleted"]
         .iter()
-        .any(|key| result[key].as_i64().is_some_and(|n| n <= 0))
-        .then_some("its messages weren't found")
+        .filter_map(|key| result[key].as_i64())
+        .collect();
+    (!counts.is_empty() && counts.iter().all(|n| *n <= 0)).then_some("its messages weren't found")
 }
 
 /// What puts the mail `result` tells was moved back where it was: exactly the
@@ -745,14 +747,20 @@ impl Window {
             })
         };
         let read = if is_unread(thread) {
-            ("Mark as Read", run(|w, t| w.do_to(t, Deed::Read(true))))
+            (
+                "Mark as Read",
+                run(|w, t| w.do_to(t, None, Deed::Read(true))),
+            )
         } else {
-            ("Mark as Unread", run(|w, t| w.do_to(t, Deed::Read(false))))
+            (
+                "Mark as Unread",
+                run(|w, t| w.do_to(t, None, Deed::Read(false))),
+            )
         };
         let star = if is_starred(thread) {
-            ("Unstar", run(|w, t| w.do_to(t, Deed::Star(false))))
+            ("Unstar", run(|w, t| w.do_to(t, None, Deed::Star(false))))
         } else {
-            ("Star", run(|w, t| w.do_to(t, Deed::Star(true))))
+            ("Star", run(|w, t| w.do_to(t, None, Deed::Star(true))))
         };
         let tab = (
             "Open in New Tab",
@@ -821,10 +829,10 @@ impl Window {
         let role = str_of(thread, "folder_role");
         let mut places = vec![("Save as File…", run(|w, t| w.save_threads(vec![t.clone()])))];
         if place.archivable {
-            places.push(("Archive", run(|w, t| w.do_to(t, Deed::Archive))));
+            places.push(("Archive", run(|w, t| w.do_to(t, None, Deed::Archive))));
         }
         if place.spammable {
-            places.push(("Mark as Spam", run(Window::mark_spam)));
+            places.push(("Mark as Spam", run(|w, t| w.mark_spam(t, None))));
         }
         let (w, moved, spot) = (Rc::downgrade(self), thread.clone(), *spot);
         places.push((
@@ -834,7 +842,7 @@ impl Window {
                 let (weak, thread) = (Rc::downgrade(&w), moved.clone());
                 let picker = w.folder_picker(&ids.account, Some(&ids.folder), move |to| {
                     if let Some(w) = weak.upgrade() {
-                        w.do_to(&thread, Deed::Place(to));
+                        w.do_to(&thread, None, Deed::Place(to));
                     }
                 });
                 show_over(&w.under_views, &spot, &picker);
@@ -848,16 +856,18 @@ impl Window {
         } else {
             "Move to Trash"
         };
-        let gone = vec![(delete, run(|w, t| w.do_to(t, Deed::Delete)))];
+        let gone = vec![(delete, run(|w, t| w.do_to(t, None, Deed::Delete)))];
         vec![marks, open, places, gone]
     }
 
-    /// Do one thing to one conversation, from its menu.
-    fn do_to(self: &Rc<Self>, thread: &Value, deed: Deed) {
+    /// Do one thing to one conversation, from its menu or from the button
+    /// `from` where it is shown.
+    fn do_to(self: &Rc<Self>, thread: &Value, from: Option<gtk::Widget>, deed: Deed) {
         let (w, thread) = (self.clone(), thread.clone());
         glib::spawn_future_local(async move {
             let place = Place::in_list(&thread);
-            if matches!(deed, Deed::Delete) && place.is_some_and(|place| place.delete_is_final) {
+            let for_good = place.is_some_and(|place| place.delete_is_final);
+            if matches!(deed, Deed::Delete) && for_good {
                 let body = "This conversation will be deleted for good. This can't be undone.";
                 if !ask::confirm(&w.front(), "Delete Forever?", body, "_Delete", true).await {
                     return;
@@ -868,10 +878,12 @@ impl Window {
                 let done = match &deed {
                     Deed::Archive => "Archived".to_string(),
                     Deed::Place(to) => format!("Moved to {}", to.path),
+                    _ if for_good => "Deleted".to_string(),
                     _ => "Moved to Trash".to_string(),
                 };
                 if let Some(ids) = MailThread::parse(&str_of(&thread, "thread_id")) {
-                    w.take_away(&ids, None, method, params, &done).await;
+                    w.take_away(&ids, from.as_ref(), method, params, &done)
+                        .await;
                 }
                 return;
             }
@@ -887,7 +899,7 @@ impl Window {
         });
     }
 
-    pub fn mark_spam(self: &Rc<Self>, thread: &Value) {
+    pub fn mark_spam(self: &Rc<Self>, thread: &Value, from: Option<gtk::Widget>) {
         let (w, thread) = (self.clone(), thread.clone());
         glib::spawn_future_local(async move {
             let account = str_of(&thread, "account_id");
@@ -899,6 +911,7 @@ impl Window {
             match folders::for_role(&listed, "junk") {
                 Some(folder) => w.do_to(
                     &thread,
+                    from,
                     Deed::Place(Destination {
                         account,
                         folder,
@@ -997,15 +1010,15 @@ impl Window {
         } else {
             self.threads.borrow().clone()
         };
-        // A draft opens in the editor, which nobody asked for.
-        let drafts = matches!(&*self.folder.borrow(), Shown::Role(role) if role.role == "drafts");
-        if drafts && !self.on_board() {
-            return false;
-        }
         let Some(next) = next_to(&threads, id) else {
             return false;
         };
         let next = threads[next].clone();
+        // A draft opens in the editor, which nobody asked for, whatever list
+        // it is in.
+        if str_of(&next, "folder_role") == "drafts" && str_of(&next, "account_id") != "local" {
+            return false;
+        }
         // One kept in a tab shows there, and the tab of this one closes.
         let kept = self
             .preview
@@ -1017,7 +1030,8 @@ impl Window {
 
     fn say_with_undo(self: &Rc<Self>, text: &str, back: Value) {
         let w = Rc::downgrade(self);
-        self.offer_undo(text, move || {
+        // A window of its own closed with the conversation.
+        self.offer_undo(&self.toasts, text, move || {
             let Some(w) = w.upgrade() else { return };
             let back = back.clone();
             glib::spawn_future_local(async move {
@@ -1034,8 +1048,13 @@ impl Window {
         });
     }
 
-    /// Say what was done, with a button that takes it back.
-    pub fn offer_undo(&self, text: &str, undo: impl Fn() + 'static) -> adw::Toast {
+    /// Say what was done, over `place`, with a button that takes it back.
+    pub fn offer_undo(
+        &self,
+        place: &adw::ToastOverlay,
+        text: &str,
+        undo: impl Fn() + 'static,
+    ) -> adw::Toast {
         let toast = adw::Toast::builder()
             .title(text)
             .use_markup(false)
@@ -1048,7 +1067,7 @@ impl Window {
             before.dismiss();
         }
         self.picks.undo.set(Some(&toast));
-        self.toasts.add_toast(toast.clone());
+        place.add_toast(toast.clone());
         toast
     }
 }
@@ -1159,6 +1178,9 @@ mod tests {
     fn what_found_nothing_says_so() {
         assert_eq!(nothing_done(&json!({ "ok": true, "moved": 1 })), None);
         assert!(nothing_done(&json!({ "moved": 0 })).is_some());
+        assert_eq!(nothing_done(&json!({ "moved": 2, "copied": 0 })), None);
+        assert_eq!(nothing_done(&json!({ "moved": 0, "copied": 2 })), None);
+        assert!(nothing_done(&json!({ "moved": 0, "copied": 0 })).is_some());
         let archived = json!({ "moved": 0, "already_archived": true });
         assert_eq!(nothing_done(&archived), Some("it is archived already"));
     }

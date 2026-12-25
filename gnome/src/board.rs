@@ -525,6 +525,37 @@ impl Window {
         field.options.scope.append(&label);
         field.options.scope.append(&self.board.scope_choice);
 
+        // While the columns are listed, the choice jumps to the first and back.
+        let listing = Rc::new(Cell::new(false));
+        let w = self.clone();
+        let filling = listing.clone();
+        let follow = Rc::new(move |choice: &gtk::DropDown| {
+            if filling.get() {
+                return;
+            }
+            let column = match choice.selected() {
+                0 | gtk::INVALID_LIST_POSITION => None,
+                at => w.board.columns.borrow().get(at as usize - 1).cloned(),
+            };
+            let changed = match (w.board.search_column.borrow().as_ref(), column.as_ref()) {
+                (Some(a), Some(b)) => !Rc::ptr_eq(a, b),
+                (a, b) => a.is_some() != b.is_some(),
+            };
+            w.board.save_sensitive(
+                column
+                    .as_ref()
+                    .is_some_and(|column| column.spec.query.is_none() && !column.spec.starred()),
+            );
+            *w.board.search_column.borrow_mut() = column;
+            if changed && !w.board.search.text().is_empty() {
+                w.clone().load_board();
+            }
+        });
+        let chosen = follow.clone();
+        self.board
+            .scope_choice
+            .connect_selected_notify(move |choice| chosen(choice));
+
         // The choice lists the columns there are when the options open.
         let w = self.clone();
         field
@@ -543,32 +574,12 @@ impl Window {
                         .position(|c| Rc::ptr_eq(c, column))
                         .map(|at| at as u32 + 1)
                 });
-                w.board
-                    .scope_choice
-                    .set_model(Some(&gtk::StringList::new(&names)));
-                w.board.scope_choice.set_selected(chosen.unwrap_or(0));
-            });
-        let w = self.clone();
-        self.board
-            .scope_choice
-            .connect_selected_notify(move |choice| {
-                let column = match choice.selected() {
-                    0 | gtk::INVALID_LIST_POSITION => None,
-                    at => w.board.columns.borrow().get(at as usize - 1).cloned(),
-                };
-                let changed = match (w.board.search_column.borrow().as_ref(), column.as_ref()) {
-                    (Some(a), Some(b)) => !Rc::ptr_eq(a, b),
-                    (a, b) => a.is_some() != b.is_some(),
-                };
-                w.board.save_sensitive(
-                    column.as_ref().is_some_and(|column| {
-                        column.spec.query.is_none() && !column.spec.starred()
-                    }),
-                );
-                *w.board.search_column.borrow_mut() = column;
-                if changed && !w.board.search.text().is_empty() {
-                    w.clone().load_board();
-                }
+                let choice = &w.board.scope_choice;
+                listing.set(true);
+                choice.set_model(Some(&gtk::StringList::new(&names)));
+                choice.set_selected(chosen.unwrap_or(0));
+                listing.set(false);
+                follow(choice);
             });
         self.board.save_sensitive(false);
 
@@ -872,10 +883,11 @@ impl Window {
             };
             kept.push(column);
         }
+        let mut fewer = false;
         for column in &old {
             if !kept.iter().any(|other| Rc::ptr_eq(other, column)) {
                 self.board.columns_box.remove(&column.widget);
-                self.clear_picks();
+                fewer = true;
             }
         }
         let mut before: Option<gtk::Box> = None;
@@ -897,6 +909,10 @@ impl Window {
             self.board.search_column.replace(None);
         }
         self.board.columns.replace(kept);
+        if fewer {
+            // With the columns in place, which it goes through.
+            self.clear_picks();
+        }
     }
 
     /// Have the core watch the folders on screen, as it only does inboxes by
@@ -1089,17 +1105,23 @@ impl Window {
         self.take_cards(&column);
         self.wire_triage(&column.list);
 
-        let w = self.clone();
-        let c = column.clone();
+        // The column holds its widgets, so what they do holds it weakly: one
+        // taken off the board would stay in memory.
+        let (w, c) = (Rc::downgrade(self), Rc::downgrade(&column));
         column.list.connect_row_activated(move |_, row| {
+            let (Some(w), Some(c)) = (w.upgrade(), c.upgrade()) else {
+                return;
+            };
             let thread = c.threads.borrow().get(row.index() as usize).cloned();
             if let Some(thread) = thread {
-                w.clone().open_thread(thread, Target::Current);
+                w.open_thread(thread, Target::Current);
             }
         });
-        let w = self.clone();
-        let c = column.clone();
+        let (w, c) = (Rc::downgrade(self), Rc::downgrade(&column));
         super::on_double_click(&column.list, move |index| {
+            let (Some(w), Some(c)) = (w.upgrade(), c.upgrade()) else {
+                return;
+            };
             let thread = c.threads.borrow().get(index).cloned();
             if let Some(thread) = thread {
                 w.keep_thread(&str_of(&thread, "thread_id"));
@@ -1108,13 +1130,26 @@ impl Window {
 
         // Minimized, a column shrinks to a narrow strip with its avatar and
         // count, as in Meron.
-        let parts = (title.clone(), menu.clone(), list_scroll.clone());
-        let (c, w, shrunk) = (column.clone(), self.clone(), minimize.clone());
+        let parts: Vec<glib::WeakRef<gtk::Widget>> = [
+            title.upcast_ref::<gtk::Widget>(),
+            menu.upcast_ref(),
+            list_scroll.upcast_ref(),
+        ]
+        .map(|part| part.downgrade())
+        .into();
+        let (c, w) = (Rc::downgrade(&column), Rc::downgrade(self));
+        let (shrunk, head) = (minimize.downgrade(), head.downgrade());
         let show = move |minimized: bool| {
+            let (Some(c), Some(w)) = (c.upgrade(), w.upgrade()) else {
+                return;
+            };
+            let (Some(shrunk), Some(head)) = (shrunk.upgrade(), head.upgrade()) else {
+                return;
+            };
             c.minimized.set(minimized);
-            parts.0.set_visible(!minimized);
-            parts.1.set_visible(!minimized);
-            parts.2.set_visible(!minimized);
+            for part in parts.iter().filter_map(|part| part.upgrade()) {
+                part.set_visible(!minimized);
+            }
             let width = if minimized {
                 64
             } else {
@@ -1138,8 +1173,11 @@ impl Window {
             }));
         };
         show(self.is_minimized(&column.spec));
-        let (w, c) = (self.clone(), column.clone());
+        let (w, c) = (Rc::downgrade(self), Rc::downgrade(&column));
         minimize.connect_clicked(move |_| {
+            let (Some(w), Some(c)) = (w.upgrade(), c.upgrade()) else {
+                return;
+            };
             let minimized = !c.minimized.get();
             show(minimized);
             w.save_minimized(&c.spec, minimized);
@@ -1367,25 +1405,35 @@ impl Window {
         let id = |column: &Rc<Column>| Rc::as_ptr(column) as usize as u64;
         let source = gtk::DragSource::new();
         source.set_actions(gtk::gdk::DragAction::MOVE);
-        let carried = column.clone();
+        let carried = Rc::downgrade(column);
         source.connect_prepare(move |_, _, _| {
             Some(gtk::gdk::ContentProvider::for_value(
-                &id(&carried).to_value(),
+                &id(&carried.upgrade()?).to_value(),
             ))
         });
-        let carried = column.clone();
+        let carried = Rc::downgrade(column);
         source.connect_drag_begin(move |source, _| {
+            let Some(carried) = carried.upgrade() else {
+                return;
+            };
             let picture = gtk::WidgetPaintable::new(Some(&carried.widget)).current_image();
             source.set_icon(Some(&picture), 24, 24);
             carried.widget.add_css_class("dragging");
         });
-        let carried = column.clone();
-        source.connect_drag_end(move |_, _, _| carried.widget.remove_css_class("dragging"));
+        let carried = Rc::downgrade(column);
+        source.connect_drag_end(move |_, _, _| {
+            if let Some(carried) = carried.upgrade() {
+                carried.widget.remove_css_class("dragging");
+            }
+        });
         head.add_controller(source);
 
         let target = gtk::DropTarget::new(u64::static_type(), gtk::gdk::DragAction::MOVE);
-        let landing = column.clone();
+        let landing = Rc::downgrade(column);
         let mark = move |x: f64| {
+            let Some(landing) = landing.upgrade() else {
+                return gtk::gdk::DragAction::empty();
+            };
             let before = x < landing.widget.width() as f64 / 2.0;
             landing
                 .widget
@@ -1398,16 +1446,21 @@ impl Window {
         let marked = mark.clone();
         target.connect_enter(move |_, x, _| marked(x));
         target.connect_motion(move |_, x, _| mark(x));
-        let landing = column.clone();
+        let landing = Rc::downgrade(column);
         let unmark = move || {
-            landing.widget.remove_css_class("drop-before");
-            landing.widget.remove_css_class("drop-after");
+            if let Some(landing) = landing.upgrade() {
+                landing.widget.remove_css_class("drop-before");
+                landing.widget.remove_css_class("drop-after");
+            }
         };
         let unmarked = unmark.clone();
         target.connect_leave(move |_| unmarked());
-        let (w, landing) = (self.clone(), column.clone());
+        let (w, landing) = (Rc::downgrade(&self), Rc::downgrade(column));
         target.connect_drop(move |_, value, x, _| {
             unmark();
+            let (Some(w), Some(landing)) = (w.upgrade(), landing.upgrade()) else {
+                return false;
+            };
             let Ok(carried) = value.get::<u64>() else {
                 return false;
             };

@@ -275,12 +275,14 @@ impl Window {
                 let (Some(w), Some(save)) = (w.upgrade(), offered.upgrade()) else {
                     return;
                 };
-                let of_search = match &*w.mailbox.borrow() {
+                // The folder chosen last says nothing of a smart folder.
+                let starred = *w.folder.borrow() == Shown::Starred;
+                let none = match &*w.mailbox.borrow() {
                     Mailbox::View { id, .. } => w.view_of(id).is_some_and(|view| is_search(&view)),
-                    Mailbox::Account { feeds, .. } => *feeds,
-                    Mailbox::Unified => false,
+                    Mailbox::Account { feeds, .. } => *feeds || starred,
+                    Mailbox::Unified => starred,
                 };
-                save.set_visible(!of_search && *w.folder.borrow() != Shown::Starred);
+                save.set_visible(!none);
             });
         let w = Rc::downgrade(self);
         save.connect_clicked(move |_| {

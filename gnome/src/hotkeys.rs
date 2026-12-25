@@ -302,6 +302,13 @@ impl Chord {
     /// The key pressed. None for a modifier alone, or a key that types
     /// nothing and has no name here.
     fn pressed(key: gdk::Key, modifiers: gdk::ModifierType) -> Option<Chord> {
+        // With Super and the like, it is the desktop's.
+        let others = gdk::ModifierType::SUPER_MASK
+            | gdk::ModifierType::HYPER_MASK
+            | gdk::ModifierType::META_MASK;
+        if modifiers.intersects(others) {
+            return None;
+        }
         let named = NAMES
             .iter()
             .find(|(_, known)| *known == key)
@@ -532,7 +539,8 @@ impl Window {
         keys.set_propagation_phase(gtk::PropagationPhase::Capture);
         let w = Rc::downgrade(self);
         keys.connect_key_pressed(move |_, key, _, modifiers| {
-            match w.upgrade().is_some_and(|w| w.bare_key(key, modifiers)) {
+            let pressed = |w: Rc<Self>| w.link_key(key, modifiers) || w.bare_key(key, modifiers);
+            match w.upgrade().is_some_and(pressed) {
                 true => glib::Propagation::Stop,
                 false => glib::Propagation::Proceed,
             }
@@ -558,6 +566,16 @@ impl Window {
             };
             app.set_accels_for_action(&format!("win.{}", shortcut.action), &keys);
         }
+    }
+
+    /// Ctrl+K adds a link in formatted text, as in Meron, before it is the
+    /// command palette's. Whether it did.
+    fn link_key(&self, key: gdk::Key, modifiers: gdk::ModifierType) -> bool {
+        let held = modifiers & gtk::accelerator_get_default_mod_mask();
+        key.to_lower() == gdk::Key::k
+            && held == gdk::ModifierType::CONTROL_MASK
+            && gtk::prelude::GtkWindowExt::focus(&self.window)
+                .is_some_and(|focus| focus.activate_action("rich.link", None).is_ok())
     }
 
     /// A key pressed in the window. Whether it was a shortcut.
@@ -590,8 +608,10 @@ impl Window {
         if chord.key == " " && focus.as_ref().is_some_and(pressing) {
             return false;
         }
-        // Delete is only for a conversation picked in a list.
-        if chord.key == "Delete" && !chord.shift {
+        let set = holder(&chord, &self.prefs.get(OVERRIDES));
+        // Delete, unless it was given to a shortcut, is only for a
+        // conversation picked in a list.
+        if set.is_none() && chord.key == "Delete" && !chord.shift {
             let in_list = |focus: &gtk::Widget| {
                 focus
                     .ancestor(gtk::ListBox::static_type())
@@ -599,7 +619,7 @@ impl Window {
             };
             return focus.as_ref().is_some_and(in_list) && self.press(DELETE);
         }
-        let Some(shortcut) = holder(&chord, &self.prefs.get(OVERRIDES)) else {
+        let Some(shortcut) = set else {
             return false;
         };
         self.run_action(shortcut.action);
