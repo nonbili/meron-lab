@@ -452,7 +452,11 @@ impl Window {
     }
 
     /// Press the button called `name` in the conversation in front.
-    fn press(&self, name: &str) -> bool {
+    fn press(self: &Rc<Self>, name: &str) -> bool {
+        // Those picked together come first.
+        if self.press_for_picks(name) {
+            return true;
+        }
         let button = self
             .conversation_in_front()
             .and_then(|page| named(&page, name))
@@ -559,6 +563,15 @@ impl Window {
         let in_menu = |focus: &gtk::Widget| focus.ancestor(gtk::Popover::static_type()).is_some();
         if focus.as_ref().is_some_and(in_menu) || self.on_calendar() {
             return false;
+        }
+        if key == gdk::Key::Escape && self.is_picking() {
+            self.clear_picks();
+            return true;
+        }
+        if key == gdk::Key::Menu
+            || (key == gdk::Key::F10 && modifiers.contains(gdk::ModifierType::SHIFT_MASK))
+        {
+            return self.offer_focused();
         }
         let Some(chord) = Chord::pressed(key, modifiers).filter(Chord::is_bare) else {
             return false;

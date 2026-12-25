@@ -21,6 +21,7 @@ than the core, so other frontends can't use it as it is
 | Finish signing in with Google or Microsoft from another computer ⚙ | ✓ | ✓ | ◐ |
 | Local account without a server | ✓ | ✓ | – |
 | Back up and restore a local account | ✓ | ✓ | – |
+| Send from an alias through a server of its own | ✓ | ✓ | ✓ |
 | Remove an account | ✓ | ✓ | ✓ |
 | Reorder accounts | ✓ | ✓ | ✓ |
 | Account name, color and picture | ✓ | ✓ | ✓ |
@@ -56,6 +57,7 @@ than the core, so other frontends can't use it as it is
 | Empty a folder | ✓ | ✓ | ✓ |
 | Check for new mail now | ✓ | ✓ | ✓ |
 | Tags | ✓ | ✓ | ✓ |
+| React to a message with an emoji | ✓ | ✓ | ✓ |
 | Conversations with a contact | ✓ | ✓ | ✓ |
 | Open attachments | ✓ | ✓ | ✓ |
 | Save attachments ⚙ | ✓ | ✓ | – |
@@ -132,6 +134,7 @@ than the core, so other frontends can't use it as it is
 | Reorder tasks | ✓ | ✓ | ✓ |
 | Clear completed tasks | ✓ | ✓ | ✓ |
 | Create, rename and delete lists | ✓ | ✓ | ✓ |
+| Reorder lists | ✓ | ✓ | ✓ |
 | Tasks for a conversation | ✓ | ✓ | ✓ |
 | Tasks from CalDAV | ✓ | ✓ | ✓ |
 | Google Tasks | ✓ | ✓ | ✓ |
@@ -195,12 +198,10 @@ belongs to a feature there, or under `infrastructure`.
 
 | Command | Desktop & Web | GNOME | Mobile |
 |---|:---:|:---:|:---:|
-| `account.setAliasSmtp` | ✓ | – | ✓ |
 | `account.setRSSRetention` | ✓ | ✓ | ✓ |
 | `app.holdQuit` | ✓ | – | – |
 | `calendar.get` | ✓ | – | ✓ |
 | `eml.read` | – | ✓ | – |
-| `mail.react` | ✓ | – | ✓ |
 | `mail.readAttachment` | – | – | ✓ |
 | `mail.search` | ✓ | – | ✓ |
 | `mcp.prepareDelete` | – | ✓ | – |
@@ -218,7 +219,6 @@ belongs to a feature there, or under `infrastructure`.
 | `profile.switch` | ✓ | – | – |
 | `system.openURL` | ✓ | – | – |
 | `tags.list` | – | ✓ | – |
-| `tasks.listReorder` | ✓ | – | ✓ |
 | `translate.html` | ✓ | – | – |
 | `translate.tokenDelete` | – | ✓ | – |
 | `translate.tokenGet` | – | ✓ | – |
@@ -229,4 +229,4 @@ belongs to a feature there, or under `infrastructure`.
 
 | | Desktop & Web | GNOME | Mobile |
 |---|:---:|:---:|:---:|
-| Features supported | 120 of 123 | 116 of 123 | 94 of 123 |
+| Features supported | 123 of 126 | 119 of 126 | 97 of 126 |

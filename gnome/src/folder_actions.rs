@@ -2,6 +2,7 @@
 //! making, renaming and deleting them from the folder switcher.
 
 use super::reader::MailThread;
+use super::triage::Destination;
 use super::{FOLDER_FILTER_FROM, FOLDERS, Load, Mailbox, Shown, Window, folders, label, str_of};
 use adw::prelude::*;
 use gtk::glib;
@@ -44,9 +45,56 @@ fn renamed_to(result: &Value, name: &str) -> Option<String> {
 }
 
 impl Window {
-    /// The conversation's "Move to Folder": its account's folders to pick
-    /// from, read as it opens.
+    /// The conversation's "Move to Folder".
     pub fn move_button(self: &Rc<Self>, ids: &MailThread) -> gtk::MenuButton {
+        let button = gtk::MenuButton::builder()
+            .icon_name("go-jump-symbolic")
+            .tooltip_text("Move or Copy to Folder")
+            .css_classes(["flat", "circular"])
+            .build();
+        let (w, of, from) = (Rc::downgrade(self), ids.clone(), button.downgrade());
+        let picker = self.folder_picker(&ids.account, Some(&ids.folder), move |to| {
+            let (Some(w), Some(from)) = (w.upgrade(), from.upgrade()) else {
+                return;
+            };
+            w.place_thread(&of, &from, to);
+        });
+        button.set_popover(Some(&picker));
+        button
+    }
+
+    /// Move or copy a conversation, asked for from the button `from` in it.
+    fn place_thread(self: &Rc<Self>, ids: &MailThread, from: &gtk::MenuButton, to: Destination) {
+        let params = to.params(&ids.thread_id());
+        if !to.copy {
+            let done = format!("Moved to {}", to.path);
+            self.clone()
+                .remove_thread(ids, from, "mail.move", params, &done);
+            return;
+        }
+        let w = self.clone();
+        glib::spawn_future_local(async move {
+            match w.core.call("mail.copy", params).await {
+                // Gone from here meanwhile: there was nothing to copy.
+                Ok(done) if done["copied"].as_i64().is_some_and(|n| n <= 0) => {
+                    w.say("Couldn't copy it: its messages weren't found");
+                }
+                Ok(_) => w.say(&format!("Copied to {}", to.path)),
+                Err(err) => w.say(&format!("Couldn't copy it: {err}")),
+            }
+            w.reload_quiet();
+        });
+    }
+
+    /// Folders to pick one from, `own`'s account first, read as it opens.
+    /// `current`, in that account, is where the mail is already.
+    pub fn folder_picker(
+        self: &Rc<Self>,
+        own: &str,
+        current: Option<&str>,
+        run: impl Fn(Destination) + 'static,
+    ) -> gtk::Popover {
+        let (own, current) = (own.to_string(), current.map(str::to_string));
         let list = gtk::ListBox::new();
         list.add_css_class("navigation-sidebar");
         list.add_css_class("folder-list");
@@ -70,7 +118,7 @@ impl Window {
             .filter(|account| !super::is_feeds(account))
             .map(|account| (str_of(account, "id"), str_of(account, "display_name")))
             .collect();
-        accounts.sort_by_key(|(id, _)| *id != ids.account);
+        accounts.sort_by_key(|(id, _)| *id != own);
         let names: Vec<&str> = accounts.iter().map(|(_, name)| name.as_str()).collect();
         let account = gtk::DropDown::from_strings(&names);
         account.set_visible(accounts.len() > 1);
@@ -82,13 +130,6 @@ impl Window {
         content.append(&scroll);
         content.append(&copy);
         let popover = gtk::Popover::builder().child(&content).build();
-        let button = gtk::MenuButton::builder()
-            .icon_name("go-jump-symbolic")
-            .tooltip_text("Move or Copy to Folder")
-            .popover(&popover)
-            .build();
-        button.add_css_class("flat");
-        button.add_css_class("circular");
 
         // Each row: how deep it is, its path, and the folder it stands for.
         type Row = (usize, String, Option<String>);
@@ -116,17 +157,18 @@ impl Window {
             }
         });
 
-        let (w, from) = (self.clone(), ids.clone());
+        let w = self.clone();
         let (filling, filled, searching) = (list.downgrade(), rows.clone(), filter.downgrade());
         let (choosing, listed) = (account.downgrade(), accounts);
         let filled_of = rows_of.clone();
         let fill = Rc::new(move || {
-            let (w, from, filled) = (w.clone(), from.clone(), filled.clone());
+            let (w, own, current, filled) =
+                (w.clone(), own.clone(), current.clone(), filled.clone());
             let (filling, searching) = (filling.clone(), searching.clone());
             let picked = choosing
                 .upgrade()
                 .and_then(|account| listed.get(account.selected() as usize).cloned())
-                .map_or(from.account.clone(), |(id, _)| id);
+                .map_or(own.clone(), |(id, _)| id);
             let turn = asked.get().wrapping_add(1);
             asked.set(turn);
             // Another account's folders are no place to click meanwhile.
@@ -159,8 +201,10 @@ impl Window {
                 for row in folders::tree(&listed) {
                     let name = row.folder.as_ref().map(|folder| str_of(folder, "name"));
                     // Where it is already is no place to move it to.
-                    let name = name
-                        .filter(|name| picked != from.account || !same_folder(name, &from.folder));
+                    let name = name.filter(|name| {
+                        let current = current.as_ref().filter(|_| picked == own);
+                        current.is_none_or(|current| !same_folder(name, current))
+                    });
                     let path = row.folder.as_ref().map(shown_name).unwrap_or_default();
                     let role = row
                         .folder
@@ -200,44 +244,26 @@ impl Window {
                 filter.set_text("");
             }
         });
-        let (w, ids) = (self.clone(), ids.clone());
-        let (closing, from) = (popover.downgrade(), button.downgrade());
+        let closing = popover.downgrade();
         list.connect_row_activated(move |_, row| {
             let picked = rows
                 .borrow()
                 .get(row.index() as usize)
                 .and_then(|(_, path, name)| Some((path.clone(), name.clone()?)));
-            let (Some((path, name)), Some(from)) = (picked, from.upgrade()) else {
+            let Some((path, folder)) = picked else {
                 return;
             };
             if let Some(popover) = closing.upgrade() {
                 popover.popdown();
             }
-            let target = rows_of.borrow().clone();
-            let params = json!({
-                "thread_id": ids.thread_id(),
-                "target_folder_id": name,
-                "target_account_id": target,
-            });
-            if !copy.is_active() {
-                let done = format!("Moved to {path}");
-                w.clone().remove_thread(&from, "mail.move", params, &done);
-                return;
-            }
-            let w = w.clone();
-            glib::spawn_future_local(async move {
-                match w.core.call("mail.copy", params).await {
-                    // Gone from here meanwhile: there was nothing to copy.
-                    Ok(done) if done["copied"].as_i64().is_some_and(|n| n <= 0) => {
-                        w.say("Couldn't copy it: its messages weren't found");
-                    }
-                    Ok(_) => w.say(&format!("Copied to {path}")),
-                    Err(err) => w.say(&format!("Couldn't copy it: {err}")),
-                }
-                w.reload_quiet();
+            run(Destination {
+                account: rows_of.borrow().clone(),
+                folder,
+                path,
+                copy: copy.is_active(),
             });
         });
-        button
+        popover
     }
 
     /// The account whose own folders the switcher shows.
@@ -475,7 +501,7 @@ fn leaf_of(result: &Value, name: &str) -> String {
 }
 
 /// The Inbox is the one folder whose name ignores case.
-fn same_folder(one: &str, other: &str) -> bool {
+pub fn same_folder(one: &str, other: &str) -> bool {
     one == other || (one.eq_ignore_ascii_case("inbox") && other.eq_ignore_ascii_case("inbox"))
 }
 

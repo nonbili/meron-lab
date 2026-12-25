@@ -564,13 +564,18 @@ impl Window {
     /// closes again once everything written is saved.
     pub fn may_quit(self: &Rc<Self>) -> bool {
         let writings = self.writings.borrow().clone();
-        if self.leaving.get() || !writings.iter().any(Writing::needs_care) {
+        let writing = writings.iter().any(Writing::needs_care);
+        if self.leaving.get() || (!writing && !self.reactions.held()) {
             return true;
         }
         if self.saving.replace(true) {
             return false;
         }
-        self.toasts.add_toast(adw::Toast::new("Saving drafts…"));
+        self.toasts.add_toast(adw::Toast::new(if writing {
+            "Saving drafts…"
+        } else {
+            "Sending your reaction…"
+        }));
         // Nothing more is written while it saves.
         let held = self.toasts.child();
         if let Some(held) = &held {
@@ -579,8 +584,10 @@ impl Window {
         self.beside.set_sensitive(false);
         let w = self.clone();
         glib::spawn_future_local(async move {
+            // One that didn't go out says why, which is to be read first.
+            let reacted = w.settle_reactions().await;
             let go = match settle_all(&writings).await {
-                Ok(_) => true,
+                Ok(_) => reacted,
                 Err(err) => {
                     // Quitting from the background, there is no window to ask in.
                     w.window.present();
@@ -608,7 +615,8 @@ impl Window {
     }
 
     /// Save everything written, for a session that is ending.
-    pub async fn save_everything(&self) {
+    pub async fn save_everything(self: &Rc<Self>) {
+        self.settle_reactions().await;
         let writings = self.writings.borrow().clone();
         let _ = settle_all(&writings).await;
     }

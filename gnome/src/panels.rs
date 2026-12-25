@@ -65,6 +65,8 @@ pub struct Panels {
     /// Whether the server lets this device change the list (CalDAV).
     pub read_only: Cell<bool>,
     pub list_id: RefCell<String>,
+    /// Every list, in order.
+    pub list_ids: RefCell<Vec<String>>,
 
     /// The full calendar: a month at a time.
     pub full: adw::ToolbarView,
@@ -201,6 +203,8 @@ impl Panels {
         done_expander.connect_expanded_notify(move |_| later());
         let list_menu = gio::Menu::new();
         list_menu.append(Some("Rename List…"), Some("win.task-list-rename"));
+        list_menu.append(Some("Move List Up"), Some("win.task-list-up"));
+        list_menu.append(Some("Move List Down"), Some("win.task-list-down"));
         list_menu.append(Some("Clear Completed"), Some("win.task-list-clear"));
         list_menu.append(Some("Delete List"), Some("win.task-list-delete"));
         let list_button = gtk::MenuButton::builder()
@@ -314,6 +318,7 @@ impl Panels {
             date_only: Cell::new(false),
             read_only: Cell::new(false),
             list_id: RefCell::default(),
+            list_ids: RefCell::default(),
             full,
             full_header,
             full_title,

@@ -55,6 +55,7 @@ mod palette;
 mod panels;
 mod pictures;
 mod prefs;
+mod reactions;
 mod readable;
 mod reader;
 mod recipients;
@@ -77,6 +78,7 @@ mod task_lists;
 mod task_notice;
 mod thread_search;
 mod translation;
+mod triage;
 mod whats_new;
 mod when;
 mod window_state;
@@ -221,6 +223,10 @@ struct Window {
     syncing: sync::Syncing,
     here: here::Here,
     prefs: prefs::Prefs,
+    picks: triage::Picks,
+    reactions: reactions::Reactions,
+    /// Holds the views; menus of the lists in them open over it.
+    under_views: gtk::Box,
     /// The messages whose remote content is shown, until the app is closed.
     revealed: RefCell<std::collections::HashSet<String>>,
     assistants: mcp::Assistants,
@@ -673,9 +679,16 @@ impl Window {
         views.add_named(&board.root, Some("board"));
         views.add_named(&panels.full, Some("calendar"));
 
+        // The bar for conversations picked together goes below the views.
+        let picks = triage::Picks::default();
+        let under_views = gtk::Box::new(gtk::Orientation::Vertical, 0);
+        views.set_vexpand(true);
+        under_views.append(&views);
+        under_views.append(&picks.bar);
+
         // The side panel opens to the right of whatever is shown, as in Meron.
         let side = adw::OverlaySplitView::builder()
-            .content(&views)
+            .content(&under_views)
             .sidebar(&panels.stack)
             .sidebar_position(gtk::PackType::End)
             .show_sidebar(false)
@@ -787,6 +800,9 @@ impl Window {
             outbox,
             prefs,
             revealed: RefCell::default(),
+            picks,
+            reactions: reactions::Reactions::default(),
+            under_views,
             search_everywhere: gtk::ToggleButton::with_label("All Folders"),
             accounts: RefCell::default(),
             threads: RefCell::default(),
@@ -1054,6 +1070,8 @@ impl Window {
                 w.clone().open_thread(thread, Target::Current);
             }
         });
+        this.wire_picks();
+        this.wire_triage(&this.thread_list);
         let w = this.clone();
         on_double_click(&this.thread_list, move |index| {
             let thread = w.threads.borrow().get(index).cloned();
@@ -1131,8 +1149,10 @@ impl Window {
             }
         });
         let w = this.clone();
-        this.views
-            .connect_visible_child_name_notify(move |_| w.sync_rail());
+        this.views.connect_visible_child_name_notify(move |_| {
+            w.clear_picks();
+            w.sync_rail();
+        });
 
         // Esc closes the conversation on the board, as in Meron: a kept one
         // in front, else the one in the preview tab, even behind a draft;
@@ -1310,8 +1330,14 @@ impl Window {
     /// Close the tabs and windows showing a conversation that `gone` says is
     /// no more.
     fn close_tabs(&self, gone: impl Fn(&str) -> bool) {
+        self.close_tabs_but(None, gone);
+    }
+
+    /// The same, leaving `but` as it is.
+    fn close_tabs_but(&self, but: Option<&adw::TabPage>, gone: impl Fn(&str) -> bool) {
         let pages: Vec<adw::TabPage> = (0..self.tabs.n_pages())
             .map(|at| self.tabs.nth_page(at))
+            .filter(|page| Some(page) != but)
             .filter(|page| page.keyword().is_some_and(|thread| gone(&thread)))
             .collect();
         for page in pages {
@@ -1934,6 +1960,7 @@ impl Window {
                 row.grab_focus();
             }
         }
+        self.follow_picks(list, threads);
     }
 
     fn thread_row(self: Rc<Self>, thread: &Value) -> gtk::ListBoxRow {

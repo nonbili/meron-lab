@@ -65,11 +65,16 @@ impl Window {
         panels.task_list_action.set_state(&shown.to_variant());
 
         let list = lists.iter().find(|list| str_of(list, "id") == shown);
+        let at = lists.iter().position(|list| str_of(list, "id") == shown);
+        let ids = lists.iter().map(|list| str_of(list, "id")).collect();
+        panels.list_ids.replace(ids);
         // A synced list is its server's to name and delete.
         let own = list.is_some_and(|list| list["provider"].is_null());
         for (name, enabled) in [
             ("task-list-rename", own),
             ("task-list-delete", own && lists.len() > 1),
+            ("task-list-up", at.is_some_and(|at| at > 0)),
+            ("task-list-down", at.is_some_and(|at| at + 1 < lists.len())),
             ("task-list-clear", completed && !self.panels.read_only.get()),
         ] {
             let action = self
@@ -98,6 +103,29 @@ impl Window {
         self.action("task-list-rename", |w| w.clone().rename_task_list());
         self.action("task-list-delete", |w| w.clone().delete_task_list());
         self.action("task-list-clear", |w| w.clone().clear_completed_tasks());
+        self.action("task-list-up", |w| w.move_task_list(-1));
+        self.action("task-list-down", |w| w.move_task_list(1));
+    }
+
+    /// Move the list shown among the others.
+    fn move_task_list(self: &Rc<Self>, step: i32) {
+        let shown = self.panels.list_id.borrow().clone();
+        let ids = {
+            let ids = self.panels.list_ids.borrow();
+            ids.iter()
+                .position(|id| *id == shown)
+                .and_then(|at| ids.get(at.checked_add_signed(step as isize)?))
+                .and_then(|target| moved_to(&ids, &shown, target))
+        };
+        let Some(ids) = ids else { return };
+        let w = self.clone();
+        glib::spawn_future_local(async move {
+            let params = json!({ "list_ids": ids });
+            if let Err(err) = w.core.call("tasks.listReorder", params).await {
+                w.task_error(&err);
+            }
+            w.load_tasks();
+        });
     }
 
     fn show_task_list(self: &Rc<Self>, id: &str) {

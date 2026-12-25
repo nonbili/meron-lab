@@ -27,6 +27,41 @@ fn is_address(text: &str) -> bool {
     })
 }
 
+/// How a server is reached, as the core names them.
+const SECURITIES: [&str; 3] = ["tls", "starttls", "none"];
+
+/// Whether other addresses can send through `account`.
+fn can_send(account: &Value) -> bool {
+    !super::is_feeds(account) && account["auth_type"] != "local" && account["id"] != "local"
+}
+
+/// What an alias sends through when not through its account's own server.
+fn through(alias: &Value, accounts: &[Value]) -> Option<String> {
+    if let Some(host) = alias["smtp"]["host"].as_str() {
+        return Some(host.to_string());
+    }
+    let via = str_of(alias, "send_via");
+    accounts
+        .iter()
+        .find(|account| !via.is_empty() && str_of(account, "id") == via)
+        .map(|account| str_of(account, "email"))
+}
+
+/// `alias` by another name, sending through the account `via` or its own one.
+fn alias_set(alias: &Value, name: &str, via: Option<&str>) -> Value {
+    let mut alias = alias.clone();
+    alias["name"] = json!(name.trim());
+    match via {
+        Some(via) => alias["send_via"] = json!(via),
+        None => {
+            if let Some(alias) = alias.as_object_mut() {
+                alias.remove("send_via");
+            }
+        }
+    }
+    alias
+}
+
 /// The account's aliases with one more, or None if it has that address.
 fn with_alias(account: &Value, name: &str, email: &str) -> Option<Vec<Value>> {
     let email = email.trim();
@@ -526,6 +561,168 @@ impl Window {
         group
     }
 
+    /// An alias's name, and the server its mail goes out through: the
+    /// account's, another account's, or one of its own.
+    fn edit_alias(
+        self: &Rc<Self>,
+        id: &str,
+        aliases: &[Value],
+        at: usize,
+        changed: impl Fn() + 'static,
+    ) {
+        let alias = aliases[at].clone();
+        let email = str_of(&alias, "email");
+        let name = adw::EntryRow::builder()
+            .title("Name (Optional)")
+            .text(str_of(&alias, "name"))
+            .build();
+        let others: Vec<(String, String)> = self
+            .accounts
+            .borrow()
+            .iter()
+            .filter(|other| str_of(other, "id") != id && can_send(other))
+            .map(|other| (str_of(other, "id"), str_of(other, "email")))
+            .collect();
+        let mut choices = vec!["This Account"];
+        choices.extend(others.iter().map(|(_, email)| email.as_str()));
+        choices.push("Its Own Server");
+        let own = choices.len() - 1;
+        let saved = alias["smtp"].clone();
+        let picked = if saved.is_object() {
+            own
+        } else {
+            let via = str_of(&alias, "send_via");
+            others
+                .iter()
+                .position(|(other, _)| *other == via)
+                .map_or(0, |at| at + 1)
+        };
+        let route = adw::ComboRow::builder()
+            .title("Send Through")
+            .model(&gtk::StringList::new(&choices))
+            .selected(picked as u32)
+            .build();
+        let group = adw::PreferencesGroup::builder()
+            .title(glib::markup_escape_text(&email))
+            .build();
+        group.add(&name);
+        group.add(&route);
+
+        let server = crate::accounts::Server::new("Outgoing Server (SMTP)", 587);
+        let user = adw::EntryRow::builder()
+            .title("Username")
+            .text(&email)
+            .build();
+        let password = adw::PasswordEntryRow::builder().title("Password").build();
+        // The port's usual one, until it is chosen.
+        let security = adw::ComboRow::builder()
+            .title("Encryption")
+            .model(&gtk::StringList::new(&["TLS", "STARTTLS", "None"]))
+            .selected(1)
+            .build();
+        if saved.is_object() {
+            server.fill(&saved["host"], &saved["port"], &saved["security"]);
+            let kept = str_of(&saved, "security");
+            let kept = SECURITIES.iter().position(|known| *known == kept);
+            security.set_selected(kept.unwrap_or_default() as u32);
+            // One saved without a login stays without.
+            user.set_text(&str_of(&saved, "user"));
+            password.set_title("Password (Empty Keeps the Saved One)");
+        }
+        let servers = adw::PreferencesGroup::builder()
+            .title("Server")
+            .description("Meron signs in to it before saving anything")
+            .visible(picked == own)
+            .build();
+        servers.add(&server.host);
+        servers.add(&server.port);
+        servers.add(&security);
+        servers.add(&user);
+        servers.add(&password);
+        if !saved.is_object() {
+            let (following, following_port) = (Rc::new(Cell::new(true)), Rc::new(Cell::new(false)));
+            let (still, setting) = (following.clone(), following_port.clone());
+            security.connect_selected_notify(move |_| {
+                if !setting.get() {
+                    still.set(false);
+                }
+            });
+            let follower = security.downgrade();
+            server.port.connect_value_notify(move |port| {
+                let Some(security) = follower.upgrade().filter(|_| following.get()) else {
+                    return;
+                };
+                following_port.set(true);
+                security.set_selected(match crate::accounts::security(port.value() as u16, None) {
+                    (true, _) => 0,
+                    (_, true) => 1,
+                    _ => 2,
+                });
+                following_port.set(false);
+            });
+        }
+        let shown = servers.downgrade();
+        route.connect_selected_notify(move |route| {
+            if let Some(servers) = shown.upgrade() {
+                servers.set_visible(route.selected() as usize == own);
+            }
+        });
+
+        let (w, id, aliases) = (self.clone(), id.to_string(), aliases.to_vec());
+        let changed = Rc::new(changed);
+        let send = move || {
+            let picked = route.selected() as usize;
+            let mut aliases = aliases.clone();
+            let via = picked.checked_sub(1).and_then(|at| others.get(at));
+            let had_server = saved.is_object();
+            aliases[at] = alias_set(&aliases[at], &name.text(), via.map(|(id, _)| id.as_str()));
+            let smtp = (picked == own).then(|| {
+                let (host, port, ..) = server.settings();
+                let security = SECURITIES.get(security.selected() as usize);
+                json!({
+                    "host": host,
+                    "port": port,
+                    "security": security,
+                    "user": user.text().trim(),
+                })
+            });
+            let password = password.text().to_string();
+            let (w, id, email, changed) = (w.clone(), id.clone(), email.clone(), changed.clone());
+            async move {
+                if smtp.as_ref().is_some_and(|smtp| smtp["host"] == "") {
+                    return Err("Enter the server's address".to_string());
+                }
+                // Its own server first: a sign-in that fails changes nothing.
+                if smtp.is_some() || had_server {
+                    let params = json!({
+                        "id": id,
+                        "email": email,
+                        "smtp": smtp,
+                        "password": password,
+                    });
+                    w.core.call("account.setAliasSmtp", params).await?;
+                    match smtp {
+                        Some(smtp) => aliases[at]["smtp"] = smtp,
+                        None => {
+                            if let Some(alias) = aliases[at].as_object_mut() {
+                                alias.remove("smtp");
+                            }
+                        }
+                    }
+                }
+                let params = json!({ "id": id, "aliases": aliases });
+                let result = w.core.call("account.setAliases", params).await;
+                w.read_accounts().await;
+                changed();
+                result.map(|_| ())
+            }
+        };
+        let (dialog, _) = crate::feeds::form("Alias", "Save", &[&group, &servers], send);
+        // Room for the server's fields, which may show only later.
+        dialog.set_content_height(620);
+        dialog.present(Some(&self.front()));
+    }
+
     /// The account's other addresses to send from.
     fn alias_group(self: &Rc<Self>, id: &str) -> adw::PreferencesGroup {
         let group = adw::PreferencesGroup::builder()
@@ -567,11 +764,33 @@ impl Window {
                 let aliases = account["aliases"].as_array().cloned().unwrap_or_default();
                 let mut drawn = Vec::new();
                 for (at, alias) in aliases.iter().enumerate() {
+                    let sent = through(alias, &w.accounts.borrow());
+                    let mut about = vec![str_of(alias, "name")];
+                    about.extend(sent.map(|sent| format!("Sends through {sent}")));
+                    about.retain(|part| !part.is_empty());
                     let row = adw::ActionRow::builder()
                         .title(str_of(alias, "email"))
-                        .subtitle(str_of(alias, "name"))
+                        .subtitle(about.join(" · "))
                         .use_markup(false)
+                        .activatable(true)
                         .build();
+                    let (editing, of, all, again) = (
+                        Rc::downgrade(&w),
+                        id.clone(),
+                        aliases.clone(),
+                        again.clone(),
+                    );
+                    row.connect_activated(move |_| {
+                        if let Some(w) = editing.upgrade() {
+                            let again = again.clone();
+                            w.edit_alias(&of, &all, at, move || {
+                                let fill = again.upgrade().and_then(|fill| fill.borrow().clone());
+                                if let Some(fill) = fill {
+                                    fill();
+                                }
+                            });
+                        }
+                    });
                     let remove = gtk::Button::builder()
                         .icon_name("user-trash-symbolic")
                         .tooltip_text("Remove Alias")
@@ -704,6 +923,20 @@ impl Window {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_alias_says_what_it_sends_through() {
+        let accounts = [json!({ "id": "work", "email": "ann@work.example" })];
+        let alias = json!({ "email": "sales@example.com", "name": "Sales" });
+        assert_eq!(through(&alias, &accounts), None);
+        let linked = alias_set(&alias, " Desk ", Some("work"));
+        assert_eq!(linked["name"], "Desk");
+        assert_eq!(through(&linked, &accounts), Some("ann@work.example".into()));
+        assert_eq!(alias_set(&linked, "Sales", None), alias);
+        let mut own = linked;
+        own["smtp"] = json!({ "host": "smtp.example.com", "port": 587 });
+        assert_eq!(through(&own, &accounts), Some("smtp.example.com".into()));
+    }
 
     #[test]
     fn an_alias_needs_an_address() {

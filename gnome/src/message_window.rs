@@ -217,6 +217,15 @@ impl Window {
         }
     }
 
+    /// The messages of a conversation.
+    pub async fn read_thread(&self, ids: &MailThread) -> Result<Vec<Value>, String> {
+        let mut params = ids.params();
+        params["thread_id"] = json!(ids.thread_id());
+        params["limit"] = json!(50);
+        let read = self.core.call("messages.thread", params).await?;
+        Ok(read["messages"].as_array().cloned().unwrap_or_default())
+    }
+
     // feature: mail.thread-window
     /// Show a conversation in a window of its own. `place` is where it was
     /// opened from: its messages may each be in another folder.
@@ -230,11 +239,8 @@ impl Window {
         let (w, ids, subject) = (self.clone(), ids.clone(), subject.to_string());
         glib::spawn_future_local(async move {
             let thread_id = ids.thread_id();
-            let mut params = ids.params();
-            params["thread_id"] = json!(thread_id);
-            params["limit"] = json!(50);
-            let messages = match w.core.call("messages.thread", params).await {
-                Ok(read) => read["messages"].as_array().cloned().unwrap_or_default(),
+            let messages = match w.read_thread(&ids).await {
+                Ok(messages) => messages,
                 Err(err) => return w.say(&err),
             };
             let (window, view) = w.beside_window(titled(&subject), (820, 720), &thread_id);

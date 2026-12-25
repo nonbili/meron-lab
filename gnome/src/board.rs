@@ -765,6 +765,23 @@ impl Window {
     }
 
     /// Show the board chosen, as it is stored now.
+    /// The conversations of the column `list` is in.
+    pub(super) fn board_threads(&self, list: &gtk::ListBox) -> Option<Vec<Value>> {
+        let columns = self.board.columns.borrow();
+        let column = columns.iter().find(|column| column.list == *list)?;
+        Some(column.threads.borrow().clone())
+    }
+
+    /// The columns' lists, the one a card is picked in first.
+    pub(super) fn board_lists(&self) -> Vec<(gtk::ListBox, Vec<Value>)> {
+        let mut columns = self.board.columns.borrow().clone();
+        columns.sort_by_key(|column| column.list.selected_row().is_none());
+        columns
+            .iter()
+            .map(|column| (column.list.clone(), column.threads.borrow().clone()))
+            .collect()
+    }
+
     /// The list to step through with the keys: the column a card is picked
     /// in, else the first with any.
     pub(super) fn board_list_in_use(&self) -> Option<(gtk::ListBox, Vec<Value>)> {
@@ -841,6 +858,7 @@ impl Window {
         for column in &old {
             if !kept.iter().any(|other| Rc::ptr_eq(other, column)) {
                 self.board.columns_box.remove(&column.widget);
+                self.clear_picks();
             }
         }
         let mut before: Option<gtk::Box> = None;
@@ -1052,6 +1070,7 @@ impl Window {
         });
         self.clone().make_draggable(&column, &head);
         self.take_cards(&column);
+        self.wire_triage(&column.list);
 
         let w = self.clone();
         let c = column.clone();

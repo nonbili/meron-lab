@@ -93,6 +93,13 @@ impl Window {
         items.push(("Print…", run(Window::print_message)));
         let menu = ask::menu("view-more-symbolic", "Message Actions", items);
         menu.add_css_class("message-menu");
+        // The core says which can be reacted to.
+        if message["can_react"] == true
+            && let Some(popover) = menu.popover()
+            && let Some(items) = popover.child().and_downcast::<gtk::Box>()
+        {
+            items.prepend(&self.reaction_picker(message, popover.upcast_ref()));
+        }
         menu
     }
 

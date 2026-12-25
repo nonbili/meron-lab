@@ -82,6 +82,18 @@ const CSS: &str = r#"
   color: inherit;
 }
 
+.thread-list > row.picked,
+.kanban-list > row.picked {
+  background-color: color-mix(in srgb, var(--accent-bg-color) 28%, transparent);
+  box-shadow: inset 0 0 0 2px var(--accent-bg-color);
+}
+
+.reaction {
+  padding: 1px 8px;
+  border-radius: 999px;
+  background: alpha(currentColor, 0.08);
+}
+
 .unread {
   font-weight: bold;
 }

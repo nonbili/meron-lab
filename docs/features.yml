@@ -35,6 +35,9 @@ sections:
       - id: accounts.local-backup
         title: Back up and restore a local account
         commands: [account.localBackup, account.localRestore, account.localStats]
+      - id: accounts.alias-smtp
+        title: Send from an alias through a server of its own
+        commands: [account.setAliasSmtp]
       - id: accounts.remove
         title: Remove an account
         commands: [account.remove]
@@ -128,6 +131,9 @@ sections:
       - id: mail.tags
         title: Tags
         commands: [mail.tagList, mail.setTags, mail.replaceTag]
+      - id: mail.react
+        title: React to a message with an emoji
+        commands: [mail.react]
       - id: mail.contact-threads
         title: Conversations with a contact
         commands: [mail.contactThreads]
@@ -309,6 +315,9 @@ sections:
       - id: tasks.manage-lists
         title: Create, rename and delete lists
         commands: [tasks.listCreate, tasks.listRename, tasks.listDelete]
+      - id: tasks.reorder-lists
+        title: Reorder lists
+        commands: [tasks.listReorder]
       - id: tasks.thread
         title: Tasks for a conversation
         commands: [tasks.forThread]

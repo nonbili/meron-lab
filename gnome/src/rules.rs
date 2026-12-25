@@ -1667,7 +1667,7 @@ impl Editor {
                         }
                         None => "A rule needs at least one action, and its tags and forwarding addresses must be valid.".into(),
                     };
-                    this.banner.set_title(&glib::markup_escape_text(&text));
+                    this.banner.set_title(&text);
                     this.banner.set_revealed(true);
                 }
             }

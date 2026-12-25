@@ -117,7 +117,7 @@ pub fn form<F: Future<Output = Result<(), String>> + 'static>(
                 // Nothing to say: a question on the way was backed out of.
                 Err(err) if err.is_empty() => {}
                 Err(err) => {
-                    banner.set_title(&glib::markup_escape_text(&err));
+                    banner.set_title(&err);
                     banner.set_revealed(true);
                 }
             }
@@ -253,6 +253,11 @@ impl Window {
     // feature: feeds.folders
     /// What can be done with one feed, beside its name.
     pub fn feed_menu(self: &Rc<Self>, thread: &Value) -> gtk::MenuButton {
+        let items = self.feed_choices(thread);
+        ask::menu("view-more-symbolic", "Feed Actions", items)
+    }
+
+    pub fn feed_choices(self: &Rc<Self>, thread: &Value) -> Vec<ask::Choice<'static>> {
         let run = |run: fn(Rc<Window>, Value)| -> Rc<dyn Fn()> {
             let (w, thread) = (Rc::downgrade(self), thread.clone());
             Rc::new(move || {
@@ -271,7 +276,7 @@ impl Window {
         items.push(("Settings…", run(Window::feed_settings)));
         items.push(("Copy Address", run(Window::copy_feed_address)));
         items.push(("Unsubscribe…", run(Window::remove_feed)));
-        ask::menu("view-more-symbolic", "Feed Actions", items)
+        items
     }
 
     /// The other feed accounts, by ID and name.

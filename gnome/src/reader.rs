@@ -58,7 +58,7 @@ pub struct MailThread {
 }
 
 impl MailThread {
-    fn parse(thread_id: &str) -> Option<MailThread> {
+    pub fn parse(thread_id: &str) -> Option<MailThread> {
         let first = thread_id.find('#')?;
         let last = thread_id.rfind('#')?;
         if last <= first {
@@ -88,6 +88,14 @@ impl MailThread {
             }
         };
         format!("{}#{}#{end}", self.account, self.folder)
+    }
+
+    /// The same conversation in another folder of its account.
+    pub fn in_folder(&self, folder: &str) -> MailThread {
+        MailThread {
+            folder: folder.to_string(),
+            ..self.clone()
+        }
     }
 
     /// The parameters every thread call takes.
@@ -598,10 +606,10 @@ impl Window {
         if place.archivable {
             let archive = round_button("folder-symbolic", "Archive");
             archive.set_widget_name(hotkeys::ARCHIVE);
-            let (w, params) = (self.clone(), ids.params());
+            let (w, params, of) = (self.clone(), ids.params(), ids.clone());
             archive.connect_clicked(move |button| {
                 w.clone()
-                    .remove_thread(button, "messages.archive", params.clone(), "Archived")
+                    .remove_thread(&of, button, "messages.archive", params.clone(), "Archived")
             });
             actions.append(&archive);
         }
@@ -614,12 +622,13 @@ impl Window {
             },
         );
         delete.set_widget_name(hotkeys::DELETE);
-        let (w, params) = (self.clone(), ids.params());
+        let (w, params, of) = (self.clone(), ids.params(), ids.clone());
         delete.connect_clicked(move |button| {
             // The window it is in, which may be one of its own.
             let over = button.clone();
             if !place.delete_is_final {
                 w.clone().remove_thread(
+                    &of,
                     button,
                     "messages.delete",
                     params.clone(),
@@ -635,10 +644,12 @@ impl Window {
             ask.add_responses(&[("cancel", "_Cancel"), ("delete", "_Delete")]);
             ask.set_response_appearance("delete", adw::ResponseAppearance::Destructive);
             ask.set_close_response("cancel");
-            let (asker, params, button) = (w.clone(), params.clone(), button.clone());
+            let (asker, params, button, of) =
+                (w.clone(), params.clone(), button.clone(), of.clone());
             ask.connect_response(None, move |_, response| {
                 if response == "delete" {
                     asker.clone().remove_thread(
+                        &of,
                         &button,
                         "messages.delete",
                         params.clone(),
@@ -666,32 +677,9 @@ impl Window {
                 return;
             }
             let (w, filing) = (w.clone(), filing.clone());
-            let params = json!({ "title": title_text, "account": account, "thread_id": thread });
-            let thread = thread.clone();
+            let (title, account, thread) = (title_text.clone(), account.clone(), thread.clone());
             glib::spawn_future_local(async move {
-                // As in Meron: a conversation with a task still open is only
-                // pointed out, not added again. One whose task is done can
-                // be, as a new follow-up.
-                let open = w
-                    .core
-                    .call("tasks.forThread", json!({ "thread_id": thread }))
-                    .await
-                    .is_ok_and(|result| {
-                        result["tasks"].as_array().is_some_and(|tasks| {
-                            tasks
-                                .iter()
-                                .any(|task| !task["done"].as_bool().unwrap_or(false))
-                        })
-                    });
-                let toast = if open {
-                    "Already in Tasks".to_string()
-                } else {
-                    match w.core.call("tasks.create", params).await {
-                        Ok(_) => "Added to Tasks".to_string(),
-                        Err(err) => err,
-                    }
-                };
-                w.toasts.add_toast(adw::Toast::new(&toast));
+                w.add_to_tasks(&title, &account, &thread).await;
                 filing.set(false);
             });
         });
@@ -1389,31 +1377,45 @@ pub fn in_empty_reply(widget: &gtk::Widget) -> bool {
 }
 
 impl Window {
-    /// Archive or delete the conversation `from` is in, then close its tab.
+    /// File a task that links back to a conversation. One with a task still
+    /// open is only pointed out, as in Meron; one whose task is done can be
+    /// added again, as a new follow-up.
+    pub async fn add_to_tasks(&self, title: &str, account: &str, thread: &str) {
+        let open = self
+            .core
+            .call("tasks.forThread", json!({ "thread_id": thread }))
+            .await
+            .is_ok_and(|result| {
+                let tasks = result["tasks"].as_array();
+                tasks.is_some_and(|tasks| tasks.iter().any(|task| task["done"] != true))
+            });
+        if open {
+            return self.say("Already in Tasks");
+        }
+        let params = json!({ "title": title, "account": account, "thread_id": thread });
+        match self.core.call("tasks.create", params).await {
+            Ok(_) => self.say("Added to Tasks"),
+            Err(err) => self.say(&err),
+        }
+    }
+
+    /// Archive, move or delete the conversation `from` is in.
     pub fn remove_thread(
         self: Rc<Self>,
+        ids: &MailThread,
         from: &impl IsA<gtk::Widget>,
         method: &'static str,
         params: Value,
         done: &str,
     ) {
-        let (from, done) = (from.clone().upcast::<gtk::Widget>(), done.to_string());
+        let (ids, from, done) = (
+            ids.clone(),
+            from.clone().upcast::<gtk::Widget>(),
+            done.to_string(),
+        );
         glib::spawn_future_local(async move {
-            match self.core.call(method, params).await {
-                Ok(_) => {
-                    let page = (0..self.tabs.n_pages())
-                        .map(|at| self.tabs.nth_page(at))
-                        .find(|page| from.is_ancestor(&page.child()));
-                    if let Some(page) = page {
-                        self.tabs.close_page(&page);
-                    } else {
-                        self.close_beside_with(&from);
-                    }
-                    self.say(&done);
-                    self.reload_quiet();
-                }
-                Err(err) => self.toasts.add_toast(adw::Toast::new(&err)),
-            }
+            self.take_away(&ids, Some(&from), method, params, &done)
+                .await;
         });
     }
 
@@ -1629,6 +1631,7 @@ impl Window {
         if let Some(files) = files {
             card.append(&files);
         }
+        card.append(&self.reaction_line(message));
         if let Some(edit) = edit {
             let button = gtk::Button::builder()
                 .label("Edit Draft")
@@ -1900,12 +1903,19 @@ fn fill_in(thread: &mut Value, folder: &str, messages: &[Value]) {
 pub struct Place {
     /// Not for mail that's already archived, nor for local folders, which
     /// have no Archive.
-    archivable: bool,
+    pub archivable: bool,
     /// In Trash, in Drafts, and in local folders, deleting is for good.
-    delete_is_final: bool,
+    pub delete_is_final: bool,
 }
 
 impl Place {
+    /// Of a conversation in a list. None for feeds.
+    pub fn in_list(thread: &Value) -> Option<Place> {
+        let ids = MailThread::parse(&str_of(thread, "thread_id"))
+            .filter(|_| !crate::is_feed_thread(thread))?;
+        Some(Place::of(thread, &ids))
+    }
+
     fn of(thread: &Value, ids: &MailThread) -> Place {
         let role = str_of(thread, "folder_role");
         let local = ids.account == "local";

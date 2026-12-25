@@ -36,7 +36,7 @@ fn account_id(email: &str) -> String {
 /// Implicit TLS or STARTTLS for a port, as the desktop app picks them: the
 /// server's own settings say STARTTLS where it uses that on this very port,
 /// otherwise the port's usual one decides. Local test ports stay unencrypted.
-fn security(port: u16, starttls_port: Option<u16>) -> (bool, bool) {
+pub fn security(port: u16, starttls_port: Option<u16>) -> (bool, bool) {
     match port {
         3143 | 3587 => (false, false),
         143 | 25 | 587 => (false, true),
@@ -221,7 +221,7 @@ impl Window {
                         signing_in.set(false);
                         add.set_label("Add");
                         add.set_sensitive(filled);
-                        banner.set_title(&glib::markup_escape_text(&message));
+                        banner.set_title(&message);
                         banner.set_revealed(true);
                     }
                 };
