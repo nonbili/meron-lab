@@ -24,6 +24,24 @@ enum Item {
     Hit(Value),
 }
 
+impl Item {
+    /// Whether both are the same chat or message, whatever is new in it.
+    fn is(&self, other: &Item) -> bool {
+        match (self, other) {
+            (Item::Requests(_), Item::Requests(_)) => true,
+            (Item::Chat(one), Item::Chat(other)) => key_of(one) == key_of(other),
+            (Item::Hit(one), Item::Hit(other)) => ["account_id", "message_id"]
+                .iter()
+                .all(|key| one[key] == other[key]),
+            _ => false,
+        }
+    }
+}
+
+/// What a row says besides its item: whether somebody is typing, and the day it
+/// was drawn on, which its date goes by.
+type Beside = (bool, chrono::NaiveDate);
+
 pub struct ListView {
     pub root: adw::ToolbarView,
     pub header: adw::HeaderBar,
@@ -52,11 +70,17 @@ pub struct ListView {
     hits: RefCell<Vec<Value>>,
     /// Counts the searches: only the last one's answer matters.
     searched: Cell<u64>,
+    /// Whether the last one waits, or its answer is on its way.
+    searching: Cell<bool>,
     /// What had changed when the last one began.
     searched_at: Cell<u64>,
     pub open: RefCell<Option<ChatKey>>,
     /// The rows as drawn: unchanged, they aren't drawn again.
-    drawn: RefCell<Vec<(Item, String)>>,
+    drawn: RefCell<Vec<(Item, Beside)>>,
+    /// The same for the spaces and what the accounts say, whose buttons would
+    /// miss a click if they were drawn anew under the pointer.
+    drawn_spaces: RefCell<Option<Value>>,
+    drawn_notices: RefCell<Option<Value>>,
 }
 
 impl ListView {
@@ -169,9 +193,12 @@ impl ListView {
             space: RefCell::default(),
             hits: RefCell::default(),
             searched: Cell::new(0),
+            searching: Cell::new(false),
             searched_at: Cell::new(0),
             open: RefCell::default(),
             drawn: RefCell::default(),
+            drawn_spaces: RefCell::default(),
+            drawn_notices: RefCell::default(),
         }
     }
 
@@ -321,6 +348,7 @@ impl Window {
         if let Some(open) = elsewhere {
             self.close_chat(&open);
         }
+        self.drop_loading();
         // The board gives the reading pane back first.
         self.show_board(false);
         self.views.set_visible_child_name("chats");
@@ -337,6 +365,7 @@ impl Window {
         let turn = view.searched.get() + 1;
         view.searched.set(turn);
         let query = view.search.text().trim().to_string();
+        view.searching.set(!query.is_empty());
         if query.is_empty() {
             view.hits.take();
             return;
@@ -356,6 +385,7 @@ impl Window {
             if view.searched.get() != turn {
                 return;
             }
+            view.searching.set(false);
             match found {
                 Ok(found) => {
                     let hits = found["hits"].as_array().cloned().unwrap_or_default();
@@ -397,12 +427,8 @@ impl Window {
         if view.requests.get() {
             return waiting.into_iter().map(Item::Chat).collect();
         }
-        let folders = chats.folders.borrow();
-        let space = view.space.borrow().clone();
-        let space = folders
-            .iter()
-            .find(|folder| space.as_ref() == Some(&key_of(folder)));
-        let inside = |key: &ChatKey| space.is_none_or(|space| is_in(space, key));
+        let space = self.picked_space(&self.shown_spaces(&self.accounts_here()));
+        let inside = |key: &ChatKey| space.as_ref().is_none_or(|space| is_in(space, key));
         let query = view.search.text().trim().to_lowercase();
         let named = |chat: &Value| chats.title(chat).to_lowercase().contains(&query);
         // A search finds them by name, and a space lists its own.
@@ -435,6 +461,34 @@ impl Window {
         items
     }
 
+    /// The accounts whose chats are listed.
+    fn accounts_here(&self) -> Vec<Value> {
+        match self.chats.listed_account() {
+            Some(account) => vec![account],
+            None => self.chats.accounts.borrow().clone(),
+        }
+    }
+
+    /// The spaces of these accounts with something to show.
+    fn shown_spaces(&self, here: &[Value]) -> Vec<Value> {
+        let listed = self.chats.list.borrow();
+        let folders = self.chats.folders.borrow();
+        let shown = folders.iter().filter(|folder| {
+            here.iter().any(|one| one["id"] == folder["account_id"])
+                && listed
+                    .iter()
+                    .flatten()
+                    .any(|chat| is_in(folder, &key_of(chat)))
+        });
+        shown.cloned().collect()
+    }
+
+    /// The space picked, while it is among those shown.
+    fn picked_space(&self, shown: &[Value]) -> Option<Value> {
+        let picked = self.chats.view.space.borrow().clone()?;
+        shown.iter().find(|one| key_of(one) == picked).cloned()
+    }
+
     /// Show the list as it is now.
     pub fn draw_chat_list(self: &Rc<Self>) {
         let (chats, view) = (&self.chats, &self.chats.view);
@@ -447,10 +501,7 @@ impl Window {
             Some(account) => str_of(account, "name"),
             None => "Chats".to_string(),
         });
-        let here: Vec<Value> = match &account {
-            Some(account) => vec![account.clone()],
-            None => chats.accounts.borrow().clone(),
-        };
+        let here = self.accounts_here();
         let top = !archived && !requests;
         view.up.set_visible(!top);
         view.archive.set_visible(top);
@@ -485,15 +536,15 @@ impl Window {
             "loading"
         });
 
-        // What a row says besides the chat itself.
-        let rows: Vec<(Item, String)> = items
+        let today = chrono::Local::now().date_naive();
+        let rows: Vec<(Item, Beside)> = items
             .into_iter()
             .map(|item| {
-                let typing = match &item {
-                    Item::Chat(chat) if chats.typing_in(&key_of(chat)).is_some() => "typing",
-                    _ => "",
-                };
-                (item, typing.to_string())
+                let typing = matches!(
+                    &item,
+                    Item::Chat(chat) if chats.typing_in(&key_of(chat)).is_some()
+                );
+                (item, (typing, today))
             })
             .collect();
         if *view.drawn.borrow() != rows {
@@ -501,20 +552,35 @@ impl Window {
                 .list
                 .focus_child()
                 .and_downcast::<gtk::ListBoxRow>()
-                .map(|row| row.index());
-            view.list.remove_all();
-            for (item, typing) in &rows {
-                view.list.append(&match item {
-                    Item::Requests(waiting) => self.requests_row(waiting),
-                    Item::Chat(chat) => {
-                        let row = self.chat_row(chat, !typing.is_empty());
-                        gtk::ListBoxRow::builder().child(&row).build()
+                .and_then(|row| view.drawn.borrow().get(row.index() as usize).cloned());
+            let build = |(item, (typing, _)): &(Item, Beside)| match item {
+                Item::Requests(waiting) => self.requests_row(waiting),
+                Item::Chat(chat) => {
+                    let row = self.chat_row(chat, *typing);
+                    gtk::ListBoxRow::builder().child(&row).build()
+                }
+                Item::Hit(hit) => self.hit_row(hit),
+            };
+            let before = view.drawn.replace(rows.clone());
+            if before.len() == rows.len() {
+                // Only those that say something else now.
+                for (at, row) in rows.iter().enumerate() {
+                    if before[at] != *row {
+                        if let Some(old) = view.list.row_at_index(at as i32) {
+                            view.list.remove(&old);
+                        }
+                        view.list.insert(&build(row), at as i32);
                     }
-                    Item::Hit(hit) => self.hit_row(hit),
-                });
+                }
+            } else {
+                view.list.remove_all();
+                for row in &rows {
+                    view.list.append(&build(row));
+                }
             }
-            view.drawn.replace(rows);
-            if let Some(row) = focused.and_then(|at| view.list.row_at_index(at)) {
+            // Which may be at another place by now.
+            let at = focused.and_then(|(was, _)| rows.iter().position(|(item, _)| item.is(&was)));
+            if let Some(row) = at.and_then(|at| view.list.row_at_index(at as i32)) {
                 row.grab_focus();
             }
         }
@@ -526,33 +592,33 @@ impl Window {
         let row = at.and_then(|at| view.list.row_at_index(at as i32));
         view.list.select_row(row.as_ref());
 
-        // What was found may be gone since, and there may be more.
-        if !view.search.text().trim().is_empty() && view.searched_at.get() != chats.changes.get() {
-            view.searched_at.set(chats.changes.get());
+        // What was found may be gone since, and there may be more. A search
+        // under way goes on: a first sync changes something all the while.
+        if !view.search.text().trim().is_empty()
+            && !view.searching.get()
+            && view.searched_at.get() != chats.changes.get()
+        {
             self.search_chats(Duration::from_secs(1));
         }
     }
 
     fn draw_spaces(self: &Rc<Self>, here: &[Value], hidden: bool) {
         let view = &self.chats.view;
+        let shown = self.shown_spaces(here);
+        view.spaces.set_visible(!hidden && !shown.is_empty());
+        let picked = self.picked_space(&shown).as_ref().map(key_of);
+        let names: Vec<Value> = shown
+            .iter()
+            .map(|one| json!([key_of(one), one["title"]]))
+            .collect();
+        let drawn = Some(json!([picked, names]));
+        if *view.drawn_spaces.borrow() == drawn {
+            return;
+        }
+        view.drawn_spaces.replace(drawn);
         while let Some(old) = view.spaces.first_child() {
             view.spaces.remove(&old);
         }
-        let listed = self.chats.list.borrow();
-        let folders = self.chats.folders.borrow();
-        // Those with something to show.
-        let shown: Vec<&Value> = folders
-            .iter()
-            .filter(|folder| {
-                here.iter().any(|one| one["id"] == folder["account_id"])
-                    && listed
-                        .iter()
-                        .flatten()
-                        .any(|chat| is_in(folder, &key_of(chat)))
-            })
-            .collect();
-        view.spaces.set_visible(!hidden && !shown.is_empty());
-        let picked = view.space.borrow().clone();
         let chip = |name: &str, space: Option<ChatKey>| {
             let button = gtk::ToggleButton::builder()
                 .label(name)
@@ -563,6 +629,8 @@ impl Window {
             button.connect_clicked(move |_| {
                 if let Some(w) = w.upgrade() {
                     w.chats.view.space.replace(space.clone());
+                    // The one picked already was let go of by the press.
+                    w.chats.view.drawn_spaces.take();
                     // Not while it is being pressed: it is made anew.
                     glib::idle_add_local_once(move || w.draw_chat_list());
                 }
@@ -570,13 +638,22 @@ impl Window {
             view.spaces.append(&button);
         };
         chip("All", None);
-        for folder in shown {
+        for folder in &shown {
             chip(&str_of(folder, "title"), Some(key_of(folder)));
         }
     }
 
     fn draw_chat_notices(self: &Rc<Self>, here: &[Value]) {
         let view = &self.chats.view;
+        let said = ["id", "name", "service", "trust", "signed_out", "problem"];
+        let said = here
+            .iter()
+            .map(|account| said.map(|key| account[key].clone()));
+        let drawn = Some(said.map(|said| json!(said)).collect());
+        if *view.drawn_notices.borrow() == drawn {
+            return;
+        }
+        view.drawn_notices.replace(drawn);
         while let Some(old) = view.notices.first_child() {
             view.notices.remove(&old);
         }

@@ -278,7 +278,7 @@ impl Window {
             });
             match there.filter(|pane| pane.thread == thread) {
                 Some(pane) if target != 0 => pane.go_to(target),
-                Some(_) => {}
+                Some(pane) => pane.go_to_end(),
                 None => {
                     if let Ok(slot) = page.child().downcast::<adw::Bin>() {
                         slot.set_child(None::<&gtk::Widget>);
@@ -319,9 +319,10 @@ impl Window {
 
     /// The chats were read again: lists of them among mail follow.
     pub fn show_chats_elsewhere(self: &Rc<Self>) {
-        if self.on_board() {
+        if self.board_open() {
             self.load_chat_columns();
-        } else if self.lists_chats() {
+        } else if self.lists_chats() && self.search.text().is_empty() {
+            // What a search found on the servers may not be stored.
             let w = self.clone();
             glib::idle_add_local_once(move || w.load_threads(super::Load::Quiet));
         }

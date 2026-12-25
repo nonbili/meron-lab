@@ -3,6 +3,7 @@
 //! and reads the chat as it is seen there.
 
 use super::chat_compose::Composer;
+use super::chat_media::MediaView;
 use super::chats::{self, ChatKey, Unsent};
 use super::{Target, Window, ask, label, str_of};
 use adw::prelude::*;
@@ -10,7 +11,7 @@ use chrono::{Datelike, Local, TimeZone};
 use gtk::glib;
 use serde_json::{Value, json};
 use std::cell::{Cell, RefCell};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::rc::{Rc, Weak};
 use std::time::Duration;
 
@@ -65,13 +66,27 @@ pub struct Pane {
     loaded: Cell<bool>,
     /// A message is still being looked for, so nothing is read yet.
     seeking: Cell<bool>,
+    /// The message to bring into view once it is found: the last one asked for.
+    target: Cell<i64>,
+    /// The attachments, by message, place in it and ID, whose spoiler was lifted:
+    /// they are drawn anew as they arrive.
+    pub uncovered: RefCell<HashSet<(i64, usize, String)>>,
+    /// The same for texts, by message, as they were then.
+    pub uncovered_text: RefCell<HashMap<i64, Vec<Value>>>,
+    /// The attachments shown, by message and place in it: what plays in one
+    /// goes on as its message is drawn anew.
+    pub media: RefCell<HashMap<(i64, usize), Rc<MediaView>>>,
     /// The newest message the service was told is read.
     marked: Cell<i64>,
 
     avatar: gtk::Box,
     title: gtk::Label,
     state: gtk::Label,
+    /// The picture and name the avatar was drawn from.
+    drawn_avatar: RefCell<Option<(String, String)>>,
     menu: gtk::Box,
+    /// The choices in the menu: unchanged, it stays, and so does its popover.
+    drawn_menu: RefCell<Vec<String>>,
     error: gtk::Label,
     scroll: gtk::ScrolledWindow,
     column: gtk::Box,
@@ -159,6 +174,7 @@ impl Pane {
         head.append(&menu);
         let error = label("", &["error", "caption", "chat-notice"]);
         error.set_wrap(true);
+        error.set_ellipsize(gtk::pango::EllipsizeMode::None);
         error.set_visible(false);
 
         let column = gtk::Box::new(gtk::Orientation::Vertical, 0);
@@ -196,11 +212,17 @@ impl Pane {
             loading: Cell::new(false),
             loaded: Cell::new(false),
             seeking: Cell::new(target != 0),
+            target: Cell::new(target),
+            uncovered: RefCell::default(),
+            uncovered_text: RefCell::default(),
+            media: RefCell::default(),
             marked: Cell::new(0),
             avatar,
             title,
             state,
+            drawn_avatar: RefCell::default(),
             menu,
+            drawn_menu: RefCell::default(),
             error,
             scroll: scroll.clone(),
             column,
@@ -254,6 +276,13 @@ impl Pane {
                 this.mark_read();
             }
         });
+        // So it is once no dialog is over it any more.
+        let this = Rc::downgrade(&pane);
+        let uncovered = w.window.connect_visible_dialog_notify(move |_| {
+            if let Some(this) = this.upgrade() {
+                this.mark_read();
+            }
+        });
         let this = Rc::downgrade(&pane);
         root.connect_map(move |_| {
             let this = this.clone();
@@ -265,15 +294,17 @@ impl Pane {
             });
         });
         // The page holds the chat, for as long as it is there.
-        let held = RefCell::new(Some((pane.clone(), active)));
+        let held = RefCell::new(Some((pane.clone(), [active, uncovered])));
         let window = w.window.downgrade();
         root.connect_destroy(move |_| {
-            if let Some((pane, active)) = held.take() {
+            if let Some((pane, watching)) = held.take() {
                 if let Some(composer) = pane.composer.take() {
                     composer.leave();
                 }
                 if let Some(window) = window.upgrade() {
-                    window.disconnect(active);
+                    for one in watching {
+                        window.disconnect(one);
+                    }
                 }
             }
         });
@@ -281,8 +312,7 @@ impl Pane {
         let this = pane.clone();
         glib::spawn_future_local(async move {
             this.while_loading(this.first_read(target)).await;
-            this.seeking.set(false);
-            this.mark_read();
+            this.sought(target);
         });
         root
     }
@@ -410,6 +440,7 @@ impl Pane {
                 .collect(),
             reply_to: draft["reply_to"].clone(),
             files: Vec::new(),
+            change: None,
         };
         unsent.insert(self.draft_key(), kept);
     }
@@ -477,8 +508,13 @@ impl Pane {
             }
             match found {
                 Some(back) => self.reload(back + PAGE).await?,
-                None => return Ok(false),
+                // Nobody waits for it once something else was asked for.
+                None => return Ok(self.target.get() != target),
             }
+        }
+        // Something else was asked for meanwhile.
+        if self.target.get() != target {
+            return Ok(true);
         }
         Ok(self.show_message(target))
     }
@@ -616,16 +652,18 @@ impl Pane {
         });
     }
 
-    fn look(&self) {
+    fn look(self: &Rc<Self>) {
         if !self.scroll.is_mapped() || self.unseen.borrow().is_empty() {
             return;
         }
         let height = self.scroll.height() as f32;
         let mut seen = Vec::new();
+        let mut unplaced = false;
         self.unseen.borrow_mut().retain_mut(|(place, then)| {
             let Some(place) = place.upgrade() else {
                 return false;
             };
+            unplaced |= place.is_mapped() && place.height() == 0;
             let bounds = place
                 .compute_bounds(&self.scroll)
                 .filter(|bounds| bounds.height() > 0.0);
@@ -638,6 +676,15 @@ impl Pane {
         });
         for then in seen {
             then();
+        }
+        // Put there just now, it has no place before the next frame.
+        if unplaced {
+            let this = Rc::downgrade(self);
+            glib::timeout_add_local_once(Duration::from_millis(50), move || {
+                if let Some(this) = this.upgrade() {
+                    this.look();
+                }
+            });
         }
     }
 
@@ -691,6 +738,11 @@ impl Pane {
             let position = this.scroll.vadjustment();
             let middle = f64::from(bounds.y() + bounds.height() / 2.0);
             position.set_value(middle - position.page_size() / 2.0);
+            // Where nothing had to move, nothing else says it is at the end.
+            if this.left_below() < NEAR_BOTTOM {
+                this.keep.set(Keep::End);
+                this.mark_read();
+            }
             row.add_css_class("chat-found");
             glib::timeout_add_local_once(HIGHLIGHT, move || row.remove_css_class("chat-found"));
         });
@@ -699,26 +751,50 @@ impl Pane {
 
     /// Go to a message, which may be further back than what is loaded.
     pub fn go_to(self: &Rc<Self>, id: i64) {
+        self.target.set(id);
         if self.show_message(id) {
+            self.seeking.set(false);
             return;
         }
+        self.seeking.set(true);
         let this = self.clone();
         glib::spawn_future_local(async move {
             let work = async {
+                if !this.loaded.get() {
+                    this.reload(0).await?;
+                }
                 if !this.reach(id).await? {
                     let w = this.window().ok_or_default()?;
                     w.say("That message is no longer here, or too far back.");
                 }
                 Ok(())
             };
-            this.while_loading(work).await;
+            // What is loading already may take its time: this doesn't wait.
+            if !this.loading.get() {
+                this.while_loading(work).await;
+            } else if let Err(err) = work.await {
+                this.show_error(&err);
+            }
+            this.sought(id);
         });
     }
 
+    /// Looking for `target` is over: go on reading, unless another one is
+    /// being looked for by now.
+    fn sought(&self, target: i64) {
+        if self.target.get() == target {
+            self.seeking.set(false);
+            self.mark_read();
+        }
+    }
+
     pub fn go_to_end(&self) {
+        self.target.set(0);
+        self.seeking.set(false);
         self.keep.set(Keep::End);
         let position = self.scroll.vadjustment();
         position.set_value(position.upper() - position.page_size());
+        self.mark_read();
     }
 
     // --- Drawing ------------------------------------------------------------
@@ -765,19 +841,32 @@ impl Pane {
             return;
         }
         let title = w.chats.title(&chat);
-        if self.title.label() != title || self.avatar.first_child().is_none() {
+        let picture = (str_of(&chat, "avatar"), title.clone());
+        if self.drawn_avatar.borrow().as_ref() != Some(&picture) {
             while let Some(old) = self.avatar.first_child() {
                 self.avatar.remove(&old);
             }
-            let picture = str_of(&chat, "avatar");
-            self.avatar.append(&w.chat_avatar(&title, &picture, 32));
+            self.avatar.append(&w.chat_avatar(&title, &picture.0, 32));
+            self.drawn_avatar.replace(Some(picture));
         }
         self.title.set_label(&title);
         self.show_state();
+        self.show_menu(&w, &chat, &title);
+        self.show_foot(&w, &chat);
+    }
+
+    fn show_menu(self: &Rc<Self>, w: &Rc<Window>, chat: &Value, title: &str) {
+        let choices = w.chat_choices(chat);
+        // What is chosen may ask about the chat by its name.
+        let names = choices.iter().map(|(name, _)| name.to_string());
+        let drawn: Vec<String> = std::iter::once(title.to_string()).chain(names).collect();
+        if *self.drawn_menu.borrow() == drawn {
+            return;
+        }
+        self.drawn_menu.replace(drawn);
         while let Some(old) = self.menu.first_child() {
             self.menu.remove(&old);
         }
-        let choices = w.chat_choices(&chat);
         if !self.thread.is_empty() {
             let back = gtk::Button::builder()
                 .label("Whole Chat")
@@ -797,7 +886,6 @@ impl Pane {
             self.menu
                 .append(&ask::menu("view-more-symbolic", "Chat Actions", choices));
         }
-        self.show_foot(&w, &chat);
     }
 
     /// Below the messages: the box to write in, or what is in its way.
@@ -833,6 +921,7 @@ impl Pane {
         let answers = |text: &str, choices: &[(&'static str, bool, bool, bool)]| {
             let says = label(text, &[]);
             says.set_wrap(true);
+            says.set_ellipsize(gtk::pango::EllipsizeMode::None);
             says.set_justify(gtk::Justification::Center);
             says.set_xalign(0.5);
             let buttons = gtk::Box::new(gtk::Orientation::Horizontal, 8);
@@ -886,7 +975,12 @@ impl Pane {
                 resume.connect_clicked(move |resume| {
                     if let Some(w) = w.upgrade() {
                         resume.set_sensitive(false);
-                        w.set_chat_account(&account, "paused", false);
+                        let (resume, account) = (resume.clone(), account.clone());
+                        glib::spawn_future_local(async move {
+                            if !w.change_chat_account(&account, "paused", false).await {
+                                resume.set_sensitive(true);
+                            }
+                        });
                     }
                 });
                 bar.append(&resume);
@@ -1004,6 +1098,10 @@ impl Pane {
         for (_, row) in old.into_values() {
             self.take_out(&row);
         }
+        // Those of messages gone, or taken out of theirs.
+        self.media
+            .borrow_mut()
+            .retain(|_, view| view.is_in(&self.column));
         self.rows.replace(rows);
         while let Some(after) = last.next_sibling() {
             self.column.remove(&after);
@@ -1087,6 +1185,8 @@ impl Window {
         if let Some(pane) = open.filter(|pane| pane.key == *key && pane.thread == thread) {
             if target != 0 {
                 pane.go_to(target);
+            } else {
+                pane.go_to_end();
             }
             return;
         }
@@ -1124,15 +1224,7 @@ impl Window {
         self.draw_chat_list();
     }
 
-    /// Change how an account is treated, on this computer only.
-    pub fn set_chat_account(self: &Rc<Self>, account: &str, change: &str, on: bool) {
-        let (w, account, change) = (self.clone(), account.to_string(), change.to_string());
-        glib::spawn_future_local(async move {
-            w.change_chat_account(&account, &change, on).await;
-        });
-    }
-
-    /// The same, for who waits for whether it took.
+    /// Change how an account is treated, on this computer only. Whether it took.
     pub async fn change_chat_account(
         self: &Rc<Self>,
         account: &str,

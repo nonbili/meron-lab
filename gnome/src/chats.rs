@@ -21,6 +21,10 @@ const TYPING: Duration = Duration::from_secs(6);
 /// changes something all the while.
 const GATHER: Duration = Duration::from_millis(100);
 
+/// How large pictures of people and chats are kept, in pixels: twice the
+/// largest avatar, for scaled displays.
+const AVATAR: i32 = 144;
+
 /// The action a chat's notification opens it with.
 pub const SHOW_CHAT: &str = "show-chat";
 
@@ -239,6 +243,17 @@ pub struct Unsent {
     /// The message it answers.
     pub reply_to: Value,
     pub files: Vec<Attached>,
+    /// The message being changed, if one is.
+    pub change: Option<Change>,
+}
+
+/// A change to a message sent before, half written.
+#[derive(Clone)]
+pub struct Change {
+    pub message: Value,
+    pub text: String,
+    /// Whom the names put in meanwhile mean.
+    pub mentions: Vec<(String, String)>,
 }
 
 pub struct Chats {
@@ -261,6 +276,10 @@ pub struct Chats {
     /// The chats, as drafts are named, whose message is on its way out: one can
     /// be left and opened again meanwhile.
     pub sending: RefCell<HashSet<String>>,
+    /// Whether quitting no longer waits for them.
+    pub given_up: Cell<bool>,
+    /// Counts the messages that couldn't be sent.
+    pub unsendable: Cell<u64>,
     /// Drafts the core doesn't have yet, and whether it is being given one.
     pub unsaved: RefCell<Vec<String>>,
     pub saving: Cell<bool>,
@@ -269,6 +288,12 @@ pub struct Chats {
     panes: RefCell<Vec<Weak<Pane>>>,
     reading: Cell<bool>,
     again: Cell<bool>,
+    /// Whether there were accounts when they were last shown.
+    had_accounts: Cell<bool>,
+    /// What the strip was last drawn from, of the chats.
+    drawn_strip: RefCell<String>,
+    /// The pictures of people and chats, by the core's keys for them.
+    avatars: Rc<RefCell<HashMap<String, gtk::gdk::Texture>>>,
     /// Counts the times something changed in any chat.
     pub changes: Cell<u64>,
     /// Told as the accounts are read again, while Preferences shows them.
@@ -289,12 +314,17 @@ impl Chats {
             typing: RefCell::default(),
             unsent: RefCell::default(),
             sending: RefCell::default(),
+            given_up: Cell::new(false),
+            unsendable: Cell::new(0),
             unsaved: RefCell::default(),
             saving: Cell::new(false),
             shown: RefCell::default(),
             panes: RefCell::default(),
             reading: Cell::new(false),
             again: Cell::new(false),
+            had_accounts: Cell::new(false),
+            drawn_strip: RefCell::default(),
+            avatars: Rc::default(),
             changes: Cell::new(0),
             settings: RefCell::default(),
         }
@@ -351,6 +381,11 @@ impl Chats {
         )
     }
 
+    /// Whether the core is still being given a draft or a message.
+    pub fn is_busy(&self) -> bool {
+        self.saving.get() || !(self.given_up.get() || self.sending.borrow().is_empty())
+    }
+
     /// Who types in a chat, empty where the service doesn't say.
     pub fn typing_in(&self, key: &ChatKey) -> Option<String> {
         self.typing.borrow().get(key).map(|(name, _)| name.clone())
@@ -387,13 +422,38 @@ impl Window {
         self.views.visible_child_name().as_deref() == Some("chats")
     }
 
-    /// An avatar with the picture the core keeps under `key`, or initials.
+    /// An avatar with the picture the core keeps under `key`, or initials,
+    /// also until it is read for the first time.
     pub fn chat_avatar(&self, name: &str, key: &str, size: i32) -> adw::Avatar {
         let avatar = adw::Avatar::new(size, Some(name), true);
-        if let Some(file) = self.core.profile.media_file(key) {
-            avatar.set_custom_image(gtk::gdk::Texture::from_filename(file).ok().as_ref());
-        }
+        self.show_chat_picture(&avatar, key);
         avatar
+    }
+
+    /// Give an avatar the picture under `key`, once it is read.
+    pub fn show_chat_picture(&self, avatar: &adw::Avatar, key: &str) {
+        // Another may be asked for before this one is read.
+        avatar.set_widget_name(key);
+        if let Some(known) = self.chats.avatars.borrow().get(key) {
+            return avatar.set_custom_image(Some(known));
+        }
+        if key.is_empty() {
+            avatar.set_custom_image(None::<&gtk::gdk::Texture>);
+        }
+        if let Some(file) = self.core.profile.media_file(key) {
+            let (known, shown) = (self.chats.avatars.clone(), avatar.downgrade());
+            let key = key.to_string();
+            glib::spawn_future_local(async move {
+                let read = gio::spawn_blocking(move || crate::details::thumbnail(&file, AVATAR));
+                let Some(picture) = read.await.ok().flatten() else {
+                    return;
+                };
+                if let Some(shown) = shown.upgrade().filter(|shown| shown.widget_name() == key) {
+                    shown.set_custom_image(Some(&picture));
+                }
+                known.borrow_mut().insert(key, picture);
+            });
+        }
     }
 
     // feature: chat.list
@@ -470,7 +530,12 @@ impl Window {
     }
 
     fn show_chats(self: &Rc<Self>) {
-        self.redraw_strip();
+        // Drawn anew under the pointer, a button in it would miss its click.
+        let strip = self.chats_in_strip();
+        if *self.chats.drawn_strip.borrow() != strip {
+            self.chats.drawn_strip.replace(strip);
+            self.redraw_strip();
+        }
         self.draw_chat_list();
         self.show_chats_elsewhere();
         for pane in self.chats.open_panes() {
@@ -480,10 +545,30 @@ impl Window {
         if let Some(settings) = settings {
             settings();
         }
-        // Signed out of the last one.
-        if self.on_chats() && self.chats.accounts.borrow().is_empty() {
-            self.show_board(false);
+        // Signed out of the last one. Until the core has started them, it says
+        // there are none.
+        let none = self.chats.accounts.borrow().is_empty();
+        if self.chats.had_accounts.replace(!none) && none {
+            if self.on_chats() {
+                self.show_board(false);
+            } else if *self.before_calendar.borrow() == "chats" {
+                self.before_calendar.replace("mail".to_string());
+            }
         }
+    }
+
+    /// What the strip shows of the chats.
+    fn chats_in_strip(&self) -> String {
+        let accounts = json!(*self.chats.accounts.borrow());
+        let views = self.prefs.views();
+        let views = views.iter().map(|view| {
+            let sources = self.view_chats(&str_of(view, "id"));
+            Window::news_among(&self.chats_of(&sources))
+        });
+        let views: Vec<u64> = views.collect();
+        let boards = self.board.boards.borrow();
+        let boards: Vec<u64> = boards.iter().map(|one| self.board_chat_news(one)).collect();
+        format!("{accounts}{views:?}{boards:?}")
     }
 
     /// Something happened in a chat, or in all of an account's when it names
@@ -557,7 +642,9 @@ impl Window {
         );
         let is_read = || {
             let panes = self.chats.open_panes();
-            panes.iter().any(|pane| pane.key == key && pane.is_seen())
+            // A thread isn't all there is to read.
+            let mut whole = panes.iter().filter(|pane| pane.thread.is_empty());
+            whole.any(|pane| pane.key == key && pane.is_seen())
         };
         if detail["quiet"] == true || is_read() {
             return;

@@ -30,8 +30,8 @@ fn ordered(mail: &[String], chats: &[String], saved: &[String]) -> Vec<String> {
 
 /// The strip's order and that of the mail accounts once `id` has moved past
 /// `step` of those shown. Hidden ones stay where they are among the mail
-/// accounts, and go right before the next one shown in the strip. None at the
-/// ends.
+/// accounts, and go right before the next one shown in the strip; but `id` moves
+/// even if it is one of them. None at the ends.
 fn moved(
     before: &[String],
     mail: &[String],
@@ -41,7 +41,7 @@ fn moved(
 ) -> Option<(Vec<String>, Vec<String>)> {
     let mut visible: Vec<String> = before
         .iter()
-        .filter(|one| !hidden.contains(one))
+        .filter(|one| *one == id || !hidden.contains(one))
         .cloned()
         .collect();
     let from = visible.iter().position(|one| one == id)?;
@@ -183,5 +183,12 @@ mod tests {
         let (before, mail) = (list("a b c x"), list("a b c"));
         let (order, mail) = moved(&before, &mail, &list("b"), "c", -1).unwrap();
         assert_eq!((order, mail), (list("c b a x"), list("c b a")));
+    }
+
+    #[test]
+    fn a_hidden_account_moves_too() {
+        let (before, mail) = (list("a b x"), list("a b"));
+        let (order, mail) = moved(&before, &mail, &list("b"), "b", -1).unwrap();
+        assert_eq!((order, mail), (list("b a x"), list("b a")));
     }
 }

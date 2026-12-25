@@ -7,7 +7,7 @@
 use super::compose::{Draft, Opening};
 use super::core::Core;
 use super::lock::{Guard, Secrecy};
-use super::{Window, str_of};
+use super::{Window, ask, str_of};
 use adw::prelude::*;
 use gtk::glib;
 use serde_json::{Value, json};
@@ -567,24 +567,55 @@ impl Window {
     }
 
     /// Go once the core has what was being written in chats, or doesn't take
-    /// it: that is a moment's work, so nobody is asked.
+    /// it: that is a moment's work, so nobody is asked. A message on its way
+    /// out may take longer, as its files are copied.
     fn leave_after_chats(self: &Rc<Self>) {
         if self.saving.replace(true) {
             return;
         }
         let w = self.clone();
         glib::spawn_future_local(async move {
+            let failed = w.chats.unsendable.get();
+            if !w.chats.sending.borrow().is_empty() {
+                w.say("Sending your message…");
+            }
+            let limit = std::time::Instant::now() + std::time::Duration::from_secs(10);
+            while !w.chats.sending.borrow().is_empty() && std::time::Instant::now() < limit {
+                glib::timeout_future(std::time::Duration::from_millis(50)).await;
+            }
+            let stuck = !w.chats.sending.borrow().is_empty();
+            // What went wrong was said, and is to be read first.
+            let mut go = w.chats.unsendable.get() == failed;
+            if stuck || !go {
+                // Quitting from the background, there is no window to say it in.
+                w.window.present();
+            }
+            if stuck {
+                let body = "A message in a chat is still being sent. It may not go out, and its \
+                            files would have to be attached again.";
+                go = ask::confirm(&w.window, "Quit While Sending?", body, "_Quit", true).await;
+            }
+            if !go {
+                w.saving.set(false);
+                w.quitting.set(false);
+                return;
+            }
+            // Sent, a message is no draft any more, which is saved too.
             for _ in 0..40 {
                 if !w.chats.saving.get() {
                     break;
                 }
                 glib::timeout_future(std::time::Duration::from_millis(50)).await;
             }
+            // Those that still wait won't be taken. Drafts of mail may yet keep
+            // the window, and the message may go out after all then.
             w.chats.saving.set(false);
             w.saving.set(false);
+            w.chats.given_up.set(true);
             if w.may_quit() {
                 w.leave();
             }
+            w.chats.given_up.set(false);
         });
     }
 
@@ -648,9 +679,14 @@ impl Window {
 
     /// Save everything written, for a session that is ending.
     pub async fn save_everything(self: &Rc<Self>) {
+        // On their way while the rest is saved.
+        self.flush_chat_drafts();
         self.settle_reactions().await;
         let writings = self.writings.borrow().clone();
         let _ = settle_all(&writings).await;
+        while self.chats.is_busy() {
+            glib::timeout_future(std::time::Duration::from_millis(50)).await;
+        }
     }
 
     /// Something written can't be saved: whether to lose it.

@@ -3,11 +3,11 @@
 
 use super::chat_bubble::sender_of;
 use super::chat_pane::{Pane, id_of};
-use super::chats::{Unsent, masked_text, message_text};
+use super::chats::{self, Unsent, masked_text, message_text};
 use super::{Window, ask, label, str_of};
 use crate::attachments::{Attached, Attachments};
 use adw::prelude::*;
-use gtk::{gdk, glib};
+use gtk::{gdk, gio, glib};
 use serde_json::{Value, json};
 use std::cell::{Cell, RefCell};
 use std::rc::{Rc, Weak};
@@ -195,6 +195,8 @@ fn draft_of(key: &str) -> Option<(&str, i64, &str)> {
 pub struct Composer {
     w: Weak<Window>,
     pane: Weak<Pane>,
+    /// What names its draft, also once the pane is gone.
+    key: String,
     root: gtk::Box,
     /// What the message answers, or that one is being changed.
     about: gtk::Box,
@@ -207,6 +209,13 @@ pub struct Composer {
     /// The message being changed, and whom the names put in meanwhile mean.
     editing: RefCell<Option<Value>>,
     added: RefCell<Vec<(String, String)>>,
+    /// Whom every name put in here means, for when undoing brings one back.
+    known: RefCell<Vec<(String, String)>>,
+    /// The text is halfway through a change that takes words out and puts them
+    /// back.
+    changing: Cell<bool>,
+    /// An input method is putting together a character.
+    composing: Cell<bool>,
     /// The text is being put there, not typed.
     putting: Cell<bool>,
     save: RefCell<Option<glib::SourceId>>,
@@ -306,6 +315,7 @@ impl Composer {
         let this = Rc::new(Composer {
             w: Rc::downgrade(w),
             pane: Rc::downgrade(pane),
+            key,
             root,
             about,
             text: text.clone(),
@@ -316,6 +326,9 @@ impl Composer {
             files: files.clone(),
             editing: RefCell::default(),
             added: RefCell::default(),
+            known: RefCell::new(unsent.mentions.clone()),
+            changing: Cell::new(false),
+            composing: Cell::new(false),
             putting: Cell::new(false),
             save: RefCell::default(),
             told: Cell::new(None),
@@ -340,11 +353,39 @@ impl Composer {
         let buffer = text.buffer();
         let changed = run(Composer::typed);
         buffer.connect_changed(move |_| changed());
+        for name in ["undo", "redo"] {
+            let weak = Rc::downgrade(&this);
+            buffer.connect_local(name, false, move |_| {
+                if let Some(this) = weak.upgrade() {
+                    this.changing.set(true);
+                }
+                None
+            });
+            let weak = Rc::downgrade(&this);
+            buffer.connect_local(name, true, move |_| {
+                if let Some(this) = weak.upgrade() {
+                    this.changing.set(false);
+                    this.settle_names(true);
+                }
+                None
+            });
+        }
+        let weak = Rc::downgrade(&this);
+        text.connect_preedit_changed(move |_, preedit| {
+            if let Some(this) = weak.upgrade() {
+                this.composing.set(!preedit.is_empty());
+            }
+        });
         let moved = run(Composer::moved);
         buffer.connect_cursor_position_notify(move |_| moved());
         let clicked = run(Composer::submit);
         send.connect_clicked(move |_| clicked());
-        files.connect_changed(run(Composer::files_changed));
+        let weak_this = Rc::downgrade(&this);
+        files.connect_changed(move || {
+            if let Some(this) = weak_this.upgrade() {
+                this.files_changed();
+            }
+        });
         files.accept_drops(&card, &w.toasts);
         files.accept_images(&text, w.core.profile.draft_files(""), &w.toasts);
         let weak_this = Rc::downgrade(&this);
@@ -382,6 +423,11 @@ impl Composer {
         text.add_controller(focus);
 
         this.put_text(&unsent.text);
+        if let Some(change) = &unsent.change {
+            this.editing.replace(Some(change.message.clone()));
+            this.added.replace(change.mentions.clone());
+            this.put_text(&change.text);
+        }
         this.chat_changed(&pane.chat.borrow());
         this.show_about();
         this.show_ready();
@@ -403,8 +449,7 @@ impl Composer {
     }
 
     fn key(&self) -> String {
-        let pane = self.pane.upgrade();
-        pane.map(|pane| pane.draft_key()).unwrap_or_default()
+        self.key.clone()
     }
 
     /// Change what is kept as unsent in this chat.
@@ -450,6 +495,21 @@ impl Composer {
 
     /// The chat is closed: what is written stays, and nobody is typing.
     pub fn leave(&self) {
+        // Files still being looked at, or a picture being pasted, are kept too.
+        if self.files.is_pending() {
+            let (files, before) = (self.files.clone(), self.files.files());
+            let (w, key) = (self.w.clone(), self.key());
+            glib::spawn_future_local(async move {
+                while files.is_pending() {
+                    glib::timeout_future(Duration::from_millis(100)).await;
+                }
+                let mut late = files.files();
+                late.retain(|file| !before.iter().any(|old| old.path == file.path));
+                if let Some(w) = w.upgrade().filter(|_| !late.is_empty()) {
+                    w.keep_chat_files(&key, late);
+                }
+            });
+        }
         self.flush();
         self.stop_typing();
         self.stop_naming();
@@ -565,6 +625,9 @@ impl Composer {
     // --- Answering and changing ---------------------------------------------
 
     pub fn reply_to(self: &Rc<Self>, message: &Value) {
+        if self.is_busy() {
+            return;
+        }
         self.stop_editing();
         self.keep(|unsent| unsent.reply_to = message.clone());
         self.show_about();
@@ -578,18 +641,32 @@ impl Composer {
         self.stop_typing();
         self.editing.replace(Some(message.clone()));
         self.added.take();
-        self.put_text(&match str_of(message, "source") {
+        let text = match str_of(message, "source") {
             source if source.is_empty() => message_text(message),
             source => source,
-        });
+        };
+        self.put_text(&text);
+        self.keep_change(text);
         self.about_changed();
         self.text.grab_focus();
+    }
+
+    /// Keep what a message is being changed to, for when the chat is opened
+    /// again.
+    fn keep_change(self: &Rc<Self>, text: String) {
+        let change = self.editing.borrow().as_ref().map(|message| chats::Change {
+            message: message.clone(),
+            text,
+            mentions: self.added.borrow().clone(),
+        });
+        self.keep(|unsent| unsent.change = change);
     }
 
     /// Back to the message that was being written.
     fn stop_editing(self: &Rc<Self>) {
         if self.editing.take().is_some() {
             self.added.take();
+            self.keep(|unsent| unsent.change = None);
             self.put_text(&self.unsent().text);
             self.about_changed();
         }
@@ -691,18 +768,37 @@ impl Composer {
         if self.putting.get() {
             return;
         }
-        if self.editing.borrow().is_some() {
-            let named = still_named(&self.added.borrow(), &text);
-            self.added.replace(named);
-        } else {
+        if self.editing.borrow().is_none() {
             self.tell_typing(!text.trim().is_empty());
-            self.keep(|unsent| {
-                unsent.mentions = still_named(&unsent.mentions, &text);
-                unsent.text = text.clone();
-            });
+            self.keep(|unsent| unsent.text = text.clone());
+        }
+        if !self.changing.get() {
+            self.settle_names(false);
         }
         self.show_ready();
         self.look_for_names(&text);
+    }
+
+    /// Forget the names that aren't in the text any more. If it was `undone`,
+    /// those back in it mean who they did.
+    fn settle_names(self: &Rc<Self>, undone: bool) {
+        let text = self.all_text();
+        let settle = |named: &mut Vec<(String, String)>| {
+            if undone {
+                for one in self.known.borrow().iter() {
+                    if !named.iter().any(|(name, _)| *name == one.0) {
+                        named.push(one.clone());
+                    }
+                }
+            }
+            *named = still_named(named, &text);
+        };
+        if self.editing.borrow().is_some() {
+            settle(&mut self.added.borrow_mut());
+            self.keep_change(text.clone());
+        } else {
+            self.keep(|unsent| settle(&mut unsent.mentions));
+        }
     }
 
     // feature: chat.typing
@@ -751,6 +847,10 @@ impl Composer {
 
     /// Whether the key was for more than the text.
     fn pressed(self: &Rc<Self>, key: gdk::Key, held: gdk::ModifierType) -> bool {
+        // The key is for the input method.
+        if self.composing.get() {
+            return false;
+        }
         let shift = held.contains(gdk::ModifierType::SHIFT_MASK);
         let control = held.contains(gdk::ModifierType::CONTROL_MASK)
             && !held.contains(gdk::ModifierType::ALT_MASK);
@@ -809,17 +909,20 @@ impl Composer {
     }
 
     /// Change a part of the text so that it can be undone like typing.
-    fn put(&self, change: &Change) {
+    fn put(self: &Rc<Self>, change: &Change) {
         if self.is_busy() {
             return;
         }
         let buffer = self.text.buffer();
         let at = |offset: usize| buffer.iter_at_offset(offset as i32);
+        self.changing.set(true);
         buffer.begin_user_action();
         let (mut start, mut end) = (at(change.start), at(change.end));
         buffer.delete(&mut start, &mut end);
         buffer.insert(&mut start, &change.text);
         buffer.end_user_action();
+        self.changing.set(false);
+        self.settle_names(false);
         buffer.select_range(&at(change.select.1), &at(change.select.0));
         self.text.grab_focus();
     }
@@ -945,8 +1048,10 @@ impl Composer {
             all.retain(|(name, _)| *name != text);
             all.push((text.clone(), id.clone()));
         };
+        add(&mut self.known.borrow_mut());
         if self.editing.borrow().is_some() {
             add(&mut self.added.borrow_mut());
+            self.keep_change(self.all_text());
         } else {
             self.keep(|unsent| add(&mut unsent.mentions));
         }
@@ -969,6 +1074,7 @@ impl Composer {
         self.files.set_locked(true);
         self.show_ready();
         let (editing, text) = (self.editing.borrow().clone(), self.all_text());
+        let unsent = self.unsent();
         let (this, account) = (self.clone(), pane.key.0.clone());
         let (chat, thread) = (pane.key.1, pane.thread.clone());
         glib::spawn_future_local(async move {
@@ -983,7 +1089,6 @@ impl Composer {
                 }
                 None => match this.files.checked().await {
                     Ok(files) => {
-                        let unsent = this.unsent();
                         let mentions = still_named(&unsent.mentions, &text);
                         let mut params = json!({
                             "account_id": account, "chat_id": chat, "text": text,
@@ -1003,12 +1108,18 @@ impl Composer {
                 },
             };
             w.chats.sending.borrow_mut().remove(&key);
+            if !done {
+                w.chats.unsendable.set(w.chats.unsendable.get() + 1);
+            }
             if done && editing.is_none() {
                 w.chats
                     .unsent
                     .borrow_mut()
                     .insert(key.clone(), Unsent::default());
                 w.save_chat_draft(key.clone());
+            }
+            if done && let Some(unsent) = w.chats.unsent.borrow_mut().get_mut(&key) {
+                unsent.change = None;
             }
             // The chat may have been left and opened again meanwhile.
             for pane in w.chats.open_panes() {
@@ -1064,6 +1175,24 @@ impl Window {
         });
     }
 
+    /// Files that were still being looked at as their chat was left: they go to
+    /// the box it is written in now, or wait for it.
+    fn keep_chat_files(&self, key: &str, files: Vec<Attached>) {
+        let panes = self.chats.open_panes();
+        let pane = panes.iter().find(|pane| pane.draft_key() == key);
+        let composer = pane.and_then(|pane| pane.composer.borrow().clone());
+        if let Some(composer) = composer {
+            let files = files.iter().map(|file| gio::File::for_path(&file.path));
+            return composer.files.add(files.collect(), self.toasts.clone());
+        }
+        let mut unsent = self.chats.unsent.borrow_mut();
+        unsent
+            .entry(key.to_string())
+            .or_default()
+            .files
+            .extend(files);
+    }
+
     async fn send_chat_draft(&self, key: &str) {
         let kept = self.chats.unsent.borrow().get(key).cloned();
         let (Some(kept), Some((account, chat, thread))) = (kept, draft_of(key)) else {
@@ -1078,14 +1207,14 @@ impl Window {
     }
 
     /// Save the chats' drafts that wait to be: the window may not be back.
-    /// Whether there is any, or one on its way.
+    /// Whether there is any, or one on its way, or a message is.
     pub fn flush_chat_drafts(&self) -> bool {
         for pane in self.chats.open_panes() {
             if let Some(composer) = pane.composer.borrow().as_ref() {
                 composer.flush();
             }
         }
-        self.chats.saving.get()
+        self.chats.is_busy()
     }
 }
 

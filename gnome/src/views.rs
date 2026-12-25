@@ -237,13 +237,16 @@ impl Window {
                 }
                 let params = json!({ "account": account, "folder": folder });
                 if let Err(err) = w.core.call("messages.markAllRead", params).await {
-                    return w.say(&format!("Couldn't mark it all as read: {err}"));
+                    w.say(&format!("Couldn't mark it all as read: {err}"));
+                    // Some of it may be.
+                    return w.mail_changed();
                 }
             }
             if !chats.is_empty() && !w.mark_chats_read(&chats).await {
-                return w.say("Couldn't mark every chat as read");
+                w.say("Couldn't mark every chat as read");
+            } else {
+                w.say("All marked as read");
             }
-            w.say("All marked as read");
             w.mail_changed();
         });
     }
@@ -532,8 +535,12 @@ impl Window {
         let (named, searched) = (name.clone(), search.clone());
         let send = move || {
             let typed = named.text().trim().to_string();
+            // The chats aren't offered then, though they may have been picked.
+            let of_mail = !searched.text().trim().is_empty();
+            let is_chats = |folder: &Folder| chat_account_of(&folder.0).is_some();
             let on = |(folder, check): &(Folder, gtk::CheckButton)| {
-                check.is_active().then(|| folder.clone())
+                let picked = check.is_active() && !(of_mail && is_chats(folder));
+                picked.then(|| folder.clone())
             };
             let chosen: Vec<Folder> = checks.iter().filter_map(on).collect();
             let offered: Vec<Folder> = checks.iter().map(|(folder, _)| folder.clone()).collect();
@@ -549,7 +556,8 @@ impl Window {
                 if typed.is_empty() {
                     return Err("Give it a name".to_string());
                 }
-                if folders_of(&now).is_empty() {
+                let folders = folders_of(&now);
+                if folders.iter().all(|folder| of_mail && is_chats(folder)) {
                     return Err("Choose a folder".to_string());
                 }
                 let Some(w) = w.upgrade() else { return Ok(()) };

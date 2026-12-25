@@ -116,6 +116,7 @@ impl Pane {
             says.add_css_class("caption");
             says.add_css_class("dim-label");
             says.set_wrap(true);
+            says.set_ellipsize(gtk::pango::EllipsizeMode::None);
             says.set_xalign(0.5);
             says.set_hexpand(true);
             says.set_justify(gtk::Justification::Center);
@@ -259,9 +260,17 @@ impl Pane {
             let opening = opening.map(|w| Rc::downgrade(&w));
             let asking = asking.map(|w| Rc::downgrade(&w));
             let account = self.key.0.clone();
+            let lifted = self.uncovered_text.borrow().get(&id) == Some(&runs);
+            let (this, lifting) = (Rc::downgrade(self), runs.clone());
             card.append(&text_view(
                 &runs,
                 service == "telegram",
+                lifted,
+                move || {
+                    if let Some(this) = this.upgrade() {
+                        this.uncovered_text.borrow_mut().insert(id, lifting.clone());
+                    }
+                },
                 move |url| {
                     if let Some(w) = opening.as_ref().and_then(|w| w.upgrade()) {
                         super::open_uri(&w.window, url);
@@ -482,6 +491,7 @@ impl Pane {
         }
         let says = label(&says, &["caption", "error"]);
         says.set_wrap(true);
+        says.set_ellipsize(gtk::pango::EllipsizeMode::None);
         line.append(&says);
         let choices: &[(&str, &'static str)] = if self.is_paused() {
             &[("Discard", "chat.discard")]

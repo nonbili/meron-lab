@@ -324,7 +324,7 @@ impl Attachments {
     /// Attach `files`, leaving out what isn't a readable local file or would
     /// make the message too large, and say so. The files are looked at away
     /// from drawing, so a slow disk doesn't hold up the window.
-    fn add(&self, files: Vec<gio::File>, toasts: adw::ToastOverlay) {
+    pub fn add(&self, files: Vec<gio::File>, toasts: adw::ToastOverlay) {
         // Chosen in a dialog that was open as sending began.
         if self.0.locked.get() {
             toasts.add_toast(adw::Toast::new(

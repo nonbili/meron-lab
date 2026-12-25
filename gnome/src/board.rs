@@ -112,6 +112,7 @@ fn nothing_here(says: &str) -> gtk::Label {
     empty.set_xalign(0.5);
     empty.set_justify(gtk::Justification::Center);
     empty.set_wrap(true);
+    empty.set_ellipsize(gtk::pango::EllipsizeMode::None);
     empty.set_margin_top(24);
     empty.set_margin_bottom(24);
     empty
@@ -741,13 +742,16 @@ impl Window {
         glib::spawn_future_local(async move {
             for (method, params) in calls {
                 if let Err(err) = self.core.call(method, params).await {
-                    return self.say(&format!("Couldn't mark it all as read: {err}"));
+                    self.say(&format!("Couldn't mark it all as read: {err}"));
+                    // Some of it may be.
+                    return self.mail_changed();
                 }
             }
             if !chats.is_empty() && !self.mark_chats_read(&chats).await {
-                return self.say("Couldn't mark every chat as read");
+                self.say("Couldn't mark every chat as read");
+            } else {
+                self.say("All marked as read");
             }
-            self.say("All marked as read");
             self.mail_changed();
         });
     }
@@ -853,7 +857,7 @@ impl Window {
         };
         columns
             .iter()
-            .find(|column| column.list.selected_row().is_some())
+            .find(|column| !column.spec.of_chats() && column.list.selected_row().is_some())
             .or_else(|| columns.iter().find(filled))
             .map(|column| (column.list.clone(), column.threads.borrow().clone()))
     }
@@ -1098,7 +1102,11 @@ impl Window {
     fn new_column(self: &Rc<Self>, spec: ColumnSpec) -> Rc<Column> {
         let avatar = match self.account(&spec.account) {
             Some(account) => self.account_avatar(&account, 28),
-            None if spec.of_chats() => self.source_avatar(&spec.account),
+            None if spec.of_chats() => {
+                let account = self.source_account(&spec.account).unwrap_or_default();
+                let picture = str_of(&account, "avatar");
+                self.chat_avatar(&str_of(&account, "name"), &picture, 28)
+            }
             None => adw::Avatar::new(28, Some("Unified"), true),
         };
         let title = label(&self.column_title(&spec), &["heading"]);
@@ -1566,11 +1574,6 @@ impl Window {
         }
     }
 
-    fn source_avatar(&self, account: &str) -> adw::Avatar {
-        let account = self.source_account(account).unwrap_or_default();
-        self.chat_avatar(&str_of(&account, "name"), &str_of(&account, "avatar"), 28)
-    }
-
     /// Show the chats as they are known now in the columns of them.
     pub(super) fn load_chat_columns(self: &Rc<Self>) {
         let columns = self.board.columns.borrow().clone();
@@ -1585,9 +1588,9 @@ impl Window {
         if board.carried.borrow().is_some() {
             return board.redraw.set(true);
         }
-        let look = self.source_avatar(&spec.account);
-        column.avatar.set_text(look.text().as_deref());
-        column.avatar.set_custom_image(look.custom_image().as_ref());
+        let account = self.source_account(&spec.account).unwrap_or_default();
+        column.avatar.set_text(Some(&str_of(&account, "name")));
+        self.show_chat_picture(&column.avatar, &str_of(&account, "avatar"));
         column.title.set_label(&self.column_title(spec));
         column
             .title

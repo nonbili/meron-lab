@@ -272,14 +272,18 @@ type OnPerson = Rc<dyn Fn(&str, &str)>;
 type Draw = Rc<dyn Fn()>;
 
 /// A message's text. `names` for Telegram, where @names in it are people.
+/// `uncovered` with what its spoilers hide, which `uncover` hears of.
 pub fn text_view(
     runs: &[Value],
     names: bool,
+    uncovered: bool,
+    uncover: impl Fn() + 'static,
     open: impl Fn(&str) + 'static,
     person: impl Fn(&str, &str) + 'static,
 ) -> gtk::Box {
     let place = gtk::Box::new(gtk::Orientation::Vertical, 4);
-    let (runs, uncovered) = (runs.to_vec(), Rc::new(Cell::new(false)));
+    let (runs, uncovered) = (runs.to_vec(), Rc::new(Cell::new(uncovered)));
+    let uncover: Rc<dyn Fn()> = Rc::new(uncover);
     let open: Rc<dyn Fn(&str)> = Rc::new(open);
     let person: OnPerson = Rc::new(person);
     // Draws it again once its spoilers are uncovered.
@@ -316,9 +320,11 @@ pub fn text_view(
             }
             let (open, person, people) = (open.clone(), person.clone(), people.clone());
             let (again, uncovered) = (again.clone(), uncovered.clone());
+            let uncover = uncover.clone();
             text.connect_activate_link(move |_, uri| {
                 if uri == SPOILER {
                     uncovered.set(true);
+                    uncover();
                     let again = again.upgrade().and_then(|draw| draw.borrow().clone());
                     if let Some(again) = again {
                         // Not under the label that is being pressed.

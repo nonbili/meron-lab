@@ -773,9 +773,6 @@ impl Window {
             .title("Accounts")
             .subtitle("Mail of one left out is still in the unified inbox")
             .build();
-        // Has each change at once, so one made while another is being kept
-        // adds to it.
-        let hidden = Rc::new(RefCell::new(prefs.list(HIDDEN_ACCOUNTS)));
         for account in self.accounts.borrow().iter() {
             let id = str_of(account, "id");
             let row = adw::SwitchRow::builder()
@@ -783,39 +780,35 @@ impl Window {
                 .use_markup(false)
                 .active(!prefs.hides(&id))
                 .build();
-            let (w, hidden) = (Rc::downgrade(self), hidden.clone());
-            let putting_back = Rc::new(Cell::new(false));
-            row.connect_active_notify(move |row| {
-                if putting_back.get() {
-                    return;
-                }
-                let Some(w) = w.upgrade() else { return };
-                let shown = row.is_active();
-                let next = with_item(hidden.take(), &id, !shown);
-                hidden.replace(next.clone());
-                let (row, id) = (row.clone(), id.clone());
-                let (hidden, putting_back) = (hidden.clone(), putting_back.clone());
-                glib::spawn_future_local(async move {
-                    if !w.change_pref(HIDDEN_ACCOUNTS, json!(next)).await {
-                        let before = with_item(hidden.take(), &id, shown);
-                        hidden.replace(before);
-                        putting_back.set(true);
-                        row.set_active(!shown);
-                        putting_back.set(false);
-                    }
-                });
-            });
+            self.shows_in_strip(&row, &id);
             accounts.add_row(&row);
         }
         group.add(&accounts);
         group
     }
 
-    /// Leave an account out of the strip, or put it back.
-    pub fn hide_from_strip(self: &Rc<Self>, id: &str, hidden: bool) {
-        let next = with_item(self.prefs.list(HIDDEN_ACCOUNTS), id, hidden);
-        let w = self.clone();
-        glib::spawn_future_local(async move { w.change_pref(HIDDEN_ACCOUNTS, json!(next)).await });
+    /// Have a switch say whether an account is in the strip. It goes back when
+    /// the change doesn't take.
+    pub fn shows_in_strip(self: &Rc<Self>, row: &adw::SwitchRow, id: &str) {
+        let (w, id) = (Rc::downgrade(self), id.to_string());
+        let putting_back = Rc::new(Cell::new(false));
+        row.connect_active_notify(move |row| {
+            let Some(w) = w.upgrade().filter(|_| !putting_back.get()) else {
+                return;
+            };
+            let shown = row.is_active();
+            // Has each change at once, so one made while another is being kept
+            // adds to it.
+            let next = with_item(w.prefs.list(HIDDEN_ACCOUNTS), &id, !shown);
+            let (row, putting_back) = (row.clone(), putting_back.clone());
+            glib::spawn_future_local(async move {
+                if !w.change_pref(HIDDEN_ACCOUNTS, json!(next)).await {
+                    putting_back.set(true);
+                    row.set_active(!shown);
+                    putting_back.set(false);
+                }
+            });
+        });
     }
 
     /// The hours no new mail is told of, each a row to change.

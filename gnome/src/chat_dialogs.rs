@@ -95,7 +95,11 @@ fn answer_form(
     let ready = button.clone();
     entry.connect_changed(move |entry| ready.set_sensitive(!entry.text().trim().is_empty()));
     let pressed = button.clone();
-    entry.connect_entry_activated(move |_| pressed.emit_clicked());
+    entry.connect_entry_activated(move |_| {
+        if pressed.is_sensitive() {
+            pressed.emit_clicked();
+        }
+    });
     let typed = entry.downgrade();
     button.connect_clicked(move |_| {
         if let Some(entry) = typed.upgrade() {
@@ -836,7 +840,11 @@ impl Window {
         address.connect_changed(move |entry| {
             ready.set_sensitive(!entry.text().trim().is_empty());
         });
-        address.connect_entry_activated(move |_| done.emit_clicked());
+        address.connect_entry_activated(move |_| {
+            if done.is_sensitive() {
+                done.emit_clicked();
+            }
+        });
         dialog.present(Some(&self.window));
         address.grab_focus();
     }
@@ -1252,12 +1260,7 @@ impl Window {
             "A hidden account stays among all chats",
             !self.prefs.hides(&id),
         );
-        let (w, hiding) = (Rc::downgrade(self), id.clone());
-        shown.connect_active_notify(move |row| {
-            if let Some(w) = w.upgrade() {
-                w.hide_from_strip(&hiding, !row.is_active());
-            }
-        });
+        self.shows_in_strip(&shown, &id);
         let pause = if service == "signal" {
             "Stops checking for new messages; existing ones stay readable. Signal may unlink this \
              device if it stays paused for weeks."

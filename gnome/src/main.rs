@@ -1518,7 +1518,9 @@ impl Window {
         self.mailboxes.append(&chats);
         for view in self.prefs.views() {
             let counted = self.board.unreads.borrow();
-            let unread = counted.get(&str_of(&view, "id")).copied().unwrap_or(0);
+            let id = str_of(&view, "id");
+            let chats = Window::news_among(&self.chats_of(&self.view_chats(&id)));
+            let unread = counted.get(&id).copied().unwrap_or(0) + chats;
             let row = mailbox_row(&self.view_tile(&view), &str_of(&view, "name"), unread);
             self.mailboxes.append(&row);
         }
@@ -1536,7 +1538,8 @@ impl Window {
                 }
             };
             let counted = self.board.unreads.borrow();
-            let unread = counted.get(&str_of(board, "id")).copied().unwrap_or(0);
+            let unread = counted.get(&str_of(board, "id")).copied().unwrap_or(0)
+                + self.board_chat_news(board);
             self.mailboxes
                 .append(&mailbox_row(&icon, &str_of(board, "name"), unread));
         }
@@ -2516,6 +2519,12 @@ impl Window {
         self.views.visible_child_name().as_deref() == Some("board")
     }
 
+    /// Whether the board is there, also with the full calendar over it: it
+    /// shows again as that closes.
+    fn board_open(&self) -> bool {
+        self.on_board() || (self.on_calendar() && *self.before_calendar.borrow() == "board")
+    }
+
     /// Switch between the mail view and the board. The tabbed reading pane
     /// moves along, so open tabs and drafts follow.
     fn show_board(self: &Rc<Self>, board: bool) {
@@ -2806,10 +2815,7 @@ impl Window {
         glib::timeout_add_local_once(std::time::Duration::from_millis(500), move || {
             self.redraw_queued.set(false);
             let searching = !self.search.text().is_empty();
-            // The full calendar may stand over the board, which shows again
-            // as it closes.
-            let board = self.on_board()
-                || (self.on_calendar() && *self.before_calendar.borrow() == "board");
+            let board = self.board_open();
             // The list draws the badges itself when it shows the inboxes.
             let list_counts = !board
                 && !searching
@@ -2980,6 +2986,15 @@ impl Window {
                 || self.open_thread_id.borrow().as_deref() == Some(thread_id))
     }
 
+    /// Going elsewhere, nothing still loading brings its view back.
+    pub fn drop_loading(&self) {
+        self.pane_closes.set(self.pane_closes.get() + 1);
+        let shown = self.preview.page().and_then(|page| page.keyword());
+        if self.open_thread_id.borrow().as_deref() != shown.as_deref() {
+            self.drop_pick();
+        }
+    }
+
     /// Forget the pick being loaded, and a double click on it.
     fn drop_pick(&self) {
         if let Some(thread_id) = self.open_thread_id.take() {
@@ -3046,10 +3061,14 @@ impl Window {
     }
 
     /// A tab that gets content is always seen: the calendar makes way for the
-    /// view it replaced, and on the board the reading pane opens.
+    /// view it replaced, the chats for the mail, and on the board the reading
+    /// pane opens.
     fn reveal_reader(self: &Rc<Self>) {
         if self.on_calendar() {
             self.leave_full_calendar();
+        }
+        if self.on_chats() {
+            self.show_board(false);
         }
         self.inner.set_show_content(true);
         self.board.show_reader(true);

@@ -5,7 +5,7 @@ use super::chat_pane::Pane;
 use super::chats::{kind_text, service_name};
 use super::{Window, label, str_of};
 use adw::prelude::*;
-use gtk::{gdk, gio, glib};
+use gtk::{gio, glib};
 use serde_json::{Value, json};
 use std::cell::{Cell, RefCell};
 use std::rc::{Rc, Weak};
@@ -61,9 +61,9 @@ fn shown_size(media: &Value) -> (i32, i32) {
     }
 }
 
-struct MediaView {
+pub struct MediaView {
     pane: Weak<Pane>,
-    place: glib::WeakRef<gtk::Box>,
+    place: gtk::Box,
     message: i64,
     index: usize,
     media: Value,
@@ -72,38 +72,98 @@ struct MediaView {
     covered: Cell<bool>,
     busy: Cell<bool>,
     failed: RefCell<String>,
+    /// Whether it could be fetched, and the account was paused, when drawn.
+    drawn: Cell<(bool, bool)>,
+}
+
+/// What an attachment is, wherever its file may be.
+fn without_file(media: &Value) -> Value {
+    let mut media = media.clone();
+    if let Some(media) = media.as_object_mut() {
+        media.remove("file");
+    }
+    media
+}
+
+/// What a lifted spoiler is kept by: another file may take an attachment's
+/// place.
+fn uncovering(message: i64, index: usize, media: &Value) -> (i64, usize, String) {
+    (message, index, media["id"].to_string())
 }
 
 /// One attachment of a message, in the place it keeps.
 pub fn media_view(pane: &Rc<Pane>, message: i64, index: usize, media: &Value) -> gtk::Box {
-    let place = gtk::Box::new(gtk::Orientation::Vertical, 0);
+    let known = pane.media.borrow().get(&(message, index)).cloned();
+    if let Some(known) = known.filter(|known| without_file(&known.media) == without_file(media)) {
+        if let Some(old) = known.place.parent().and_downcast::<gtk::Box>() {
+            old.remove(&known.place);
+        }
+        known.follow(&str_of(media, "file"));
+        return known.place.clone();
+    }
     let view = Rc::new(MediaView {
         pane: Rc::downgrade(pane),
-        place: place.downgrade(),
+        place: gtk::Box::new(gtk::Orientation::Vertical, 0),
         message,
         index,
         media: media.clone(),
         file: RefCell::new(str_of(media, "file")),
-        covered: Cell::new(media["spoiler"] == true),
+        covered: Cell::new(
+            media["spoiler"] == true
+                && !pane
+                    .uncovered
+                    .borrow()
+                    .contains(&uncovering(message, index, media)),
+        ),
         busy: Cell::new(false),
         failed: RefCell::default(),
+        drawn: Cell::default(),
     });
     view.draw();
-    // Kept for as long as its place is there.
-    let kept = RefCell::new(Some(view));
-    place.connect_destroy(move |_| drop(kept.take()));
+    let place = view.place.clone();
+    // Kept there for as long as the message is shown.
+    pane.media.borrow_mut().insert((message, index), view);
     place
 }
 
 impl MediaView {
+    pub fn is_in(&self, widget: &gtk::Box) -> bool {
+        self.place.is_ancestor(widget)
+    }
+
     fn can_fetch(&self) -> bool {
         self.pane.upgrade().is_some_and(|pane| pane.can_download())
     }
 
+    fn state(&self) -> (bool, bool) {
+        let paused = self.pane.upgrade().is_some_and(|pane| pane.is_paused());
+        (self.can_fetch(), paused)
+    }
+
+    /// Its message is drawn anew, with `file` as the core has it now.
+    fn follow(self: &Rc<Self>, file: &str) {
+        let known = self.file.borrow().clone();
+        let is_there = |key: &str| {
+            let w = self.pane.upgrade().and_then(|pane| pane.window());
+            let path = w.and_then(|w| w.core.profile.media_file(key));
+            path.is_some_and(|path| path.exists())
+        };
+        // Fetched just now, the message may not say so yet.
+        let moved = file != known && (!file.is_empty() || !is_there(&known));
+        if moved && !self.busy.get() {
+            self.file.replace(file.to_string());
+            self.draw();
+        } else if known.is_empty() && self.drawn.get() != self.state() {
+            self.draw();
+        }
+    }
+
     fn draw(self: &Rc<Self>) {
-        let (Some(place), Some(pane)) = (self.place.upgrade(), self.pane.upgrade()) else {
+        let Some(pane) = self.pane.upgrade() else {
             return;
         };
+        let place = &self.place;
+        self.drawn.set(self.state());
         while let Some(old) = place.first_child() {
             place.remove(&old);
         }
@@ -125,6 +185,10 @@ impl MediaView {
             button.connect_clicked(move |_| {
                 if let Some(this) = this.upgrade() {
                     this.covered.set(false);
+                    if let Some(pane) = this.pane.upgrade() {
+                        let shown = uncovering(this.message, this.index, &this.media);
+                        pane.uncovered.borrow_mut().insert(shown);
+                    }
                     this.draw();
                 }
             });
@@ -178,12 +242,18 @@ impl MediaView {
                 .build();
             button.set_child(Some(&shown));
             let shown = shown.downgrade();
-            glib::spawn_future_local(async move {
-                let read = gio::spawn_blocking(move || gdk::Texture::from_filename(path).ok());
-                let texture = read.await.ok().flatten();
-                if let Some(shown) = shown.upgrade() {
-                    shown.set_paintable(texture.as_ref());
-                }
+            // Twice as large as shown, for scaled displays: a photo in full
+            // takes tens of megabytes.
+            let size = 2 * width.max(height);
+            pane.when_seen(button.upcast_ref(), move || {
+                let (shown, path) = (shown.clone(), path.clone());
+                glib::spawn_future_local(async move {
+                    let read = gio::spawn_blocking(move || crate::details::thumbnail(&path, size));
+                    let texture = read.await.ok().flatten();
+                    if let Some(shown) = shown.upgrade() {
+                        shown.set_paintable(texture.as_ref());
+                    }
+                });
             });
             let key = self.file.borrow().clone();
             let named = name_of(&self.media, self.message, &key);
@@ -221,8 +291,12 @@ impl MediaView {
             }
         });
         if unasked && !self.busy.get() {
-            let this = self.clone();
-            pane.when_seen(button.upcast_ref(), move || this.fetch(false));
+            let this = Rc::downgrade(self);
+            pane.when_seen(button.upcast_ref(), move || {
+                if let Some(this) = this.upgrade() {
+                    this.fetch(false);
+                }
+            });
         }
         button
     }

@@ -654,6 +654,17 @@ impl Window {
         });
     }
 
+    /// The unread messages in a board's chats, if it shows a count.
+    pub fn board_chat_news(&self, board: &Value) -> u64 {
+        if board["showUnreadBadge"] != true {
+            return 0;
+        }
+        let columns = columns(board);
+        let chats = columns.iter().filter(|column| column.of_chats());
+        let sources: Vec<Source> = chats.map(ColumnSpec::source).collect();
+        Window::news_among(&self.chats_of(&sources))
+    }
+
     /// Read every account's folders, as stored, for the columns' names, the
     /// choice of columns and the boards' counts.
     pub async fn list_folders(self: &Rc<Self>) {

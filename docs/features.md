@@ -118,7 +118,7 @@ than the core, so other frontends can't use it as it is
 | Undo deleting an event | ✓ | ✓ | ✓ |
 | Import and export .ics files | ✓ | ✓ | ✓ |
 | Answer invitations | ✓ | ✓ | ✓ |
-| CalDAV accounts | ✓ | ◐ | ✓ |
+| CalDAV accounts | ✓ | ✓ | ✓ |
 | Google Calendar | ✓ | ✓ | ✓ |
 | Create, change and hide calendars | ✓ | ✓ | ✓ |
 | Event reminders | – | ✓ | ✓ |
@@ -146,7 +146,7 @@ than the core, so other frontends can't use it as it is
 | Address book | ✓ | ✓ | ✓ |
 | Contact card for a sender | ✓ | ✓ | ✓ |
 | Create, change and delete contacts | ✓ | ✓ | ✓ |
-| CardDAV accounts | ✓ | ◐ | ✓ |
+| CardDAV accounts | ✓ | ✓ | ✓ |
 | Google Contacts | ✓ | ✓ | ✓ |
 | Import and export .vcf files | ✓ | ✓ | ✓ |
 | Notes on contacts | ✓ | ✓ | ✓ |
@@ -254,4 +254,4 @@ belongs to a feature there, or under `infrastructure`.
 
 | | Desktop & Web | GNOME | Mobile |
 |---|:---:|:---:|:---:|
-| Features supported | 140 of 143 | 136 of 143 | 114 of 143 |
+| Features supported | 140 of 143 | 138 of 143 | 114 of 143 |

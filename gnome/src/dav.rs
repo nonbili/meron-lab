@@ -12,6 +12,9 @@ use std::rc::Rc;
 /// One of the two kinds: the core's names for it, and people's.
 pub struct Kind {
     pub method: &'static str,
+    discover: &'static str,
+    add: &'static str,
+    add_google: &'static str,
     pub google: &'static str,
     pub what: &'static str,
 }
@@ -19,6 +22,9 @@ pub struct Kind {
 // feature: calendar.google
 pub static CALENDARS: Kind = Kind {
     method: "caldav",
+    discover: "caldav.discoverServer",
+    add: "caldav.add",
+    add_google: "caldav.addGoogle",
     google: "google_calendar",
     what: "calendar",
 };
@@ -26,6 +32,9 @@ pub static CALENDARS: Kind = Kind {
 // feature: contacts.google
 pub static CONTACTS: Kind = Kind {
     method: "carddav",
+    discover: "carddav.discoverServer",
+    add: "carddav.add",
+    add_google: "carddav.addGoogle",
     google: "google_contacts",
     what: "contacts",
 };
@@ -141,8 +150,7 @@ impl Window {
                     return;
                 }
                 glib::spawn_future_local(async move {
-                    let method = format!("{}.discoverServer", kind.method);
-                    let found = w.core.call(&method, json!({ "email": email })).await;
+                    let found = w.core.call(kind.discover, json!({ "email": email })).await;
                     let url = found.map(|found| str_of(&found, "server_url"));
                     if let Ok(url) = url
                         && server.text().is_empty()
@@ -204,8 +212,7 @@ impl Window {
             let (w, then) = (w.clone(), then.clone());
             async move {
                 ready?;
-                let method = format!("{}.add", kind.method);
-                let added = w.core.call(&method, params).await?;
+                let added = w.core.call(kind.add, params).await?;
                 if kind.method == "carddav" {
                     // Calendars are read as one is added; contacts wait to be
                     // asked for. The account is there even if that fails.
@@ -258,8 +265,10 @@ impl Window {
                     }
                 }
             };
-            let method = format!("{}.addGoogle", kind.method);
-            match w.connect_google(kind.google, &method, &email, &id).await {
+            match w
+                .connect_google(kind.google, kind.add_google, &email, &id)
+                .await
+            {
                 Ok(Some(answer)) => {
                     then();
                     // Connected, but its first sync failed.

@@ -331,6 +331,28 @@ fn person_row(person: &Person, actions: &Actions) -> gtk::Box {
     row
 }
 
+/// A picture file no larger than `size` pixels each way. To be read off the
+/// main thread.
+pub fn thumbnail(path: &std::path::Path, size: i32) -> Option<gtk::gdk::Texture> {
+    if !path.exists() {
+        return None;
+    }
+    let pixbuf = gtk::gdk_pixbuf::Pixbuf::from_file_at_scale(path, size, size, true).ok()?;
+    let format = if pixbuf.has_alpha() {
+        gtk::gdk::MemoryFormat::R8g8b8a8
+    } else {
+        gtk::gdk::MemoryFormat::R8g8b8
+    };
+    let texture = gtk::gdk::MemoryTexture::new(
+        pixbuf.width(),
+        pixbuf.height(),
+        format,
+        &pixbuf.read_pixel_bytes(),
+        pixbuf.rowstride() as usize,
+    );
+    Some(texture.upcast())
+}
+
 /// A picture's thumbnail: opens it in its app, with the way back to its
 /// message beside it.
 fn picture(id: &str, file: &Value, actions: &Actions) -> gtk::Widget {
@@ -365,37 +387,14 @@ fn picture(id: &str, file: &Value, actions: &Actions) -> gtk::Widget {
         });
         let (stack, button) = (shown.downgrade(), open.downgrade());
         glib::spawn_future_local(async move {
-            let loaded = gio::spawn_blocking(move || {
-                if !path.exists() {
-                    return None;
-                }
-                // Twice the tile, for scaled displays. A pixbuf stays on
-                // the thread it was made on: its pixels come back.
-                let pixbuf =
-                    gtk::gdk_pixbuf::Pixbuf::from_file_at_scale(&path, 160, 160, true).ok()?;
-                Some((
-                    pixbuf.width(),
-                    pixbuf.height(),
-                    pixbuf.has_alpha(),
-                    pixbuf.rowstride() as usize,
-                    pixbuf.read_pixel_bytes(),
-                ))
-            })
-            .await
-            .ok()
-            .flatten();
+            // Twice the tile, for scaled displays.
+            let loaded = gio::spawn_blocking(move || thumbnail(&path, 160));
+            let loaded = loaded.await.ok().flatten();
             let (Some(stack), Some(button)) = (stack.upgrade(), button.upgrade()) else {
                 return;
             };
             let child: gtk::Widget = match loaded {
-                Some((width, height, alpha, stride, pixels)) => {
-                    let format = if alpha {
-                        gtk::gdk::MemoryFormat::R8g8b8a8
-                    } else {
-                        gtk::gdk::MemoryFormat::R8g8b8
-                    };
-                    let texture =
-                        gtk::gdk::MemoryTexture::new(width, height, format, &pixels, stride);
+                Some(texture) => {
                     button.set_sensitive(true);
                     gtk::Picture::builder()
                         .paintable(&texture)
