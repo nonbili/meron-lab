@@ -1,99 +1,100 @@
-# Meron Lab
+<h1 align="center">Meron GNOME</h1>
+<div align="center">
+  <p>Meron, at home on GNOME</p>
+  <img src="https://raw.githubusercontent.com/nonbili/meron/main/metadata/flatpak/jp.nonbili.meron.png" width="128" alt="Meron">
+</div>
 
-Experimental frontends for [Meron](https://github.com/nonbili/meron).
-Each experiment lives in its own directory and talks to the shared
-`meron-core` process. Feature coverage varies by frontend.
+Meron GNOME is a native GNOME version of [Meron](https://github.com/nonbili/meron),
+the email app with chat and kanban views. It is built with GTK 4 and libadwaita
+on the same engine as Meron's other apps.
 
-## GNOME
+## Screenshots
 
-[gnome/](gnome/) is a native Rust client using GTK 4, libadwaita, and WebKitGTK.
-Keep the two checkouts side by side, for example in `~/repo/meron` and
-`~/repo/meron-lab`. For a different layout, export `MERON_DIR` as the
-absolute path to the Meron checkout before building.
+| Chat view | Kanban board |
+| --- | --- |
+| ![Chat view](screenshots/chat-view.png) | ![Kanban board](screenshots/kanban-board.png) |
 
-From the lab root, run the following with Rust, `protoc` and the GTK,
-libadwaita, WebKitGTK 6.0 and D-Bus development packages installed. On Nix,
-enter `nix-shell gnome/shell.nix` first.
+| Compose | Calendar |
+| --- | --- |
+| ![Compose](screenshots/compose.png) | ![Calendar](screenshots/calendar.png) |
+
+| Contacts | Dark |
+| --- | --- |
+| ![Contacts](screenshots/contacts.png) | ![Dark](screenshots/dark.png) |
+
+## Install
+
+Download the AppImage or the tarball for x86_64 from
+[GitHub Releases](https://github.com/nonbili/meron-lab/releases).
+
+Both use your system's libraries: libadwaita 1.7 or newer, GTK 4 and
+WebKitGTK 6.0. Debian 13, Fedora 42, Ubuntu 25.04 and later have them.
+Ubuntu 24.04 is too old.
+
+| System | Packages |
+| --- | --- |
+| Debian, Ubuntu | `libadwaita-1-0` `libwebkitgtk-6.0-4` |
+| Fedora | `libadwaita` `webkitgtk6.0` |
+| Arch | `libadwaita` `webkitgtk-6.0` |
+
+**AppImage**: make it executable and run it.
 
 ```sh
-cargo build --locked --manifest-path "${MERON_DIR:-../meron}/meron-core/Cargo.toml"
-MERON_PROFILE=meron-lab cargo run --locked --manifest-path gnome/Cargo.toml
+chmod +x meron-gnome-linux-amd64.AppImage
+./meron-gnome-linux-amd64.AppImage
 ```
 
-The example uses a separate mail profile. Without `MERON_PROFILE`, debug
-builds use `meron-dev` and release builds use `meron`. Set `MERON_CORE_BIN`
-at launch to use a different core executable. The Meron checkout is still
-needed at build time for metadata, translations and shared constants.
-
-Release builds run the core installed with them: `meron-core` beside
-`meron-gnome`, or in the `libexec` folder next to its `bin`. To install a
-release build with its desktop entry and icon, under `~/.local` unless
-given another prefix:
+**Tarball**: unpack it into `~/.local` to have Meron GNOME among your apps.
 
 ```sh
-cargo build --release --locked --manifest-path "${MERON_DIR:-../meron}/meron-core/Cargo.toml"
-cargo build --release --locked --manifest-path gnome/Cargo.toml
-gnome/install.sh
+mkdir -p ~/.local
+tar -xzf meron-gnome-linux-amd64.tar.gz -C ~/.local --strip-components=1
 ```
 
-`gnome/package.sh` packs the same builds as a tarball and an AppImage in
-`gnome/dist/`, for x86_64. Neither holds libraries: they need libadwaita 1.7,
-GTK 4 and WebKitGTK 6.0 on the system, as Debian 13, Fedora 42, Ubuntu 25.04
-and later have. Unpack the tarball anywhere, or into `~/.local` with
-`tar -xzf meron-gnome-linux-amd64.tar.gz -C ~/.local --strip-components=1`.
+Neither updates itself: download the new version when there is one.
 
-An installed build uses the `meron` profile, the desktop app's own. Only one
-of the two can have it open at a time.
+## Using it with Meron
 
-## Demo
+If you have Meron from its AppImage or tarball, Meron GNOME opens the same
+accounts and mail. Only one of the two can run at a time, and the second offers
+to quit the first. To try Meron GNOME apart from your mail, give it a profile
+of its own:
 
-[demo/](demo/) runs the public demo of Meron's web version at
-https://demo.meron.im: a mail server with three made-up accounts and Meron,
-started afresh every day. See [its README](demo/README.md).
+```sh
+MERON_PROFILE=meron-gnome ./meron-gnome-linux-amd64.AppImage
+```
+
+## Features
+
+- Unified inbox, kanban boards and chat view
+- Tags, smart folders, and rules for arriving mail
+- IMAP/SMTP email, with sign-in for Google and Microsoft, and RSS/Atom feeds
+- Rich-text writing, drafts, and mail sent later
+- Calendars, tasks and contacts, with CalDAV, CardDAV and Google
+- Chats on Telegram, Signal and Matrix
+- End-to-end OpenPGP encryption
+- Sync of settings between devices
+- Optional access for AI assistants over MCP, allowed per account
+
+It has nearly everything Meron's desktop app has; see the
+[full comparison](docs/features.md). Not there yet: languages other than
+English, a tray icon, and updating from within the app.
+
+## Feedback
+
+Tell us what breaks or is missing in
+[an issue](https://github.com/nonbili/meron-lab/issues). The log, under
+Preferences, helps; look it over before sharing it.
 
 ## Development
 
-Local builds use the current Meron working tree. CI checks out the commit
-in [meron.rev](meron.rev) alongside the lab. After testing against a newer
-published Meron commit, update the pin from the lab root with
-`git -C "${MERON_DIR:-../meron}" rev-parse HEAD > meron.rev`.
+See [CONTRIBUTING.md](CONTRIBUTING.md) for building, testing and releasing.
+This repository also holds the [demo](demo/README.md) of Meron's web version
+at https://demo.meron.im.
 
-Run the GNOME checks from `gnome/`.
+## License
 
-```sh
-cargo fmt --check
-cargo test --locked
-cargo clippy --locked --all-targets -- -D warnings
-```
+Meron GNOME is licensed under the
+[GNU Affero General Public License v3.0](LICENSE).
 
-### Releasing
-
-The app shares its major and minor version with the Meron it is built with;
-the patch version is its own. `package.sh` refuses any other. To release:
-
-1. Set `meron.rev` to a released Meron, as told by
-   `git -C ../meron rev-parse 'vX.Y.Z^{commit}'`. The two apps share a mail
-   database, which a newer core would upgrade past what the released desktop
-   app knows, so CI refuses others.
-2. Set the version in `gnome/Cargo.toml`, and run `cargo check` for the lock file.
-3. Push a tag such as `gnome/v0.6.0`. CI builds it on Debian 13 and drafts a
-   prerelease, to be looked over and published by hand.
-
-To check staged Rust formatting and whitespace before committing, run
-`git config core.hooksPath .githooks` from the lab root.
-
-## Feature comparison
-
-[Features by frontend](docs/features.md) is a snapshot of Desktop & Web,
-GNOME and Mobile. It estimates coverage from command usage and explicit
-`// feature: <id>` comments. It does not test end-to-end behavior.
-
-Run `bun run features:generate` from this repository to refresh the snapshot.
-The generator reads GNOME here and the core, desktop and mobile code from
-`../meron` or `MERON_DIR`. It uses the working trees, including local edits.
-No commit hook or CI job requires an update.
-
-Edit [the catalog](docs/features.yml) to group new commands by feature.
-Uncategorized commands appear under “Not yet listed”. Use
-`bun run features:validate` to check the snapshot without rewriting it and
-`bun test scripts/features` to test the generator in isolation.
+Copyright © 2026 Nonbili Inc.

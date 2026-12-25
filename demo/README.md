@@ -46,7 +46,7 @@ Visitors who are in the demo at that moment are signed out.
 ### A newer Meron
 
 The demo builds the Meron commit in `../meron.rev`. Update that file (see the
-[lab README](../README.md#development)) and run `./reset.sh`.
+[contributing guide](../CONTRIBUTING.md#check)) and run `./reset.sh`.
 
 To try changes that aren't pushed yet, point `MERON_SOURCE` at a copy of your
 checkout holding only the files git knows of, as Docker sends the whole folder
