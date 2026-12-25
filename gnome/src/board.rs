@@ -765,6 +765,19 @@ impl Window {
     }
 
     /// Show the board chosen, as it is stored now.
+    /// The list to step through with the keys: the column a card is picked
+    /// in, else the first with any.
+    pub(super) fn board_list_in_use(&self) -> Option<(gtk::ListBox, Vec<Value>)> {
+        let columns = self.board.columns.borrow();
+        let filled =
+            |column: &&Rc<Column>| !column.minimized.get() && !column.threads.borrow().is_empty();
+        columns
+            .iter()
+            .find(|column| column.list.selected_row().is_some())
+            .or_else(|| columns.iter().find(filled))
+            .map(|column| (column.list.clone(), column.threads.borrow().clone()))
+    }
+
     pub(super) fn open_board(self: &Rc<Self>) {
         let Some(board) = self.shown_board() else {
             return;

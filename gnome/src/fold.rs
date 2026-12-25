@@ -905,6 +905,12 @@ impl Bodies {
             }
         });
         scroll.add_controller(keys);
+        let weak = Rc::downgrade(&this);
+        crate::hotkeys::pages(&overlay, move |pages| {
+            if let Some(this) = weak.upgrade() {
+                this.scroll_by(KeyScroll::Pages(pages), None);
+            }
+        });
         // Lives as long as the view, which holds it: the bodies and signals
         // above only point back to it.
         let held = RefCell::new(Some(this.clone()));

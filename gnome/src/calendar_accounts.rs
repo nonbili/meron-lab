@@ -203,6 +203,12 @@ impl Page {
             0,
             true,
         ));
+        group.add(&w.pref_switch(
+            "Week Numbers",
+            "",
+            crate::prefs::WEEK_NUMBERS,
+            w.prefs.week_numbers(),
+        ));
         let add = adw::SwitchRow::builder()
             .title("Add Invitations Automatically")
             .subtitle("Before you answer them. Nothing is sent to the organizer.")

@@ -551,6 +551,8 @@ impl ThreadSearch {
                 // A quote it opened has grown the page: the view grows with
                 // it now, rather than once told (see reader's fit_page_height),
                 // so the match is there to scroll to.
+                let zoom = web.zoom_level();
+                let (top, bottom, height) = (top * zoom, bottom * zoom, height * zoom);
                 web.set_size_request(-1, (height.ceil() as i32).clamp(40, 20_000));
                 let laid_out = web.downgrade();
                 crate::fold::after_layout(&web, move || {
@@ -712,6 +714,7 @@ pub fn search_field(search: &Rc<ThreadSearch>) -> gtk::Box {
         stepping_on.set_sensitive(of > 0);
     });
 
+    open.set_widget_name(crate::hotkeys::FIND);
     let (unfolding, folding, typing) = (open.clone(), field.clone(), entry.clone());
     open.connect_clicked(move |_| {
         unfolding.set_visible(false);

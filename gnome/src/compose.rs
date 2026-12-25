@@ -34,6 +34,9 @@ pub struct Draft {
     pub answers: bool,
     pub attachments: Vec<Attached>,
     pub secrecy: Secrecy,
+    /// The message it answers, quoted: goes below what is written, and is
+    /// part of the text from then on.
+    pub quote: String,
     /// What a reopened draft carries that the composer has no field for, as
     /// the core takes it.
     pub extra: Value,
@@ -408,12 +411,54 @@ fn may_quote(message: &Value) -> bool {
         || crypto["trust"].as_str() != Some("unconfirmed")
 }
 
-fn forwarded_body(message: &Value) -> String {
-    let date = Local
+fn sent_at(message: &Value) -> String {
+    Local
         .timestamp_opt(message["date"].as_i64().unwrap_or(0), 0)
         .single()
         .map(|when| when.format("%A, %-d %B %Y at %H:%M").to_string())
-        .unwrap_or_default();
+        .unwrap_or_default()
+}
+
+/// The message a reply to the conversation answers, quoted as Meron does.
+/// Empty for encrypted mail, whose text never leaves here by itself, and for
+/// one without a text.
+pub fn reply_quote(messages: &[Value]) -> String {
+    let Some(message) =
+        reply_target(messages).filter(|message| message["crypto"]["encrypted"] != true)
+    else {
+        return String::new();
+    };
+    let body = text(message, "body");
+    if body.trim().is_empty() {
+        return String::new();
+    }
+    let quoted: Vec<String> = body
+        .trim_end()
+        .lines()
+        .map(|line| match line {
+            "" => ">".to_string(),
+            line => format!("> {line}"),
+        })
+        .collect();
+    format!(
+        "On {}, {} wrote:\n{}",
+        sent_at(message),
+        sender(message),
+        quoted.join("\n")
+    )
+}
+
+/// What is written, with `quote` below it.
+pub fn with_quote(written: &str, quote: &str) -> String {
+    if quote.is_empty() {
+        written.to_string()
+    } else {
+        format!("{}\n\n{quote}", written.trim_end())
+    }
+}
+
+fn forwarded_body(message: &Value) -> String {
+    let date = sent_at(message);
     let subject = match text(message, "subject") {
         subject if subject.trim().is_empty() => "(no subject)".to_string(),
         subject => subject,
@@ -634,9 +679,9 @@ impl Window {
         let signed = Rc::new(RefCell::new(
             (!opening.signed).then(|| self.signature_of(&senders[chosen].account)),
         ));
-        body.buffer().set_text(&signature::sign(
-            &draft.body,
-            signed.borrow().as_deref().unwrap_or_default(),
+        body.buffer().set_text(&with_quote(
+            &signature::sign(&draft.body, signed.borrow().as_deref().unwrap_or_default()),
+            &draft.quote,
         ));
         // The cursor goes above a forwarded message, not below it.
         body.buffer().place_cursor(&body.buffer().start_iter());
@@ -692,7 +737,7 @@ impl Window {
             let (copies, files, signed) = (copies.clone(), attachments.clone(), signed.clone());
             let lock = lock.clone();
             let senders = senders.clone();
-            let answers = draft.answers;
+            let (answers, quote) = (draft.answers, draft.quote.clone());
             let (in_reply_to, references, extra) = (
                 draft.in_reply_to.clone(),
                 draft.references.clone(),
@@ -722,9 +767,12 @@ impl Window {
                     answers,
                     attachments: files.files(),
                     secrecy: lock.secrecy(),
+                    quote: String::new(),
                     extra: extra.clone(),
                 };
+                // The quote alone is nothing written either.
                 let text = draft.body.trim();
+                let text = text.strip_suffix(quote.trim()).unwrap_or(text).trim();
                 let addressed = [&draft.to, &draft.cc, &draft.bcc, &draft.subject]
                     .iter()
                     .any(|field| !field.trim().is_empty());
@@ -1164,6 +1212,28 @@ mod tests {
             split_addresses("a@a.test\nb@a.test\tc@a.test\r\n"),
             ["a@a.test", "b@a.test", "c@a.test"]
         );
+    }
+
+    #[test]
+    fn a_reply_quotes_what_it_answers() {
+        let mut message = json!({
+            "from_name": "Ann Example",
+            "from_addr": "ann@example.org",
+            "date": 1_700_000_000,
+            "body": "Hello\n\nSee you\n",
+        });
+        let quote = reply_quote(std::slice::from_ref(&message));
+        let (said, lines) = quote.split_once('\n').unwrap();
+        assert!(
+            said.starts_with("On ") && said.ends_with(", Ann Example <ann@example.org> wrote:")
+        );
+        assert_eq!(lines, "> Hello\n>\n> See you");
+        assert_eq!(with_quote("Yes\n", &quote), format!("Yes\n\n{quote}"));
+        assert_eq!(with_quote("Yes\n", ""), "Yes\n");
+        // What came encrypted isn't quoted.
+        message["crypto"] = json!({ "encrypted": true });
+        assert_eq!(reply_quote(&[message]), "");
+        assert_eq!(reply_quote(&[json!({ "body": " " })]), "");
     }
 
     #[test]

@@ -116,6 +116,9 @@ impl Window {
             .find(|known| str_of(known, "id") == account)
             .map(|known| super::compose::answering_alias(known, messages))
             .unwrap_or_default();
+        if draft.answers && self.prefs.quotes() {
+            draft.quote = super::compose::reply_quote(messages);
+        }
         self.compose(draft);
     }
 

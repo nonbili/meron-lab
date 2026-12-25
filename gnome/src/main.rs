@@ -38,6 +38,7 @@ mod folder_actions;
 mod folders;
 mod forms;
 mod here;
+mod hotkeys;
 mod invites;
 mod keyring;
 mod keys;
@@ -53,11 +54,13 @@ mod outbox;
 mod palette;
 mod panels;
 mod pictures;
+mod prefs;
 mod readable;
 mod reader;
 mod recipients;
 mod reconnect;
 mod reminders;
+mod remote;
 mod repeat;
 mod rules;
 mod seals;
@@ -217,6 +220,9 @@ struct Window {
     key_watches: keys::Watches,
     syncing: sync::Syncing,
     here: here::Here,
+    prefs: prefs::Prefs,
+    /// The messages whose remote content is shown, until the app is closed.
+    revealed: RefCell<std::collections::HashSet<String>>,
     assistants: mcp::Assistants,
     meronpan: meronpan::Meronpan,
     translations: translation::Translations,
@@ -716,6 +722,7 @@ impl Window {
 
         // Before the window is there, so it never shows in the other colors.
         let here = here::Here::load(core.profile.here());
+        let prefs = prefs::Prefs::default();
         adw::StyleManager::default().set_color_scheme(here::color_scheme(&here.get(here::COLORS)));
         let state_path = core.profile.window_state.clone();
         let state = WindowState::load(&state_path);
@@ -778,6 +785,8 @@ impl Window {
             toasts,
             beside: Default::default(),
             outbox,
+            prefs,
+            revealed: RefCell::default(),
             search_everywhere: gtk::ToggleButton::with_label("All Folders"),
             accounts: RefCell::default(),
             threads: RefCell::default(),
@@ -1125,22 +1134,6 @@ impl Window {
         this.views
             .connect_visible_child_name_notify(move |_| w.sync_rail());
 
-        // Ctrl+F jumps to search, as in a browser mail client.
-        let search_key = gtk::ShortcutController::new();
-        let w = this.clone();
-        search_key.add_shortcut(gtk::Shortcut::new(
-            gtk::ShortcutTrigger::parse_string("<Control>f"),
-            Some(gtk::CallbackAction::new(move |_, _| {
-                if w.on_board() {
-                    w.board.search.grab_focus();
-                } else {
-                    w.search.grab_focus();
-                }
-                glib::Propagation::Stop
-            })),
-        ));
-        window.add_controller(search_key);
-
         // Esc closes the conversation on the board, as in Meron: a kept one
         // in front, else the one in the preview tab, even behind a draft;
         // never a draft, nor one with a reply still to send. The pane goes
@@ -1234,6 +1227,7 @@ impl Window {
             self.app_signature
                 .replace(str_of(&prefs["prefs"], "signature"));
         }
+        self.read_prefs().await;
         self.read_pictures_pref().await;
         self.read_lock_pref().await;
         self.read_boards().await;
@@ -1360,8 +1354,11 @@ impl Window {
         self.mailboxes.remove_all();
         let inbox_icon = gtk::Image::from_icon_name("mail-unread-symbolic");
         inbox_icon.set_pixel_size(20);
-        self.mailboxes
-            .append(&mailbox_row(&inbox_icon, "Unified inbox", unread_in(None)));
+        // What Preferences leaves out of the strip keeps its place, unseen, so
+        // a row's index says what it opens either way.
+        let unified = mailbox_row(&inbox_icon, "Unified inbox", unread_in(None));
+        unified.set_visible(self.prefs.unified());
+        self.mailboxes.append(&unified);
         for board in self.board.boards.borrow().iter() {
             let icon: gtk::Widget = match self.board_picture(board) {
                 Some(picture) => {
@@ -1382,12 +1379,15 @@ impl Window {
         }
         for account in self.accounts.borrow().iter() {
             let name = str_of(account, "display_name");
-            let avatar = self.account_avatar(account, 36);
-            self.mailboxes.append(&mailbox_row(
-                &avatar,
-                &name,
-                unread_in(Some(&str_of(account, "id"))),
-            ));
+            let (avatar, id) = (self.account_avatar(account, 36), str_of(account, "id"));
+            let unread = if self.prefs.badges() {
+                unread_in(Some(&id))
+            } else {
+                0
+            };
+            let row = mailbox_row(&avatar, &name, unread);
+            row.set_visible(!self.prefs.hides(&id));
+            self.mailboxes.append(&row);
         }
         self.select_shown_mailbox();
         if let Some(row) = focused.and_then(|index| self.mailboxes.row_at_index(index)) {
@@ -2040,9 +2040,15 @@ impl Window {
         text.set_valign(gtk::Align::Center);
         text.append(&top);
         text.append(&subject_line);
+        let preview = str_of(thread, "preview");
+        if self.prefs.preview_line() && line != "preview" && !preview.is_empty() {
+            text.append(&label(&preview, &["caption", "dim-label"]));
+        }
 
         let row_box = gtk::Box::new(gtk::Orientation::Horizontal, 12);
-        row_box.append(&avatar);
+        if self.prefs.avatars() {
+            row_box.append(&avatar);
+        }
         row_box.append(&text);
         let row = gtk::ListBoxRow::builder().child(&row_box).build();
         // A middle click opens the thread in a tab of its own, as in a browser.
@@ -2319,9 +2325,6 @@ impl Window {
             w.compose(compose::Draft::default());
         });
         self.window.add_action(&compose);
-        if let Some(app) = self.window.application() {
-            app.set_accels_for_action("win.compose", &["<Control>n"]);
-        }
 
         // The reading pane's tabs from the keyboard: Ctrl+W closes the one
         // shown, Ctrl+Tab and Ctrl+Shift+Tab go round them.
@@ -2340,7 +2343,6 @@ impl Window {
             self.window.add_action(&switch);
         }
         if let Some(app) = self.window.application() {
-            app.set_accels_for_action("win.close-tab", &["<Control>w"]);
             app.set_accels_for_action("win.next-tab", &["<Control>Tab", "<Control>Page_Down"]);
             app.set_accels_for_action(
                 "win.previous-tab",
@@ -2381,19 +2383,12 @@ impl Window {
         let preferences = gio::SimpleAction::new("preferences", None);
         preferences.connect_activate(move |_, _| w.preferences_on(""));
         self.window.add_action(&preferences);
-        if let Some(app) = self.window.application() {
-            app.set_accels_for_action("win.preferences", &["<Control>comma"]);
-        }
 
         self.action("quit", |w| w.quit());
         self.action("whats-new", |w| w.whats_new());
         self.action("shortcuts", |w| w.show_shortcuts());
         self.action("palette", |w| w.open_palette());
-        if let Some(app) = self.window.application() {
-            app.set_accels_for_action("win.quit", &["<Control>q"]);
-            app.set_accels_for_action("win.palette", &["<Control>k"]);
-            app.set_accels_for_action("win.shortcuts", &["<Control>question"]);
-        }
+        self.wire_hotkeys();
 
         let w = self.clone();
         let about = gio::SimpleAction::new("about", None);

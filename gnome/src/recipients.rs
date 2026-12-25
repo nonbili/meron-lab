@@ -174,7 +174,12 @@ impl Window {
                     popover.popdown();
                     return;
                 }
-                let params = json!({ "account": account(), "query": query, "limit": SHOWN });
+                let params = json!({
+                    "account": account(),
+                    "query": query,
+                    "limit": SHOWN,
+                    "from": w.prefs.suggests_from(),
+                });
                 let people = match w.core.call("mail.suggestContacts", params).await {
                     Ok(result) => result["contacts"].as_array().cloned().unwrap_or_default(),
                     Err(_) => Vec::new(),

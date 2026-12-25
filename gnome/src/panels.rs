@@ -663,7 +663,18 @@ impl Window {
                 if day == today {
                     number.add_css_class("today");
                 }
-                cell.append(&number);
+                if index % 7 == 0 && self.prefs.week_numbers() {
+                    number.set_hexpand(true);
+                    let line = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+                    line.append(&number);
+                    line.append(&label(
+                        &format!("W{}", day.iso_week().week()),
+                        &["caption", "dim-label"],
+                    ));
+                    cell.append(&line);
+                } else {
+                    cell.append(&number);
+                }
                 let on: Vec<&Value> = items.iter().filter(|item| on_day(item, day)).collect();
                 for item in on.iter().take(CELL_EVENTS) {
                     let time = if item["all_day"].as_bool().unwrap_or(false) {

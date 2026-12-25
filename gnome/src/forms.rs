@@ -138,6 +138,22 @@ fn follow_focus(composing: &Composing, form: &gtk::Widget) {
 /// Makes Ctrl+Enter anywhere in `form` press `button`, as a click would: the
 /// one place every form in this app finishes from the keyboard.
 pub fn submit_on_shortcut(form: &impl IsA<gtk::Widget>, button: &impl IsA<gtk::Button>) {
+    submit_on_enter(form, button, || false);
+}
+
+/// Whether `key` is Enter alone.
+fn is_enter(key: gdk::Key, modifiers: gdk::ModifierType) -> bool {
+    is_shortcut(key, modifiers | gdk::ModifierType::CONTROL_MASK)
+        && !modifiers.contains(gdk::ModifierType::CONTROL_MASK)
+}
+
+/// The same, and with Enter alone too in the form's text while `enter` says
+/// so: the quick reply's, as Meron's "Send message with" has it.
+pub fn submit_on_enter(
+    form: &impl IsA<gtk::Widget>,
+    button: &impl IsA<gtk::Button>,
+    enter: impl Fn() -> bool + 'static,
+) {
     let form = form.upcast_ref::<gtk::Widget>();
     let composing = Composing::default();
     follow_all(&composing, form);
@@ -154,9 +170,20 @@ pub fn submit_on_shortcut(form: &impl IsA<gtk::Widget>, button: &impl IsA<gtk::B
         let Some(button) = button.upgrade() else {
             return glib::Propagation::Proceed;
         };
-        if !is_shortcut(key, modifiers) {
+        // On a button, Enter alone presses that button.
+        let alone = is_enter(key, modifiers)
+            && focus
+                .as_ref()
+                .is_some_and(|focus| focus.is::<gtk::TextView>())
+            && enter();
+        if !alone && !is_shortcut(key, modifiers) {
             return glib::Propagation::Proceed;
         }
+        let modifiers = if alone {
+            gdk::ModifierType::CONTROL_MASK
+        } else {
+            modifiers
+        };
         let composing = focus.is_some_and(|focus| is_composing(&composing, &focus));
         match outcome(key, modifiers, composing, button.is_sensitive()) {
             Outcome::Submit => {
@@ -255,6 +282,23 @@ mod tests {
         std::fs::read_to_string(&path).unwrap_or_else(|err| panic!("{path}: {err}"))
     }
 
+    fn handled(source: &str) -> bool {
+        source.contains("forms::submit_on_shortcut(") || source.contains("forms::submit_on_enter(")
+    }
+
+    #[test]
+    fn enter_alone_is_enter_with_nothing_held() {
+        let none = gdk::ModifierType::empty();
+        assert!(is_enter(gdk::Key::Return, none) && is_enter(gdk::Key::KP_Enter, none));
+        for held in [
+            gdk::ModifierType::SHIFT_MASK,
+            gdk::ModifierType::CONTROL_MASK,
+        ] {
+            assert!(!is_enter(gdk::Key::Return, held));
+        }
+        assert!(!is_enter(gdk::Key::a, none));
+    }
+
     #[test]
     fn every_form_in_merons_spec_goes_through_the_shared_handling() {
         let spec = spec();
@@ -273,7 +317,7 @@ mod tests {
                 .find(|(form, _)| *form == name)
                 .unwrap_or_else(|| panic!("{name}: say where it is, or that it isn't here"));
             assert!(
-                source(file).contains("forms::submit_on_shortcut("),
+                handled(&source(file)),
                 "{name} ({file}) finishes on Ctrl+Enter through forms::submit_on_shortcut"
             );
         }
@@ -295,7 +339,7 @@ mod tests {
             let text = source(&file);
             let own = OWN_FORMS.contains(&file.as_str());
             assert!(
-                !own || text.contains("forms::submit_on_shortcut("),
+                !own || handled(&text),
                 "{file} finishes on Ctrl+Enter through forms::submit_on_shortcut"
             );
             let several_lines =

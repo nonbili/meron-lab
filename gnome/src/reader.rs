@@ -10,6 +10,7 @@ use crate::compose::{Draft, Opening};
 use crate::core::Core;
 use crate::drafts::{Keeper, Writing, Written};
 use crate::fold::{self, Bodies, FoldBox};
+use crate::hotkeys;
 use crate::thread_search::{self, ThreadSearch};
 use adw::prelude::*;
 use base64::Engine;
@@ -154,8 +155,12 @@ impl Window {
                 .conversation(&ids, &thread_id, &subject, &messages, starred, place);
             self.show(&thread_id, &view, &subject, "mail-read-symbolic", target);
 
-            // Opening a conversation reads it, as in Gmail.
-            if thread["unread_count"].as_u64().unwrap_or(0) > 0 {
+            // Opening a conversation reads it, as in Gmail: at once, or once
+            // it was looked at for as long as Preferences says.
+            if thread["unread_count"].as_u64().unwrap_or(0) > 0
+                && let Some(seconds) = self.prefs.read_after()
+                && looked_at(view, seconds).await
+            {
                 let params = with(ids.params(), json!({ "seen": true }));
                 if let Err(err) = self.core.call("messages.markRead", params).await {
                     self.toasts.add_toast(adw::Toast::new(&err));
@@ -189,6 +194,9 @@ impl Window {
         place: Place,
     ) -> gtk::Box {
         let mut reply = Draft::reply(&ids.account, messages, subject);
+        if self.prefs.quotes() {
+            reply.quote = crate::compose::reply_quote(messages);
+        }
         let mut forward = Draft::forward(&ids.account, messages, subject);
         let from = self
             .accounts
@@ -379,6 +387,7 @@ impl Window {
             .icon_name("sidebar-show-right-symbolic")
             .tooltip_text(format!("Conversation Details — {subject}"))
             .build();
+        details.set_widget_name(hotkeys::DETAILS);
         details.add_css_class("flat");
         details.add_css_class("circular");
         more.prepend(&details);
@@ -588,6 +597,7 @@ impl Window {
         actions.add_css_class(crate::palette::OFFERED);
         if place.archivable {
             let archive = round_button("folder-symbolic", "Archive");
+            archive.set_widget_name(hotkeys::ARCHIVE);
             let (w, params) = (self.clone(), ids.params());
             archive.connect_clicked(move |button| {
                 w.clone()
@@ -603,6 +613,7 @@ impl Window {
                 "Delete"
             },
         );
+        delete.set_widget_name(hotkeys::DELETE);
         let (w, params) = (self.clone(), ids.params());
         delete.connect_clicked(move |button| {
             // The window it is in, which may be one of its own.
@@ -695,6 +706,7 @@ impl Window {
             .tooltip_text(if starred { "Unstar" } else { "Star" })
             .active(starred)
             .build();
+        star.set_widget_name(hotkeys::STAR);
         star.add_css_class("flat");
         star.add_css_class("circular");
         if starred {
@@ -756,12 +768,27 @@ impl Window {
             button
         };
         let reply_button = item("mail-reply-sender-symbolic", "Reply");
+        reply_button.set_widget_name(hotkeys::REPLY);
         let (w, draft) = (self.clone(), reply.clone());
         let menu = more.clone();
         reply_button.connect_clicked(move |_| {
             menu.popdown();
             w.compose(draft.clone());
         });
+        let extras = crate::compose::reply_all_extras(messages);
+        if !extras.is_empty() {
+            let all_button = item("mail-reply-all-symbolic", "Reply All");
+            all_button.set_widget_name(hotkeys::REPLY_ALL);
+            let draft = Draft {
+                cc: crate::compose::cc_with(&reply.cc, &extras),
+                ..reply.clone()
+            };
+            let (w, menu) = (self.clone(), more.clone());
+            all_button.connect_clicked(move |_| {
+                menu.popdown();
+                w.compose(draft.clone());
+            });
+        }
         let forward_button = item("mail-forward-symbolic", "Forward");
         let (w, draft) = (self.clone(), forward.clone());
         let menu = more.clone();
@@ -780,6 +807,7 @@ impl Window {
                         .build(),
                 )
                 .build();
+            toggle.set_widget_name(hotkeys::FORMATTING);
             toggle.add_css_class("flat");
             // As the account's conversations open.
             toggle.set_active(self.shows_formatting(&ids.account));
@@ -800,6 +828,7 @@ impl Window {
             .expect("popover set")
             .connect_show(move |_| shown.set_visible(w.in_current_tab(&owner)));
         let unread = item("mail-unread-symbolic", "Mark as Unread");
+        unread.set_widget_name(hotkeys::UNREAD);
         let w = self.clone();
         let unread_ids = ids.clone();
         let menu = more.clone();
@@ -889,6 +918,11 @@ impl Window {
             .build();
         // A text view has no placeholder of its own. This one sits where the
         // first line, and the cursor, are.
+        // It names whom the reply goes to: not always who began.
+        let other = crate::compose::split_addresses(&reply.to)
+            .first()
+            .map(|entry| crate::compose::address_name(entry))
+            .unwrap_or_else(|| other.to_string());
         let hint = label(&format!("Reply to {other}"), &["dim-label"]);
         hint.set_margin_start(4);
         hint.set_margin_top(9);
@@ -911,8 +945,14 @@ impl Window {
         attach.connect_clicked(move |_| picking.pick(&w.window, &w.toasts));
         attachments.accept_images(&text, self.core.profile.draft_files(""), &self.toasts);
         let full = round_button("view-fullscreen-symbolic", "Open Full Editor");
+        full.set_widget_name(hotkeys::FULL_EDITOR);
+        text.set_widget_name(hotkeys::QUICK_REPLY);
         let send = gtk::Button::from_icon_name("document-send-symbolic");
-        send.set_tooltip_text(Some("Send (Ctrl+Enter)"));
+        send.set_tooltip_text(Some(if self.prefs.enter_sends() {
+            "Send (Enter)"
+        } else {
+            "Send (Ctrl+Enter)"
+        }));
         send.add_css_class("circular");
         send.add_css_class("suggested-action");
         send.set_sensitive(false);
@@ -1001,8 +1041,12 @@ impl Window {
                     body: if blank {
                         String::new()
                     } else {
-                        crate::signature::sign_reply(&text, &signature)
+                        crate::compose::with_quote(
+                            &crate::signature::sign_reply(&text, &signature),
+                            &reply.quote,
+                        )
                     },
+                    quote: String::new(),
                     attachments: files,
                     cc: crate::compose::cc_with(&reply.cc, &added.borrow()),
                     secrecy: if blank {
@@ -1095,7 +1139,7 @@ impl Window {
         // the reply goes out.
         let addressing = recipients.clone();
         let sending_lock = lock.clone();
-        let reply_secrecy = reply.secrecy.clone();
+        let (reply_secrecy, quoted) = (reply.secrecy.clone(), reply.quote.clone());
         let busy = Rc::new(Cell::new(false));
         let do_send = move || {
             let body = sending
@@ -1130,6 +1174,7 @@ impl Window {
             let mut draft = written().draft;
             let addressing = addressing.clone();
             let (lock, usual) = (sending_lock.clone(), reply_secrecy.clone());
+            let quote = quoted.clone();
             let (w, sending, button, writing, to_full, attaching, files, busy, sent) = (
                 w.clone(),
                 sending.clone(),
@@ -1206,11 +1251,18 @@ impl Window {
                             .map(|file| json!({ "filename": file.name, "size": file.size, "sent": true }))
                             .collect();
                         let now = Local::now().timestamp();
+                        // Folded in the conversation, as in the others.
+                        let quote_start = draft
+                            .body
+                            .strip_suffix(&quote)
+                            .filter(|_| !quote.is_empty())
+                            .map(|own| own.encode_utf16().count());
                         sent(json!({
                             "id": fold::stand_in(&draft.body, now),
                             "outgoing": true,
                             "to": draft.to,
                             "body": draft.body,
+                            "body_quote_start": quote_start,
                             "attachments": attachments,
                             "date": now,
                             "crypto": draft.secrecy.on.then(|| json!({
@@ -1237,7 +1289,10 @@ impl Window {
         };
         let on_click = do_send.clone();
         send.connect_clicked(move |_| on_click());
-        crate::forms::submit_on_shortcut(&card, &send);
+        let w = Rc::downgrade(self);
+        crate::forms::submit_on_enter(&card, &send, move || {
+            w.upgrade().is_some_and(|w| w.prefs.enter_sends())
+        });
 
         // As in Meron: the text has the box's whole width, and the buttons a
         // line of their own below it, with whom the reply goes to against
@@ -1262,6 +1317,31 @@ impl Window {
         attachments.accept_drops(&card, &self.toasts);
         card
     }
+}
+
+/// Wait until `view` was on screen, in a window in use, for `seconds` in a
+/// row. False when it goes away before.
+async fn looked_at(view: gtk::Box, seconds: u32) -> bool {
+    let shown = view.downgrade();
+    // Only what shows it keeps it from here.
+    drop(view);
+    let mut left = seconds;
+    while left > 0 {
+        glib::timeout_future_seconds(1).await;
+        let Some(view) = shown.upgrade().filter(|view| view.root().is_some()) else {
+            return false;
+        };
+        let in_use = view
+            .root()
+            .and_downcast::<gtk::Window>()
+            .is_some_and(|window| window.is_active());
+        left = if view.is_mapped() && in_use {
+            left - 1
+        } else {
+            seconds
+        };
+    }
+    true
 }
 
 /// Take in messages read again, where they are shown. Whether any changed.
@@ -1500,9 +1580,24 @@ impl Window {
         let date = message["date"].as_i64().unwrap_or(0);
         fold::adopt_sent_copy(&id, outgoing, &str_of(message, "body"), date);
         let (fold, body) = FoldBox::new(&id, bodies);
+        let mut remote = None;
         if formatted {
-            let web = self.mail_html_view(&html, &fold);
+            let shown = if self.shows_remote(message) {
+                crate::remote::allowed(&html)
+            } else {
+                html.clone()
+            };
+            let web = self.mail_html_view(&shown, &fold);
             search.add_page(&web, &id, &fold);
+            if crate::remote::is_blocked(&shown) {
+                let page = web.downgrade();
+                let html = crate::remote::allowed(&html);
+                remote = Some(self.remote_button(message, move || {
+                    if let Some(page) = page.upgrade() {
+                        page.load_html(&html, Some(MAIL_BASE));
+                    }
+                }));
+            }
         } else {
             plain_body(message, &fold, Some(search));
         }
@@ -1515,6 +1610,17 @@ impl Window {
             && let Some(head) = card.first_child().and_downcast::<gtk::Box>()
         {
             head.insert_child_after(&seal, head.first_child().as_ref());
+        }
+        if let Some(remote) = remote
+            && let Some(head) = card.first_child().and_downcast::<gtk::Box>()
+        {
+            // Beside the message's menu, until it is used.
+            let menu = head.last_child().and_then(|menu| menu.prev_sibling());
+            head.insert_child_after(&remote, menu.as_ref());
+        }
+        let code = str_of(message, "verification_code");
+        if !code.is_empty() {
+            card.insert_child_after(&self.code_button(&code), card.first_child().as_ref());
         }
         if message["invite"].is_object() {
             card.insert_child_after(&self.invite_card(message), card.first_child().as_ref());
@@ -1553,6 +1659,29 @@ impl Window {
         }
         row.append(&card);
         row
+    }
+
+    /// The one-time code the core found in a sign-in mail: a click copies it.
+    fn code_button(self: &Rc<Self>, code: &str) -> gtk::Button {
+        let digits = label(code, &["heading", "monospace"]);
+        digits.set_ellipsize(gtk::pango::EllipsizeMode::None);
+        let line = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+        line.append(&gtk::Image::from_icon_name("dialog-password-symbolic"));
+        line.append(&digits);
+        line.append(&gtk::Image::from_icon_name("edit-copy-symbolic"));
+        let button = gtk::Button::builder()
+            .child(&line)
+            .tooltip_text("Copy Code")
+            .halign(gtk::Align::Start)
+            .build();
+        let (w, code) = (Rc::downgrade(self), code.to_string());
+        button.connect_clicked(move |button| {
+            button.clipboard().set_text(&code);
+            if let Some(w) = w.upgrade() {
+                w.say("Code copied");
+            }
+        });
+        button
     }
 
     /// A message's files, each opened with a click, or saved. Images its formatting
@@ -1640,6 +1769,19 @@ impl Window {
         }
         web.set_hexpand(true);
         web.set_size_request(-1, 120);
+        web.set_zoom_level(self.prefs.message_scale());
+        if self.prefs.dark_bodies()
+            && adw::StyleManager::default().is_dark()
+            && let Some(content) = web.user_content_manager()
+        {
+            content.add_style_sheet(&webkit::UserStyleSheet::new(
+                DARK_BODY_CSS,
+                webkit::UserContentInjectedFrames::TopFrame,
+                webkit::UserStyleLevel::User,
+                &[],
+                &[],
+            ));
+        }
         // A click (on a link, or the quote's toggle) leaves keyboard focus
         // where it is: focused, the view would scroll the conversation to the
         // top of a message taller than it.
@@ -1838,7 +1980,12 @@ fn is_draft(message: &Value) -> bool {
 }
 
 pub(crate) fn body_label(text: &str) -> gtk::Label {
+    let size = gtk::pango::AttrList::new();
+    size.insert(gtk::pango::AttrFloat::new_scale(
+        crate::prefs::message_scale(),
+    ));
     gtk::Label::builder()
+        .attributes(&size)
         .label(text)
         .xalign(0.0)
         .wrap(true)
@@ -2088,6 +2235,7 @@ fn fit_page_height(web: &webkit::WebView) {
         None::<&gio::Cancellable>,
         move |height| {
             let height = height.map(|value| value.to_int32()).unwrap_or(480);
+            let height = (f64::from(height) * sized.zoom_level()).ceil() as i32;
             sized.set_size_request(-1, height.clamp(40, 20_000));
         },
     );
@@ -2137,13 +2285,20 @@ fn fold_quote_in_page(content: &webkit::UserContentManager, web: &webkit::WebVie
         }
         fit_page_height(&page);
     });
-    let weak = fold.downgrade();
+    let (weak, page) = (fold.downgrade(), web.downgrade());
     content.connect_script_message_received(Some("meronFocus"), move |_, value| {
         if let Some(fold) = weak.upgrade() {
-            fold.focused_at(value.to_double());
+            let zoom = page.upgrade().map_or(1.0, |page| page.zoom_level());
+            fold.focused_at(value.to_double() * zoom);
         }
     });
 }
+
+/// Light mail turned dark, its pictures turned back to their own colors.
+const DARK_BODY_CSS: &str = "
+html { background: #fff; filter: invert(0.88) hue-rotate(180deg); }
+img, video, picture, svg { filter: invert(1) hue-rotate(180deg); }
+";
 
 const QUOTE_FOLD_CSS: &str = "
 .meron-quote-folded [data-meron-quote] { display: none !important; }

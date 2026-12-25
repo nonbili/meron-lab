@@ -54,6 +54,7 @@ impl Window {
             .icon_name("preferences-system-symbolic")
             .build();
         page.add(&self.here_group());
+        page.add(&self.hotkeys_group());
         let (w, weak) = (self.clone(), page.downgrade());
         glib::spawn_future_local(async move {
             let wanted = json!({ "keys": ["proxy"] });

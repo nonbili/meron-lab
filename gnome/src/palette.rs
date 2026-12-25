@@ -20,7 +20,7 @@ struct Command {
     icon: String,
     /// Words that find it too, not shown.
     words: String,
-    keys: &'static str,
+    keys: String,
     /// It is so now.
     active: bool,
     /// Listed only once something is typed, so the palette opens short.
@@ -34,14 +34,14 @@ impl Command {
             label: label.to_string(),
             icon: icon.to_string(),
             words: words.to_string(),
-            keys: "",
+            keys: String::new(),
             active: false,
             typed_for: false,
             run: Rc::new(run),
         }
     }
 
-    fn keys(mut self, keys: &'static str) -> Command {
+    fn keys(mut self, keys: String) -> Command {
         self.keys = keys;
         self
     }
@@ -277,7 +277,7 @@ impl Window {
                 "write compose email",
                 "win.compose",
             )
-            .keys("<Control>n"),
+            .keys(self.accelerator("compose.new")),
             action(
                 "Sync Mailboxes",
                 "view-refresh-symbolic",
@@ -296,7 +296,7 @@ impl Window {
                     }
                 }),
             )
-            .keys("<Control>f"),
+            .keys(self.accelerator("search.global")),
             action(
                 "Open Message File…",
                 "document-open-symbolic",
@@ -309,7 +309,7 @@ impl Window {
                 "settings config",
                 "win.preferences",
             )
-            .keys("<Control>comma"),
+            .keys(self.accelerator("settings.open")),
             action(
                 "Add Account…",
                 "list-add-symbolic",
@@ -340,7 +340,7 @@ impl Window {
                 "keys help bindings",
                 "win.shortcuts",
             )
-            .keys("<Control>question"),
+            .keys(self.accelerator("shortcuts.help")),
         ]);
         if on_board && !on_calendar {
             let filters = [
@@ -479,6 +479,16 @@ impl Window {
                 "General",
                 "appearance background proxy network assistants mcp backup restore storage cache log",
             ),
+            (
+                "messages",
+                "Messages",
+                "reading mark read remote images dark size preview avatars codes",
+            ),
+            (
+                "writing",
+                "Writing",
+                "compose quote reply send enter suggestions",
+            ),
             ("rules", "Rules", "filters automatic move tag"),
             ("calendars", "Calendars", "caldav google events reminders"),
             ("contacts", "Contacts", "carddav google address books"),
@@ -512,7 +522,7 @@ impl Window {
                 "exit close",
                 "win.quit",
             )
-            .keys("<Control>q")
+            .keys(self.accelerator("app.quit"))
             .typed_for(),
         );
         all
@@ -559,7 +569,7 @@ impl Window {
                     }
                 },
             )
-            .keys("<Control>w"),
+            .keys(self.accelerator("tab.close")),
         );
         found
     }
@@ -577,7 +587,7 @@ fn command_row(command: &Command) -> gtk::ListBoxRow {
         line.append(&mark);
     }
     if let Some((key, held)) =
-        gtk::accelerator_parse(command.keys).filter(|_| !command.keys.is_empty())
+        gtk::accelerator_parse(&command.keys).filter(|_| !command.keys.is_empty())
     {
         let keys = gtk::accelerator_get_label(key, held);
         line.append(&label(&keys, &["dim-label", "caption"]));

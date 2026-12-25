@@ -728,6 +728,8 @@ pub fn reopened(message: &Value) -> Draft {
         answers: false,
         attachments: Vec::new(),
         secrecy,
+        // In its text already.
+        quote: String::new(),
         extra,
     }
 }

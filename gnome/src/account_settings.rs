@@ -135,6 +135,8 @@ impl Window {
         fill();
         dialog.add(&page);
         dialog.add(&self.general_page());
+        dialog.add(&self.messages_page());
+        dialog.add(&self.writing_page());
         dialog.add(&self.rules_page(&dialog));
         dialog.add(&self.calendars_page(&dialog));
         dialog.add(&self.contacts_page(&dialog));
