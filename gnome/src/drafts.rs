@@ -738,6 +738,7 @@ pub fn reopened(message: &Value) -> Draft {
         secrecy,
         // In its text already.
         quote: String::new(),
+        rich: None,
         extra,
     }
 }

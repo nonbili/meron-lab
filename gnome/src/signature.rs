@@ -1,6 +1,6 @@
 //! Signatures: an account's own, or the app-wide one it follows. Meron keeps
-//! them as HTML; this app writes plain text, so it uses their text, made the
-//! same way as in Meron's other apps.
+//! them as HTML. A message is signed with their text, made the same way as in
+//! Meron's other apps, and what formatting the editor has is put on it.
 
 use super::str_of;
 use crate::compose::FORWARDED_MESSAGE_MARKER;
@@ -76,14 +76,19 @@ pub fn own_html(account: &Value) -> String {
         .unwrap_or_else(|| str_of(own, "html"))
 }
 
-/// The text a message from `account` is signed with: its own signature,
+/// The HTML a message from `account` is signed with: its own signature,
 /// none, or the app-wide one.
-pub fn text_for(account: &Value, app_wide: &str) -> String {
+pub fn html_for(account: &Value, app_wide: &str) -> String {
     match account["signature"]["mode"].as_str() {
         Some("none") => String::new(),
-        Some("custom") => to_text(&own_html(account)),
-        _ => to_text(app_wide),
+        Some("custom") => own_html(account),
+        _ => app_wide.to_string(),
     }
+}
+
+/// The text of it.
+pub fn text_for(account: &Value, app_wide: &str) -> String {
+    to_text(&html_for(account, app_wide))
 }
 
 /// A message's text signed: below what is written, and above a forwarded

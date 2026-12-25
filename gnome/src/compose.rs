@@ -37,6 +37,8 @@ pub struct Draft {
     /// The message it answers, quoted: goes below what is written, and is
     /// part of the text from then on.
     pub quote: String,
+    /// The body with its formatting, where it has any. Its text is the body's.
+    pub rich: Option<Vec<crate::rich::Line>>,
     /// What a reopened draft carries that the composer has no field for, as
     /// the core takes it.
     pub extra: Value,
@@ -107,6 +109,9 @@ impl Draft {
             "references": self.references,
             "attachments": self.attachments.iter().map(Attached::param).collect::<Vec<_>>(),
         });
+        if let Some(lines) = &self.rich {
+            params["html"] = json!(crate::rich::to_html(lines));
+        }
         for (key, value) in self.extra.as_object().into_iter().flatten() {
             params[key] = value.clone();
         }
@@ -640,13 +645,17 @@ impl Window {
             .vexpand(true)
             .child(&body)
             .build();
-        body_scroll.add_css_class("card");
+        let rich = crate::rich::Rich::new(&body);
+        let written_in = gtk::Box::new(gtk::Orientation::Vertical, 0);
+        written_in.add_css_class("card");
+        written_in.append(&rich.bar);
+        written_in.append(&body_scroll);
         // feature: compose.attachments
         let attachments = Attachments::new(draft.attachments.clone());
         let form = gtk::Box::new(gtk::Orientation::Vertical, 12);
         form.add_css_class("compose-form");
         form.append(&fields);
-        form.append(&body_scroll);
+        form.append(&written_in);
         form.append(attachments.widget());
 
         let attach = gtk::Button::from_icon_name("mail-attachment-symbolic");
@@ -697,17 +706,27 @@ impl Window {
             .ellipsize(gtk::pango::EllipsizeMode::End)
             .css_classes(["caption", "dim-label"])
             .build();
-        actions.pack_start(&note);
 
         // The signature is part of the text, to edit or take out. None for a
         // text that came signed: what it is signed with isn't known.
         let signed = Rc::new(RefCell::new(
             (!opening.signed).then(|| self.signature_of(&senders[chosen].account)),
         ));
-        body.buffer().set_text(&with_quote(
+        let whole = &with_quote(
             &signature::sign(&draft.body, signed.borrow().as_deref().unwrap_or_default()),
             &draft.quote,
-        ));
+        );
+        body.buffer().set_text(whole);
+        // Formatted as the account's mail is read, as in Meron. It goes out
+        // so only once there is formatting in it.
+        rich.set_on(draft.rich.is_some() || senders[chosen].formats);
+        rich.show(draft.rich.as_deref().unwrap_or_default());
+        if signed.borrow().is_some() {
+            rich.show_signature(&self.signature_html_of(&senders[chosen].account));
+        }
+        let switch = self.rich_switch(&rich);
+        actions.pack_start(&switch);
+        actions.pack_start(&note);
         // The cursor goes above a forwarded message, not below it.
         body.buffer().place_cursor(&body.buffer().start_iter());
 
@@ -761,6 +780,7 @@ impl Window {
             );
             let (copies, files, signed) = (copies.clone(), attachments.clone(), signed.clone());
             let lock = lock.clone();
+            let rich = rich.clone();
             let senders = senders.clone();
             let (answers, quote) = (draft.answers, draft.quote.clone());
             let (in_reply_to, references, extra) = (
@@ -793,6 +813,8 @@ impl Window {
                     attachments: files.files(),
                     secrecy: lock.secrecy(),
                     quote: String::new(),
+                    rich: Some(rich.lines())
+                        .filter(|lines| rich.is_on() && crate::rich::is_formatted(lines)),
                     extra: extra.clone(),
                 };
                 // The quote alone is nothing written either.
@@ -1046,13 +1068,15 @@ impl Window {
         copies.connect_active_notify(move |_| on_toggle());
         let on_text = changed.clone();
         body.buffer().connect_changed(move |_| on_text());
+        rich.connect_changed(changed.clone());
         attachments.connect_changed(changed.clone());
         // Another account signs with its own signature.
         let w = Rc::downgrade(self);
         let buffer = body.buffer();
         from.connect_selected_notify(move |from| {
             let Some(w) = w.upgrade() else { return };
-            let next = w.signature_of(&senders[from.selected() as usize].account);
+            let account = &senders[from.selected() as usize].account;
+            let next = w.signature_of(account);
             let text = buffer.text(&buffer.start_iter(), &buffer.end_iter(), false);
             let old = signed.borrow().clone();
             if let Some(old) = old
@@ -1060,7 +1084,8 @@ impl Window {
                 && let Some(text) = signature::swap(&text, &old, &next)
             {
                 signed.replace(Some(next));
-                buffer.set_text(&text);
+                rich.replace_text(&text);
+                rich.show_signature(&w.signature_html_of(account));
             }
             changed();
         });
@@ -1074,6 +1099,16 @@ impl Window {
             pending: Rc::new(move || adding.upgrade().is_some_and(|files| files.is_pending())),
         });
         true
+    }
+
+    /// The same with its formatting.
+    fn signature_html_of(&self, account: &str) -> String {
+        self.accounts
+            .borrow()
+            .iter()
+            .find(|known| str_of(known, "id") == account)
+            .map(|known| signature::html_for(known, &self.app_signature.borrow()))
+            .unwrap_or_default()
     }
 
     /// The text mail from `account` is signed with.
@@ -1124,6 +1159,8 @@ struct Sender {
     /// Empty for the account's own address.
     from: String,
     label: String,
+    /// Whether its account's mail is written with formatting.
+    formats: bool,
 }
 
 /// Every address of `accounts`: each one's own, then its aliases.
@@ -1131,6 +1168,7 @@ fn senders(accounts: &[Value]) -> Vec<Sender> {
     let mut senders = Vec::new();
     for account in accounts {
         let id = str_of(account, "id");
+        let formats = account["conversation_html"] != false;
         let label = match str_of(account, "email") {
             email if email.is_empty() => str_of(account, "display_name"),
             email => email,
@@ -1139,6 +1177,7 @@ fn senders(accounts: &[Value]) -> Vec<Sender> {
             account: id.clone(),
             from: String::new(),
             label,
+            formats,
         });
         for alias in account["aliases"].as_array().into_iter().flatten() {
             let email = str_of(alias, "email");
@@ -1146,6 +1185,7 @@ fn senders(accounts: &[Value]) -> Vec<Sender> {
                 account: id.clone(),
                 label: named_address(&str_of(alias, "name"), &email),
                 from: email,
+                formats,
             });
         }
     }

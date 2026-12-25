@@ -1593,12 +1593,20 @@ impl Window {
                 size: std::fs::metadata(path).map_or(0, |info| info.len()),
             })
             .collect();
-        let formatted = crate::drafts::has_formatting(&str_of(draft, "body_html"));
+        let html = str_of(draft, "body_html");
+        let mut opened = crate::drafts::reopened(draft);
+        let mut formatted = crate::drafts::has_formatting(&html);
+        if formatted && let Some(lines) = crate::rich::from_html(&html) {
+            // All of it can be edited here.
+            formatted = false;
+            opened.body = crate::rich::plain(&lines);
+            opened.rich = Some(lines);
+        }
         self.compose_from(
             Draft {
                 account: ids.account.clone(),
                 attachments,
-                ..crate::drafts::reopened(draft)
+                ..opened
             },
             Opening {
                 keeper: Some(keeper),

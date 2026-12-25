@@ -134,6 +134,11 @@ impl Window {
         if self.window.visible_dialog().is_some() {
             return;
         }
+        // The same keys add a link in a message being written, as in Meron.
+        let focus = gtk::prelude::GtkWindowExt::focus(&self.window);
+        if focus.is_some_and(|focus| focus.activate_action("rich.link", None).is_ok()) {
+            return;
+        }
         let commands = Rc::new(self.commands());
         let search = gtk::SearchEntry::builder()
             .placeholder_text("Type a Command")

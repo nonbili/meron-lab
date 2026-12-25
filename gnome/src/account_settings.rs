@@ -461,7 +461,16 @@ impl Window {
             .accepts_tab(false)
             .build();
         text.add_css_class("compose-body");
-        text.buffer().set_text(&signature::to_text(&own));
+        let rich = crate::rich::Rich::new(&text);
+        let formatted = crate::drafts::has_formatting(&own);
+        let read = crate::rich::from_html(&own).filter(|_| formatted);
+        match &read {
+            Some(lines) => text.buffer().set_text(&crate::rich::plain(lines)),
+            None => text.buffer().set_text(&signature::to_text(&own)),
+        }
+        // One with more to it than the editor has is changed as text.
+        rich.set_on(read.is_some() || !formatted);
+        rich.show(read.as_deref().unwrap_or_default());
         let scroll = gtk::ScrolledWindow::builder()
             .hscrollbar_policy(gtk::PolicyType::Never)
             .min_content_height(110)
@@ -469,7 +478,10 @@ impl Window {
             .propagate_natural_height(true)
             .child(&text)
             .build();
-        scroll.add_css_class("card");
+        let written_in = gtk::Box::new(gtk::Orientation::Vertical, 0);
+        written_in.add_css_class("card");
+        written_in.append(&rich.bar);
+        written_in.append(&scroll);
         let save = gtk::Button::builder()
             .label("Save Signature")
             .halign(gtk::Align::End)
@@ -478,7 +490,7 @@ impl Window {
         save.add_css_class("suggested-action");
         let editor = gtk::Box::new(gtk::Orientation::Vertical, 12);
         editor.set_margin_top(12);
-        if crate::drafts::has_formatting(&own) {
+        if !rich.is_on() {
             let note = gtk::Label::builder()
                 .label("This signature has formatting. Saving a change here keeps only its text.")
                 .wrap(true)
@@ -487,55 +499,62 @@ impl Window {
                 .build();
             editor.append(&note);
         }
-        editor.append(&scroll);
+        editor.append(&written_in);
         editor.append(&save);
         editor.set_visible(mode == "custom");
         group.add(&editor);
         crate::forms::submit_on_shortcut(&editor, &save);
 
-        // What is stored now, to tell a change by.
-        let stored = Rc::new(RefCell::new(own));
-        let written = |text: &gtk::TextView| {
-            let buffer = text.buffer();
-            buffer
-                .text(&buffer.start_iter(), &buffer.end_iter(), false)
-                .trim()
-                .to_string()
-        };
-        let (kept, saving) = (stored.clone(), save.clone());
-        let view = text.downgrade();
-        text.buffer().connect_changed(move |_| {
-            if let Some(text) = view.upgrade() {
-                saving.set_sensitive(written(&text) != signature::to_text(&kept.borrow()));
+        // The signature as the editor has it now.
+        let written = move |rich: &crate::rich::Rich| {
+            let lines = rich.lines();
+            if rich.is_on() && crate::rich::is_formatted(&lines) {
+                crate::rich::to_html(&lines)
+            } else {
+                signature::to_html(&crate::rich::plain(&lines))
             }
-        });
+        };
+        // What is stored now, and how the editor would write that, to tell a
+        // change by.
+        let stored = Rc::new(RefCell::new(own));
+        let begun = Rc::new(RefCell::new(written(&rich)));
+        let changed = {
+            let (begun, saving) = (begun.clone(), save.downgrade());
+            let rich = Rc::downgrade(&rich);
+            move || {
+                if let (Some(rich), Some(saving)) = (rich.upgrade(), saving.upgrade()) {
+                    saving.set_sensitive(written(&rich) != *begun.borrow());
+                }
+            }
+        };
+        rich.connect_changed(changed.clone());
+        text.buffer().connect_changed(move |_| changed());
 
         let store = {
             let (w, id) = (Rc::downgrade(self), str_of(account, "id"));
-            let (stored, text, save) = (stored.clone(), text.downgrade(), save.downgrade());
+            let (stored, begun, save) = (stored.clone(), begun.clone(), save.downgrade());
             let choice = choice.downgrade();
             Rc::new(move || {
-                let (Some(w), Some(text), Some(choice)) =
-                    (w.upgrade(), text.upgrade(), choice.upgrade())
-                else {
+                let (Some(w), Some(choice)) = (w.upgrade(), choice.upgrade()) else {
                     return;
                 };
-                let text = written(&text);
-                // Its formatting goes only with a change to its text.
-                let html = if text == signature::to_text(&stored.borrow()) {
+                let now = written(&rich);
+                // Stored as it is unless it was changed here.
+                let html = if now == *begun.borrow() {
                     stored.borrow().clone()
                 } else {
-                    signature::to_html(&text)
+                    now.clone()
                 };
                 let mode = SIGNING[choice.selected() as usize].0;
                 let params = json!({
                     "id": id,
                     "signature": { "mode": mode, "html": html },
                 });
-                let (stored, save) = (stored.clone(), save.clone());
+                let (stored, begun, save) = (stored.clone(), begun.clone(), save.clone());
                 glib::spawn_future_local(async move {
                     if w.set_account("account.setSignature", params).await {
                         stored.replace(html);
+                        begun.replace(now);
                         if let Some(save) = save.upgrade() {
                             save.set_sensitive(false);
                         }

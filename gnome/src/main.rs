@@ -64,6 +64,7 @@ mod reconnect;
 mod reminders;
 mod remote;
 mod repeat;
+mod rich;
 mod rules;
 mod seals;
 mod search;

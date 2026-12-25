@@ -159,6 +159,13 @@ tabbar tabbox.single-tab tab:selected:hover {
 .compose-body {
   background: none;
 }
+.format-bar {
+  padding: 4px 8px;
+  border-bottom: 1px solid var(--border-color);
+}
+.format-bar separator {
+  margin: 6px 4px;
+}
 
 /* The kanban board: light columns on the bright view surface, threads as
    white cards inside them, as in Meron. */
