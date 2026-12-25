@@ -65,6 +65,7 @@ mod palette;
 mod panels;
 mod pictures;
 mod prefs;
+mod rail_order;
 mod reactions;
 mod readable;
 mod reader;
@@ -1539,29 +1540,31 @@ impl Window {
             self.mailboxes
                 .append(&mailbox_row(&icon, &str_of(board, "name"), unread));
         }
-        for account in self.accounts.borrow().iter() {
-            let name = str_of(account, "display_name");
-            let (avatar, id) = (self.account_avatar(account, 36), str_of(account, "id"));
-            let unread = if self.prefs.badges() {
-                unread_in(Some(&id))
-            } else {
-                0
+        drop(chat_accounts);
+        for item in self.rail_accounts() {
+            let (avatar, name, unread, account) = match &item {
+                views::Rail::Account(account) => (
+                    self.account_avatar(account, 36),
+                    str_of(account, "display_name"),
+                    unread_in(Some(&str_of(account, "id"))),
+                    account,
+                ),
+                views::Rail::Chat(account) => {
+                    let name = str_of(account, "name");
+                    let service = str_of(account, "service");
+                    (
+                        self.chat_avatar(&name, &str_of(account, "avatar"), 36),
+                        format!("{name} · {}", chats::service_name(&service)),
+                        account["unread"].as_u64().unwrap_or_default(),
+                        account,
+                    )
+                }
+                _ => continue,
             };
-            let row = mailbox_row(&avatar, &name, unread);
-            row.set_visible(!self.prefs.hides(&id));
-            self.mailboxes.append(&row);
-        }
-        for account in chat_accounts.iter() {
-            let name = str_of(account, "name");
-            let avatar = self.chat_avatar(&name, &str_of(account, "avatar"), 36);
-            let service = str_of(account, "service");
-            let title = format!("{name} · {}", chats::service_name(&service));
-            let unread = account["unread"].as_u64().unwrap_or_default();
-            let row = mailbox_row(&avatar, &title, badge(unread));
+            let row = mailbox_row(&avatar, &name, badge(unread));
             row.set_visible(!self.prefs.hides(&str_of(account, "id")));
             self.mailboxes.append(&row);
         }
-        drop(chat_accounts);
         self.select_shown_mailbox();
         if let Some(row) = focused.and_then(|index| self.mailboxes.row_at_index(index)) {
             row.grab_focus();

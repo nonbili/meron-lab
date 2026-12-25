@@ -977,7 +977,7 @@ impl Pane {
                 Some((was, row)) if was == drawn => row,
                 was => {
                     if let Some((_, row)) = was {
-                        self.column.remove(&row);
+                        self.take_out(&row);
                     }
                     let row = gtk::Box::new(gtk::Orientation::Vertical, 0);
                     if gap {
@@ -1002,7 +1002,7 @@ impl Pane {
             rows.insert(id, (drawn, row));
         }
         for (_, row) in old.into_values() {
-            self.column.remove(&row);
+            self.take_out(&row);
         }
         self.rows.replace(rows);
         while let Some(after) = last.next_sibling() {
@@ -1024,6 +1024,21 @@ impl Pane {
         if let Some(composer) = self.composer.borrow().as_ref() {
             composer.messages_changed(&messages, self.next.borrow().is_empty());
         }
+    }
+
+    /// Take a message's row out. Had it the focus, GTK would move that to the
+    /// first message, and scroll there.
+    fn take_out(&self, row: &gtk::Box) {
+        let root = row.root();
+        let focus = root.as_ref().and_then(|root| root.focus());
+        if focus.is_some_and(|focus| focus.is_ancestor(row)) {
+            match (self.composer.borrow().as_ref(), &root) {
+                (Some(composer), _) => composer.focus(),
+                (None, Some(root)) => root.set_focus(None::<&gtk::Widget>),
+                _ => {}
+            }
+        }
+        self.column.remove(row);
     }
 
     /// The oldest of the messages drawn, as the first row in the column.

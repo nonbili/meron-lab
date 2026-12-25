@@ -58,17 +58,6 @@ fn hex(color: &gdk::RGBA) -> String {
     )
 }
 
-/// `ids` with `id` one place up or down. None at the ends.
-fn shifted(ids: &[String], id: &str, step: i32) -> Option<Vec<String>> {
-    let at = ids.iter().position(|known| known == id)?;
-    let to = usize::try_from(at as i32 + step)
-        .ok()
-        .filter(|to| *to < ids.len())?;
-    let mut ids = ids.to_vec();
-    ids.swap(at, to);
-    Some(ids)
-}
-
 impl Window {
     /// The account's picture, or its initials.
     pub fn account_avatar(&self, account: &Value, size: i32) -> adw::Avatar {
@@ -421,25 +410,6 @@ impl Window {
             .unwrap_or(false)
     }
 
-    /// Move an account up or down the strip.
-    pub fn move_account(self: &Rc<Self>, id: &str, step: i32) {
-        let ids: Vec<String> = self
-            .accounts
-            .borrow()
-            .iter()
-            .map(|account| str_of(account, "id"))
-            .collect();
-        let Some(ids) = shifted(&ids, id, step) else {
-            return;
-        };
-        let w = self.clone();
-        glib::spawn_future_local(async move {
-            w.set_account("account.reorder", json!({ "accounts": ids }))
-                .await;
-            w.select_shown_mailbox();
-        });
-    }
-
     /// The group of how the account's conversations look.
     pub fn look_group(self: &Rc<Self>, account: &Value) -> adw::PreferencesGroup {
         let group = adw::PreferencesGroup::builder()
@@ -477,15 +447,5 @@ mod tests {
     fn a_color_is_written_as_the_core_takes_it() {
         assert_eq!(hex(&gdk::RGBA::new(1.0, 0.5, 0.0, 1.0)), "#ff8000");
         assert_eq!(hex(&gdk::RGBA::parse("#0ea5b7").unwrap()), "#0ea5b7");
-    }
-
-    #[test]
-    fn an_account_moves_one_place() {
-        let ids = ["a", "b", "c"].map(String::from);
-        assert_eq!(shifted(&ids, "b", -1).unwrap(), ["b", "a", "c"]);
-        assert_eq!(shifted(&ids, "b", 1).unwrap(), ["a", "c", "b"]);
-        assert_eq!(shifted(&ids, "a", -1), None);
-        assert_eq!(shifted(&ids, "c", 1), None);
-        assert_eq!(shifted(&ids, "gone", 1), None);
     }
 }

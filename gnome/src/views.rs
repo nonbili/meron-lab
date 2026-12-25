@@ -101,14 +101,11 @@ impl Window {
     /// What the strip holds, in order: a row's place says what it opens.
     pub fn rail(&self) -> Vec<Rail> {
         let boards = self.board.boards.borrow();
-        let accounts = self.accounts.borrow();
-        let chats = self.chats.accounts.borrow();
         [Rail::Unified, Rail::Chats]
             .into_iter()
             .chain(self.prefs.views().into_iter().map(Rail::View))
             .chain(boards.iter().cloned().map(Rail::Board))
-            .chain(accounts.iter().cloned().map(Rail::Account))
-            .chain(chats.iter().cloned().map(Rail::Chat))
+            .chain(self.rail_accounts())
             .collect()
     }
 

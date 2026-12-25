@@ -1196,6 +1196,19 @@ impl Window {
             })
             .build();
         row.add_prefix(&self.chat_avatar(&name, &str_of(account, "avatar"), 32));
+        let step = |step: i32| -> Rc<dyn Fn()> {
+            let (w, id) = (Rc::downgrade(self), id.clone());
+            Rc::new(move || {
+                if let Some(w) = w.upgrade() {
+                    w.move_account(&id, step);
+                }
+            })
+        };
+        row.add_suffix(&ask::menu(
+            "view-more-symbolic",
+            "Account Order",
+            vec![("Move Up", step(-1)), ("Move Down", step(1))],
+        ));
 
         let act = |title: &str, run: Act| {
             let button = adw::ButtonRow::builder().title(title).build();

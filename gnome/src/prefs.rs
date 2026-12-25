@@ -39,7 +39,7 @@ pub const TASKS: &str = "tasks_enabled";
 pub const LAYOUT: &str = "conversation_layout";
 pub const TOOLBAR: &str = "conversation_toolbar";
 
-const KEYS: [&str; 28] = [
+const KEYS: [&str; 29] = [
     crate::hotkeys::OVERRIDES,
     READ_AFTER,
     QUOTE,
@@ -68,6 +68,7 @@ const KEYS: [&str; 28] = [
     LAYOUT,
     TOOLBAR,
     crate::views::VIEWS,
+    crate::rail_order::ORDER,
 ];
 
 /// What can stand at the top of a conversation, by Meron's names, in the
@@ -379,7 +380,7 @@ impl Window {
                 }
                 self.clone().load_threads(Load::Quiet);
             }
-            BADGES | UNIFIED | HIDDEN_ACCOUNTS => self.redraw_strip(),
+            BADGES | UNIFIED | HIDDEN_ACCOUNTS | crate::rail_order::ORDER => self.redraw_strip(),
             WEEK_NUMBERS if self.on_calendar() => self.clone().load_full_calendar(),
             crate::views::VIEWS => self.views_changed(),
             crate::hotkeys::OVERRIDES => self.follow_hotkeys(),
