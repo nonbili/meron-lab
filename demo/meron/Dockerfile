@@ -6,6 +6,7 @@
 
 FROM rust:1-bookworm AS core
 RUN apt-get update && apt-get install -y --no-install-recommends libdbus-1-dev pkg-config perl \
+	protobuf-compiler libprotobuf-dev \
 	&& rm -rf /var/lib/apt/lists/*
 WORKDIR /src
 COPY --from=meron . .

@@ -11,9 +11,9 @@ Keep the two checkouts side by side, for example in `~/repo/meron` and
 `~/repo/meron-lab`. For a different layout, export `MERON_DIR` as the
 absolute path to the Meron checkout before building.
 
-From the lab root, run the following with Rust and the GTK, libadwaita,
-WebKitGTK 6.0 and D-Bus development packages installed. On Nix, enter
-`nix-shell gnome/shell.nix` first.
+From the lab root, run the following with Rust, `protoc` and the GTK,
+libadwaita, WebKitGTK 6.0 and D-Bus development packages installed. On Nix,
+enter `nix-shell gnome/shell.nix` first.
 
 ```sh
 cargo build --locked --manifest-path "${MERON_DIR:-../meron}/meron-core/Cargo.toml"
