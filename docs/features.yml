@@ -515,6 +515,10 @@ infrastructure:
   - app.quitRequested
   - caldav.changed
   - calendar.changed
+  - chat.arrived
+  - chat.catchUp
+  - chat.settled
+  - chat.watch
   - composer.attachmentDigest
   - composer.claimDraft
   - composer.claimFiles

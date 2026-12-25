@@ -223,10 +223,6 @@ belongs to a feature there, or under `infrastructure`.
 | `account.setRSSRetention` | ✓ | ✓ | ✓ |
 | `app.holdQuit` | ✓ | – | – |
 | `calendar.get` | ✓ | – | ✓ |
-| `chat.arrived` | – | ✓ | ✓ |
-| `chat.catchUp` | – | – | ✓ |
-| `chat.settled` | – | ✓ | ✓ |
-| `chat.watch` | – | – | ✓ |
 | `eml.read` | – | ✓ | – |
 | `mail.readAttachment` | – | – | ✓ |
 | `mail.search` | ✓ | – | ✓ |

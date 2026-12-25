@@ -1761,6 +1761,10 @@ pub fn in_empty_reply(widget: &gtk::Widget) -> bool {
         if widget.has_css_class("quick-reply") {
             return !widget.has_css_class(UNSENT);
         }
+        // A chat keeps what is written in it.
+        if widget.has_css_class("chat-pane") {
+            return true;
+        }
         at = widget.parent();
     }
     false

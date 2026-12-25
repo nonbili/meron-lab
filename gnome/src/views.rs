@@ -3,6 +3,7 @@
 //! the unified inbox and the boards, are kept with the settings every Meron
 //! app shares, and the core reads one as it does the unified inbox.
 
+use super::chat_sources::{Source, chat_account_of};
 use super::{FOLDERS, Load, Mailbox, Shown, Window, ask, folders, is_feeds, label, str_of};
 use adw::prelude::*;
 use gtk::glib;
@@ -116,6 +117,23 @@ impl Window {
         views.into_iter().find(|view| str_of(view, "id") == id)
     }
 
+    /// The chats a smart folder lists, by where they are from. A search is one
+    /// of mail.
+    pub fn view_chats(&self, id: &str) -> Vec<Source> {
+        let view = self.view_of(id).filter(|view| !is_search(view));
+        let mut folders = view.map(|view| folders_of(&view)).unwrap_or_default();
+        folders.retain(|(account, _)| chat_account_of(account).is_some());
+        folders
+    }
+
+    /// Whether the mail list shows a smart folder with chats in it.
+    pub fn lists_chats(&self) -> bool {
+        match &*self.mailbox.borrow() {
+            Mailbox::View { id, .. } => !self.view_chats(id).is_empty(),
+            _ => false,
+        }
+    }
+
     /// Keep the smart folders as they are now. Whether it took.
     async fn save_views(self: &Rc<Self>, views: Vec<Value>) -> bool {
         self.change_pref(VIEWS, json!(views)).await
@@ -213,6 +231,7 @@ impl Window {
     fn mark_view_read(self: &Rc<Self>, id: &str) {
         let Some(view) = self.view_of(id) else { return };
         let w = self.clone();
+        let chats = self.view_chats(id);
         glib::spawn_future_local(async move {
             for (account, folder) in folders_of(&view) {
                 // One it can't read here has nothing to mark either.
@@ -223,6 +242,9 @@ impl Window {
                 if let Err(err) = w.core.call("messages.markAllRead", params).await {
                     return w.say(&format!("Couldn't mark it all as read: {err}"));
                 }
+            }
+            if !chats.is_empty() && !w.mark_chats_read(&chats).await {
+                return w.say("Couldn't mark every chat as read");
             }
             w.say("All marked as read");
             w.mail_changed();
@@ -345,7 +367,8 @@ impl Window {
             Mailbox::View { id, .. } => self
                 .view_of(&id)
                 .map(|view| folders_of(&view))
-                .map(|folders| {
+                .map(|mut folders| {
+                    folders.retain(|(account, _)| chat_account_of(account).is_none());
                     if !everywhere {
                         return folders;
                     }
@@ -471,6 +494,42 @@ impl Window {
             section.set_expanded(any || only);
             places.add(&section);
         }
+
+        let mut chat_sections: Vec<glib::WeakRef<adw::ExpanderRow>> = Vec::new();
+        for account in self.chats.accounts.borrow().iter() {
+            let section = adw::ExpanderRow::builder()
+                .title(glib::markup_escape_text(&self.chat_account_label(account)))
+                .build();
+            let (name, picture) = (str_of(account, "name"), str_of(account, "avatar"));
+            section.add_prefix(&self.chat_avatar(&name, &picture, 28));
+            let mut any = false;
+            for choice in self.chat_source_choices(account, true) {
+                let line = gtk::Box::new(gtk::Orientation::Horizontal, 12);
+                line.set_margin_start(12);
+                line.set_margin_end(12);
+                line.set_height_request(40);
+                let check = gtk::CheckButton::builder()
+                    .active(picked.contains(&choice.source))
+                    .child(&label(&choice.name, &[]))
+                    .hexpand(true)
+                    .build();
+                any |= check.is_active();
+                line.append(&check);
+                section.add_row(&line_row(&line));
+                checks.push((choice.source, check));
+            }
+            section.set_expanded(any);
+            places.add(&section);
+            chat_sections.push(section.downgrade());
+        }
+        // A saved search is one of mail.
+        let only_mail = move |search: &adw::EntryRow| {
+            for section in chat_sections.iter().filter_map(|section| section.upgrade()) {
+                section.set_visible(search.text().trim().is_empty());
+            }
+        };
+        only_mail(&search);
+        search.connect_changed(only_mail);
 
         let w = Rc::downgrade(self);
         let (named, searched) = (name.clone(), search.clone());

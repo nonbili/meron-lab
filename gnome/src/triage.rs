@@ -2,6 +2,7 @@
 //! picking several to act on together, and taking conversations away with a
 //! way back.
 
+use super::chat_sources::is_chat;
 use super::reader::{MailThread, Place};
 use super::{Target, Window, ask, folders, is_feed_thread, label, str_of, thread_name};
 use adw::prelude::*;
@@ -399,7 +400,7 @@ impl Window {
     }
 
     fn toggle_pick(&self, list: &gtk::ListBox, thread: &Value) {
-        if self.picks.running.get() {
+        if self.picks.running.get() || is_chat(thread) {
             return;
         }
         if !self.picking_in(list) {
@@ -423,6 +424,9 @@ impl Window {
             return;
         }
         let threads = self.threads_in(list);
+        if is_chat(&threads[at]) {
+            return;
+        }
         let anchor = if self.picking_in(list) {
             self.picks.anchor.borrow().clone()
         } else {
@@ -443,6 +447,7 @@ impl Window {
         }
         self.picks.picked.replace(
             all.into_iter()
+                .filter(|thread| !is_chat(thread))
                 .map(|thread| (str_of(&thread, "thread_id"), thread))
                 .collect(),
         );
@@ -459,6 +464,7 @@ impl Window {
         self.picks.picked.replace(
             self.threads_in(&list)
                 .into_iter()
+                .filter(|thread| !is_chat(thread))
                 .map(|thread| (str_of(&thread, "thread_id"), thread))
                 .collect(),
         );
@@ -700,6 +706,9 @@ impl Window {
                 self.toggle_pick(list, thread);
             }
             return;
+        }
+        if is_chat(thread) {
+            return self.popup_choices(list.upcast_ref(), (x, y), self.chat_choices(thread));
         }
         let over = &self.under_views;
         let spot = gtk::graphene::Point::new(x as f32, y as f32);
@@ -998,7 +1007,7 @@ impl Window {
         if page.is_none() || !self.reader_shown() || self.inner.is_collapsed() {
             return false;
         }
-        let threads = if self.on_board() {
+        let mut threads = if self.on_board() {
             let all = self.board_lists();
             let Some((_, threads)) = all
                 .into_iter()
@@ -1010,6 +1019,8 @@ impl Window {
         } else {
             self.threads.borrow().clone()
         };
+        // Nor a chat, which would be read by it.
+        threads.retain(|thread| !is_chat(thread));
         let Some(next) = next_to(&threads, id) else {
             return false;
         };

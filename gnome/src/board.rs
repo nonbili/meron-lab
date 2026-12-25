@@ -3,6 +3,7 @@
 //! in the same tabbed reading pane the mail view uses.
 
 use super::boards::{Card, ColumnSpec, Dropped, columns, dropped, one_line};
+use super::chat_sources::Source;
 use super::{FOLDER_FILTER_FROM, FOLDERS, Target, Window, ask, folders, is_feeds, label, str_of};
 use adw::prelude::*;
 use gtk::{gio, glib};
@@ -14,6 +15,7 @@ use std::rc::Rc;
 struct Column {
     spec: ColumnSpec,
     widget: gtk::Box,
+    avatar: adw::Avatar,
     title: gtk::Label,
     list: gtk::ListBox,
     count: gtk::Label,
@@ -102,6 +104,17 @@ fn reading(
     params["folder"] = json!(spec.folder);
     params["group"] = json!(true);
     ("messages.recent", params)
+}
+
+/// What a column says when it lists nothing.
+fn nothing_here(says: &str) -> gtk::Label {
+    let empty = label(says, &["dim-label"]);
+    empty.set_xalign(0.5);
+    empty.set_justify(gtk::Justification::Center);
+    empty.set_wrap(true);
+    empty.set_margin_top(24);
+    empty.set_margin_bottom(24);
+    empty
 }
 
 /// Column widths, as in Meron: its default, its limits, and the menu's step.
@@ -529,28 +542,28 @@ impl Window {
         let listing = Rc::new(Cell::new(false));
         let w = self.clone();
         let filling = listing.clone();
-        let follow = Rc::new(move |choice: &gtk::DropDown| {
-            if filling.get() {
-                return;
-            }
-            let column = match choice.selected() {
-                0 | gtk::INVALID_LIST_POSITION => None,
-                at => w.board.columns.borrow().get(at as usize - 1).cloned(),
-            };
-            let changed = match (w.board.search_column.borrow().as_ref(), column.as_ref()) {
-                (Some(a), Some(b)) => !Rc::ptr_eq(a, b),
-                (a, b) => a.is_some() != b.is_some(),
-            };
-            w.board.save_sensitive(
-                column
-                    .as_ref()
-                    .is_some_and(|column| column.spec.query.is_none() && !column.spec.starred()),
-            );
-            *w.board.search_column.borrow_mut() = column;
-            if changed && !w.board.search.text().is_empty() {
-                w.clone().load_board();
-            }
-        });
+        let follow =
+            Rc::new(move |choice: &gtk::DropDown| {
+                if filling.get() {
+                    return;
+                }
+                let column = match choice.selected() {
+                    0 | gtk::INVALID_LIST_POSITION => None,
+                    at => w.board.columns.borrow().get(at as usize - 1).cloned(),
+                };
+                let changed = match (w.board.search_column.borrow().as_ref(), column.as_ref()) {
+                    (Some(a), Some(b)) => !Rc::ptr_eq(a, b),
+                    (a, b) => a.is_some() != b.is_some(),
+                };
+                w.board
+                    .save_sensitive(column.as_ref().map(|column| &column.spec).is_some_and(
+                        |spec| spec.query.is_none() && !spec.starred() && !spec.of_chats(),
+                    ));
+                *w.board.search_column.borrow_mut() = column;
+                if changed && !w.board.search.text().is_empty() {
+                    w.clone().load_board();
+                }
+            });
         let chosen = follow.clone();
         self.board
             .scope_choice
@@ -720,11 +733,19 @@ impl Window {
             .iter()
             .filter_map(|column| self.marking_read(&column.spec))
             .collect();
+        let chats: Vec<Source> = columns
+            .iter()
+            .filter(|column| column.spec.of_chats())
+            .map(|column| column.spec.source())
+            .collect();
         glib::spawn_future_local(async move {
             for (method, params) in calls {
                 if let Err(err) = self.core.call(method, params).await {
                     return self.say(&format!("Couldn't mark it all as read: {err}"));
                 }
+            }
+            if !chats.is_empty() && !self.mark_chats_read(&chats).await {
+                return self.say("Couldn't mark every chat as read");
             }
             self.say("All marked as read");
             self.mail_changed();
@@ -732,7 +753,7 @@ impl Window {
     }
 
     fn marking_read(&self, spec: &ColumnSpec) -> Option<(&'static str, Value)> {
-        if spec.query.is_some() || spec.starred() {
+        if spec.query.is_some() || spec.starred() || spec.of_chats() {
             return None;
         }
         if spec.unified() {
@@ -757,6 +778,9 @@ impl Window {
     fn column_title(&self, spec: &ColumnSpec) -> String {
         if let Some(query) = &spec.query {
             return query.clone();
+        }
+        if spec.of_chats() {
+            return self.chat_source_title(&spec.source());
         }
         if spec.starred() {
             return "Unified starred".to_string();
@@ -784,6 +808,14 @@ impl Window {
     /// The same, with whose folder it is.
     fn column_place(&self, spec: &ColumnSpec) -> String {
         let title = self.column_title(spec);
+        if let Some(account) = self.source_account(&spec.account) {
+            let whose = self.chat_account_label(&account);
+            return if whose == title {
+                title
+            } else {
+                format!("{whose} / {title}")
+            };
+        }
         match self.account(&spec.account) {
             Some(account) if str_of(&account, "display_name") != title => {
                 format!("{} / {title}", str_of(&account, "display_name"))
@@ -814,8 +846,11 @@ impl Window {
     /// in, else the first with any.
     pub(super) fn board_list_in_use(&self) -> Option<(gtk::ListBox, Vec<Value>)> {
         let columns = self.board.columns.borrow();
-        let filled =
-            |column: &&Rc<Column>| !column.minimized.get() && !column.threads.borrow().is_empty();
+        let filled = |column: &&Rc<Column>| {
+            !column.minimized.get()
+                && !column.spec.of_chats()
+                && !column.threads.borrow().is_empty()
+        };
         columns
             .iter()
             .find(|column| column.list.selected_row().is_some())
@@ -870,8 +905,11 @@ impl Window {
     /// Fit the columns shown to those wanted, keeping what is the same.
     fn draw_columns(self: &Rc<Self>, wanted: &[ColumnSpec]) {
         let old = self.board.columns.take();
-        // Of accounts that are here: a board may come from another device.
-        let here = |spec: &ColumnSpec| spec.unified() || self.account(&spec.account).is_some();
+        // Of accounts that are here: a board may come from another device. A
+        // column of chats says so itself, as those are read later.
+        let here = |spec: &ColumnSpec| {
+            spec.unified() || spec.of_chats() || self.account(&spec.account).is_some()
+        };
         let mut kept: Vec<Rc<Column>> = Vec::new();
         for spec in wanted.iter().filter(|spec| here(spec)) {
             let same = old.iter().find(|column| {
@@ -1029,6 +1067,14 @@ impl Window {
                 add(row.depth + 1, icon, &row.leaf, spec);
             }
         }
+        for account in self.chats.accounts.borrow().iter() {
+            add(0, "", &self.chat_account_label(account), None);
+            for choice in self.chat_source_choices(account, false) {
+                let (account, folder) = &choice.source;
+                let spec = ColumnSpec::new(account, folder);
+                add(1, "user-available-symbolic", &choice.name, Some(spec));
+            }
+        }
         let choices = rows.iter().filter(|(_, _, spec)| spec.is_some()).count();
         self.board
             .add_filter
@@ -1052,6 +1098,7 @@ impl Window {
     fn new_column(self: &Rc<Self>, spec: ColumnSpec) -> Rc<Column> {
         let avatar = match self.account(&spec.account) {
             Some(account) => self.account_avatar(&account, 28),
+            None if spec.of_chats() => self.source_avatar(&spec.account),
             None => adw::Avatar::new(28, Some("Unified"), true),
         };
         let title = label(&self.column_title(&spec), &["heading"]);
@@ -1092,6 +1139,7 @@ impl Window {
         let column = Rc::new(Column {
             spec,
             widget,
+            avatar,
             title: title.clone(),
             list,
             count,
@@ -1189,7 +1237,7 @@ impl Window {
     fn column_menu(self: &Rc<Self>, spec: &ColumnSpec) -> gtk::MenuButton {
         type Act = Rc<dyn Fn()>;
         let mut items: Vec<(&str, Act)> = Vec::new();
-        if self.marking_read(spec).is_some() {
+        if self.marking_read(spec).is_some() || spec.of_chats() {
             let (w, spec) = (Rc::downgrade(self), spec.clone());
             items.push((
                 "Mark All as Read",
@@ -1518,7 +1566,66 @@ impl Window {
         }
     }
 
+    fn source_avatar(&self, account: &str) -> adw::Avatar {
+        let account = self.source_account(account).unwrap_or_default();
+        self.chat_avatar(&str_of(&account, "name"), &str_of(&account, "avatar"), 28)
+    }
+
+    /// Show the chats as they are known now in the columns of them.
+    pub(super) fn load_chat_columns(self: &Rc<Self>) {
+        let columns = self.board.columns.borrow().clone();
+        for column in columns.iter().filter(|column| column.spec.of_chats()) {
+            self.load_chat_column(column);
+        }
+    }
+
+    fn load_chat_column(self: &Rc<Self>, column: &Rc<Column>) {
+        let (board, spec) = (&self.board, &column.spec);
+        // Drawn again, the column would drop the card being dragged.
+        if board.carried.borrow().is_some() {
+            return board.redraw.set(true);
+        }
+        let look = self.source_avatar(&spec.account);
+        column.avatar.set_text(look.text().as_deref());
+        column.avatar.set_custom_image(look.custom_image().as_ref());
+        column.title.set_label(&self.column_title(spec));
+        column
+            .title
+            .set_tooltip_text(Some(&self.column_place(spec)));
+        let all = self.chats_of(&[spec.source()]);
+        let unread = Window::news_among(&all);
+        column.count.set_label(&unread.to_string());
+        column.count.set_visible(unread > 0);
+
+        let searched = board.search_column.borrow().clone();
+        let searched = searched.is_none_or(|at| Rc::ptr_eq(&at, column));
+        let typed = board.search.text();
+        let words = if searched { typed.trim() } else { "" };
+        let says = if all.is_empty() {
+            self.no_chats_text(&spec.account)
+        } else if words.is_empty() {
+            "No Unread Chats".to_string()
+        } else {
+            "Nothing Found".to_string()
+        };
+        // Chats have no stars: filtered by them, there are none to show.
+        let says = match board.filter.get() {
+            Filter::Starred if !all.is_empty() => "Nothing Starred".to_string(),
+            _ => says,
+        };
+        let chats = self.chats_passing(all, board.filter.get(), words);
+        let shown = column.threads.borrow().clone();
+        if shown != chats || chats.is_empty() {
+            self.clone().fill_list(&column.list, &shown, &chats);
+            column.list.set_placeholder(Some(&nothing_here(&says)));
+            column.threads.replace(chats);
+        }
+    }
+
     fn load_column(self: Rc<Self>, column: Rc<Column>, fetch: bool) {
+        if column.spec.of_chats() {
+            return self.load_chat_column(&column);
+        }
         let typed = self.board.search.text().to_string();
         let attachments = self.board.attachments_only.get();
         // The search applies to every column, or only the one it is limited to.
@@ -1581,11 +1688,9 @@ impl Window {
             let shown = column.threads.borrow().clone();
             self.clone().fill_list(&column.list, &shown, &threads);
             // Emptied, a list lets go of what it says when empty.
-            let empty = label("No Messages", &["dim-label"]);
-            empty.set_xalign(0.5);
-            empty.set_margin_top(24);
-            empty.set_margin_bottom(24);
-            column.list.set_placeholder(Some(&empty));
+            column
+                .list
+                .set_placeholder(Some(&nothing_here("No Messages")));
             *column.threads.borrow_mut() = threads;
             self.carry_cards(&column);
         });

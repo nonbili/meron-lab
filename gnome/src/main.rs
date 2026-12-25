@@ -28,6 +28,7 @@ mod chat_dialogs;
 mod chat_list;
 mod chat_media;
 mod chat_pane;
+mod chat_sources;
 mod chat_text;
 mod chats;
 mod compose;
@@ -1813,6 +1814,13 @@ impl Window {
                     filter.passes(thread) && (!with_files || thread["has_attachments"] == true)
                 })
                 .collect();
+            let threads = match &mailbox {
+                Mailbox::View { id, .. } if !with_files => {
+                    let chats = self.chats_of(&self.view_chats(id));
+                    chat_sources::mixed(threads, self.chats_passing(chats, filter, &query))
+                }
+                _ => threads,
+            };
             let shown_threads = self.threads.borrow().clone();
             let filtered = filter != board::Filter::All || with_files;
             let threads = match self.open_thread_id.borrow().as_deref() {
@@ -2227,6 +2235,10 @@ impl Window {
     }
 
     fn thread_row(self: Rc<Self>, thread: &Value) -> gtk::ListBoxRow {
+        if chat_sources::is_chat(thread) {
+            let row = self.chat_row(thread, false);
+            return gtk::ListBoxRow::builder().child(&row).build();
+        }
         let sender = thread_name(thread);
         let unread = thread["unread_count"].as_u64().unwrap_or(0);
         // Mail marks a starred thread with "starred"; a feed with
@@ -2395,6 +2407,10 @@ impl Window {
             Target::Current
         };
         self.come_forward();
+        if chat_sources::is_chat(&thread) {
+            self.show_chat_beside(&chats::key_of(&thread), "", 0, target);
+            return;
+        }
         let thread_id = str_of(&thread, "thread_id");
         // A conversation already kept in a tab is shown there, never twice.
         // An earlier pick still loading is overtaken.

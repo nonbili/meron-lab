@@ -3,6 +3,7 @@
 //! app holds in the others. Those with Ctrl or Alt work anywhere; a single
 //! key only where nothing is being typed and no dialog is open.
 
+use super::chat_sources::is_chat;
 use super::{Target, Window};
 use adw::prelude::*;
 use gtk::glib::translate::from_glib;
@@ -643,10 +644,19 @@ impl Window {
         } else {
             (self.thread_list.clone(), self.threads.borrow().clone())
         };
-        let next = match list.selected_row() {
+        let mut next = match list.selected_row() {
             Some(row) => row.index() + step,
             None => 0,
         };
+        // Chats are stepped over: one opens to be written in, which takes the
+        // keys.
+        let chat_at = |at: i32| {
+            let row = usize::try_from(at).ok().and_then(|at| threads.get(at));
+            row.is_some_and(is_chat)
+        };
+        while chat_at(next) {
+            next += step;
+        }
         let Some(row) = list.row_at_index(next) else {
             return;
         };

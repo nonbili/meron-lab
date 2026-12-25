@@ -4,7 +4,7 @@
 
 use super::chat_compose::Composer;
 use super::chats::{self, ChatKey, Unsent};
-use super::{Window, ask, label, str_of};
+use super::{Target, Window, ask, label, str_of};
 use adw::prelude::*;
 use chrono::{Datelike, Local, TimeZone};
 use gtk::glib;
@@ -46,7 +46,7 @@ pub struct Pane {
     pub key: ChatKey,
     /// The thread shown alone, or empty.
     pub thread: String,
-    root: glib::WeakRef<gtk::Box>,
+    pub root: glib::WeakRef<gtk::Box>,
     pub chat: RefCell<Value>,
     /// Newest first, as the core gives them.
     pub messages: RefCell<Vec<Value>>,
@@ -131,7 +131,7 @@ fn begins_turn(older: Option<&Value>, message: &Value) -> bool {
 
 /// The newest message a chat can be read up to: one still being sent has no
 /// place in it yet.
-fn newest_of(messages: &[Value]) -> Option<i64> {
+pub fn newest_of(messages: &[Value]) -> Option<i64> {
     messages
         .iter()
         .find(|message| matches!(message["state"].as_str(), Some("ok" | "undecryptable")))
@@ -1047,7 +1047,8 @@ impl<T> OrDefault<T> for Option<T> {
 }
 
 impl Window {
-    /// Open a chat among the chats, at its newest message or at `target`.
+    /// Open a chat, at its newest message or at `target`: among the chats, or
+    /// beside the mail while that is shown.
     pub fn open_chat(self: &Rc<Self>, key: &ChatKey, target: i64) {
         self.show_in_place(key, "", target);
     }
@@ -1058,6 +1059,10 @@ impl Window {
     }
 
     fn show_in_place(self: &Rc<Self>, key: &ChatKey, thread: &str, target: i64) {
+        if !self.on_chats() {
+            return self.show_chat_beside(key, thread, target, Target::Current);
+        }
+        self.close_chat_tabs(&key.0, Some(key.1));
         let view = &self.chats.view;
         view.split.set_show_content(true);
         let open = self.chats.open_panes().into_iter().find(|pane| {

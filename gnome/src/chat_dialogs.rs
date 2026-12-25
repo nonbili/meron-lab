@@ -1323,6 +1323,7 @@ impl Window {
         if let Some(open) = open.filter(|(account, _)| account == id) {
             self.close_chat(&open);
         }
+        self.close_chat_tabs(id, None);
         let own = format!("{id}:");
         chats
             .unsent

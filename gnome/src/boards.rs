@@ -1,6 +1,7 @@
 //! The user's kanban boards, as Meron's settings keep them: which there are,
 //! what each shows and looks like, and what dropping a card on a column does.
 
+use super::chat_sources::{Source, chat_account_of, is_chat};
 use super::{FOLDERS, Folder, Window, ask, folders, is_feeds, str_of};
 use adw::prelude::*;
 use gtk::glib;
@@ -75,6 +76,15 @@ impl ColumnSpec {
             self.folder,
             query.unwrap_or_default()
         )
+    }
+
+    /// Whether it lists chats, of an account of a chat service.
+    pub fn of_chats(&self) -> bool {
+        chat_account_of(&self.account).is_some()
+    }
+
+    pub fn source(&self) -> Source {
+        (self.account.clone(), self.folder.clone())
     }
 
     pub fn unified(&self) -> bool {
@@ -183,9 +193,10 @@ pub struct Card {
 }
 
 impl Card {
-    /// None for what can't be carried: all of an account's feeds as one.
+    /// None for what can't be carried: all of an account's feeds as one, and
+    /// chats.
     pub fn of(thread: &Value) -> Option<Card> {
-        (thread["all_feeds"] != true).then(|| Card {
+        (thread["all_feeds"] != true && !is_chat(thread)).then(|| Card {
             thread: str_of(thread, "thread_id"),
             account: str_of(thread, "account_id"),
             folder: str_of(thread, "folder_id"),
@@ -224,6 +235,11 @@ pub fn dropped(
 ) -> Dropped {
     if source == target {
         return Dropped::Nothing;
+    }
+    if target.of_chats() {
+        return Dropped::Refused(
+            "Chats stay in their own service, so mail can't be moved into this column",
+        );
     }
     let account = |id: &str| accounts.iter().find(|account| str_of(account, "id") == id);
     let feeds = |id: &str| account(id).is_some_and(is_feeds);

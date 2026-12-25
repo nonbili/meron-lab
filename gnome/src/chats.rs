@@ -472,6 +472,7 @@ impl Window {
     fn show_chats(self: &Rc<Self>) {
         self.redraw_strip();
         self.draw_chat_list();
+        self.show_chats_elsewhere();
         for pane in self.chats.open_panes() {
             pane.chat_changed();
         }
@@ -718,6 +719,7 @@ impl Window {
             let params = json!({ "account_id": key.0, "chat_id": key.1 });
             if w.chat_command("chat.leave", params).await {
                 w.close_chat(&key);
+                w.close_chat_tabs(&key.0, Some(key.1));
                 w.load_chats();
             }
         });
@@ -763,6 +765,7 @@ impl Window {
         // A space is no chat once joined.
         if !accept || self.chats.chat(&key).is_none() {
             self.close_chat(&key);
+            self.close_chat_tabs(&key.0, Some(key.1));
         }
     }
 }

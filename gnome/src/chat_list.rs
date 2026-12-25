@@ -700,7 +700,7 @@ impl Window {
         lines.append(&above);
         lines.append(&below);
         let row = gtk::Box::new(gtk::Orientation::Horizontal, 10);
-        row.append(&self.chat_avatar(&name, &str_of(chat, "avatar"), 40));
+        row.append(&self.chat_avatar(&name, &str_of(chat, "avatar"), 44));
         row.append(&lines);
         // Tells accounts apart, so one alone needs none.
         let account = self.chats.account(&str_of(chat, "account_id"));
