@@ -810,6 +810,13 @@ impl Window {
         group
     }
 
+    /// Leave an account out of the strip, or put it back.
+    pub fn hide_from_strip(self: &Rc<Self>, id: &str, hidden: bool) {
+        let next = with_item(self.prefs.list(HIDDEN_ACCOUNTS), id, hidden);
+        let w = self.clone();
+        glib::spawn_future_local(async move { w.change_pref(HIDDEN_ACCOUNTS, json!(next)).await });
+    }
+
     /// The hours no new mail is told of, each a row to change.
     fn quiet_hours_group(self: &Rc<Self>) -> adw::PreferencesGroup {
         let group = adw::PreferencesGroup::builder()

@@ -56,8 +56,8 @@ fn left(ms: u64) -> String {
     format!("{}:{:02}", seconds / 60, seconds % 60)
 }
 
-/// `text` as a QR code, dark on white in dark mode too, for cameras.
-fn qr_code(text: &str) -> Option<gtk::DrawingArea> {
+/// `text` as a QR code that `says` what it is, dark on white in dark mode too, for cameras.
+pub fn qr_code(text: &str, says: &str) -> Option<gtk::DrawingArea> {
     const QUIET: usize = 4;
     let code = QrCode::new(text).ok()?;
     let (width, cells) = (code.width(), code.to_colors());
@@ -69,7 +69,7 @@ fn qr_code(text: &str) -> Option<gtk::DrawingArea> {
         .content_height(size)
         .halign(gtk::Align::Center)
         .build();
-    area.update_property(&[gtk::accessible::Property::Label("Join code as a QR code")]);
+    area.update_property(&[gtk::accessible::Property::Label(says)]);
     area.set_draw_func(move |_, cairo, w, h| {
         let module = f64::from(w.min(h)) / across as f64;
         cairo.set_antialias(gtk::cairo::Antialias::None);
@@ -458,7 +458,7 @@ impl Window {
                         }
                     };
                     let code = str_of(&invite, "join_code");
-                    picture.set_child(qr_code(&code).as_ref());
+                    picture.set_child(qr_code(&code, "Join code as a QR code").as_ref());
                     picture.set_opacity(1.0);
                     code_row.set_visible(true);
                     code_row.set_subtitle(&code);

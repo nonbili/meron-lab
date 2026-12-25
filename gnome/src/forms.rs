@@ -271,8 +271,9 @@ mod tests {
         ("contact", "contacts.rs"),
     ];
     /// Forms with a field of several lines that Meron's spec doesn't list: the
-    /// account's signature, which the other apps edit as rich text.
-    const OWN_FORMS: &[&str] = &["account_settings.rs"];
+    /// account's signature, which the other apps edit as rich text, and a
+    /// chat's messages, which Enter alone sends.
+    const OWN_FORMS: &[&str] = &["account_settings.rs", "chat_compose.rs"];
     /// The spec's forms that have no field of several lines here: a join code
     /// is pasted into one line, where Enter joins.
     const NOT_HERE: &[&str] = &["sync join code"];

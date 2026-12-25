@@ -566,9 +566,35 @@ impl Window {
         });
     }
 
+    /// Go once the core has what was being written in chats, or doesn't take
+    /// it: that is a moment's work, so nobody is asked.
+    fn leave_after_chats(self: &Rc<Self>) {
+        if self.saving.replace(true) {
+            return;
+        }
+        let w = self.clone();
+        glib::spawn_future_local(async move {
+            for _ in 0..40 {
+                if !w.chats.saving.get() {
+                    break;
+                }
+                glib::timeout_future(std::time::Duration::from_millis(50)).await;
+            }
+            w.chats.saving.set(false);
+            w.saving.set(false);
+            if w.may_quit() {
+                w.leave();
+            }
+        });
+    }
+
     /// The window is closing. Returns whether it can go at once; otherwise it
     /// closes again once everything written is saved.
     pub fn may_quit(self: &Rc<Self>) -> bool {
+        if !self.leaving.get() && self.flush_chat_drafts() {
+            self.leave_after_chats();
+            return false;
+        }
         let writings = self.writings.borrow().clone();
         let writing = writings.iter().any(Writing::needs_care);
         if self.leaving.get() || (!writing && !self.reactions.held()) {

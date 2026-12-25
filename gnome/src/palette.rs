@@ -291,6 +291,8 @@ impl Window {
                 Rc::new(|w| {
                     if w.on_board() {
                         w.board.search.grab_focus();
+                    } else if w.on_chats() {
+                        w.chats.view.focus_search();
                     } else {
                         w.search.grab_focus();
                     }
@@ -399,11 +401,30 @@ impl Window {
                     "avatar-default-symbolic",
                     "account mailbox",
                 ),
+                crate::views::Rail::Chats => (
+                    "Chats".to_string(),
+                    "chat-message-new-symbolic",
+                    "messages all chat accounts",
+                ),
+                crate::views::Rail::Chat(account) => (
+                    format!(
+                        "{} ({})",
+                        str_of(&account, "name"),
+                        crate::chats::service_name(&str_of(&account, "service"))
+                    ),
+                    "chat-message-new-symbolic",
+                    "chats account",
+                ),
             };
             self.rail().into_iter().map(named).collect()
         };
         let shown = self.mailboxes.selected_row().map(|row| row.index());
+        let has_chats = !self.chats.accounts.borrow().is_empty();
         for (at, (name, icon, words)) in names.into_iter().enumerate() {
+            // The one for all chats is there without any, unseen.
+            if at == 1 && !has_chats {
+                continue;
+            }
             let at = at as i32 + RAIL_MAIL;
             all.push(
                 doing(
@@ -420,6 +441,16 @@ impl Window {
                 .active(shown == Some(at)),
             );
         }
+        let accounts = self.chats.accounts.borrow();
+        if accounts.iter().any(|account| account["can_join"] == true) {
+            all.push(doing(
+                "New Chat…",
+                "chat-message-new-symbolic",
+                "write join group message",
+                Rc::new(|w| w.join_chat()),
+            ));
+        }
+        drop(accounts);
         if self.prefs.calendar() {
             all.push(action(
                 "New Event…",

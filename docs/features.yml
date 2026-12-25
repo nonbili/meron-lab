@@ -406,6 +406,60 @@ sections:
         title: Sync through WebDAV
         commands: [sync.set_webdav_proxy, sync.update_webdav_password]
 
+  - title: Chats
+    features:
+      - id: chat.accounts
+        title: Chat accounts on Telegram, Signal and Matrix
+        commands: [chat.accounts, chat.signIn, chat.signOut, chat.setAccount]
+      - id: chat.verify
+        title: Verify this device, or unlock older messages
+        commands: [chat.verify]
+      - id: chat.list
+        title: Read chats
+        commands: [chat.list, chat.messages, chat.fetch]
+      - id: chat.read
+        title: Mark chats as read
+        commands: [chat.markRead]
+      - id: chat.search
+        title: Search chats and their messages
+        commands: [chat.search]
+      - id: chat.join
+        title: Write to somebody new, or join a group
+        commands: [chat.join, chat.writeTo]
+      - id: chat.requests
+        title: Answer invitations and message requests
+        commands: [chat.answerInvitation]
+      - id: chat.mentions
+        title: Members of a chat, and mentioning them
+        commands: [chat.members]
+      - id: chat.organize
+        title: Mute, pin, archive and leave chats
+        commands: [chat.set, chat.leave]
+      - id: chat.send
+        title: Send messages and files in chats
+        commands: [chat.send, chat.resend, chat.discard]
+      - id: chat.drafts
+        title: Keep what is being written in a chat
+        commands: [chat.saveDraft]
+      - id: chat.typing
+        title: Tell others that you are typing
+        commands: [chat.typing]
+      - id: chat.edit
+        title: Edit a chat message
+        commands: [chat.edit]
+      - id: chat.delete
+        title: Delete a chat message
+        commands: [chat.delete]
+      - id: chat.reactions
+        title: React to a chat message
+        commands: [chat.react]
+      - id: chat.forward
+        title: Forward a chat message
+        commands: [chat.forward]
+      - id: chat.media
+        title: Pictures, sound, video and files in chats
+        commands: [chat.download]
+
   - title: App
     features:
       - id: app.backup

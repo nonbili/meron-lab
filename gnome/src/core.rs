@@ -163,10 +163,30 @@ impl Profile {
         }
     }
 
+    /// The file of a chat attachment, `<account>/<name>`: the core keeps those
+    /// beside the database, each account's apart.
+    fn chat_file(&self, key: &str) -> Option<PathBuf> {
+        let (account, name) = key.split_once('/')?;
+        let known = (32..=36).contains(&account.len())
+            && account
+                .chars()
+                .all(|c| matches!(c, '0'..='9' | 'a'..='f' | '-'));
+        let plain = !name.starts_with('.')
+            && !name.is_empty()
+            && name
+                .chars()
+                .all(|c| matches!(c, '0'..='9' | 'a'..='z' | '.'));
+        let folder = self.folder().join("chat").join(account).join("files");
+        (known && plain).then(|| folder.join(name))
+    }
+
     /// The file the core wrote for an attachment key (served as /media/<key>
     /// in the desktop app). Keys come from mail, so only plain names inside
     /// the media folders are taken: nothing absolute, nothing with "..".
     pub fn media_file(&self, key: &str) -> Option<PathBuf> {
+        if let Some(chat) = key.strip_prefix("chats/") {
+            return self.chat_file(chat);
+        }
         // Decrypted mail's files live in the secure folder, which is wiped.
         let kind = key.split('/').next().unwrap_or_default();
         let (root, rest) = match key.strip_prefix("e2ee/") {
@@ -292,6 +312,15 @@ mod tests {
             profile.media_file("e2ee/acc/INBOX/1/0.txt"),
             Some("/run/secure-media/acc/INBOX/1/0.txt".into())
         );
+        let account = "0f8fad5b-d9cb-469f-a165-70867728950e";
+        assert_eq!(
+            profile.media_file(&format!("chats/{account}/a1.png")),
+            Some(format!("/config/chat/{account}/files/a1.png").into())
+        );
+        for name in ["", "..", ".a", "a/b", "../a", "A.png"] {
+            let key = format!("chats/{account}/{name}");
+            assert_eq!(profile.media_file(&key), None, "{key}");
+        }
         for key in [
             "",
             "e2ee/",
@@ -300,6 +329,7 @@ mod tests {
             "acc/../../x",
             "e2ee/../x",
             "./x",
+            "chats/acc/a1.png",
         ] {
             assert_eq!(profile.media_file(key), None, "{key}");
         }

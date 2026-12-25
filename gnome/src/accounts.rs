@@ -159,6 +159,21 @@ impl Window {
             .build();
         feeds.add_suffix(&gtk::Image::from_icon_name("go-next-symbolic"));
         providers.add(&feeds);
+        let chats: Vec<(String, adw::ActionRow)> = self
+            .chats
+            .services
+            .borrow()
+            .iter()
+            .map(|service| {
+                let row = adw::ActionRow::builder()
+                    .title(format!("Chat on {}", crate::chats::service_name(service)))
+                    .activatable(true)
+                    .build();
+                row.add_suffix(&gtk::Image::from_icon_name("go-next-symbolic"));
+                providers.add(&row);
+                (service.clone(), row)
+            })
+            .collect();
         let page = adw::PreferencesPage::new();
         page.add(&providers);
         page.add(&sign_in);
@@ -196,6 +211,15 @@ impl Window {
             }
             w.add_feed_account();
         });
+        for (service, row) in chats {
+            let (w, closing) = (self.clone(), dialog.downgrade());
+            row.connect_activated(move |_| {
+                if let Some(dialog) = closing.upgrade() {
+                    dialog.close();
+                }
+                w.add_chat_account(&service);
+            });
+        }
         // One sign-in at a time.
         let signing_in = Rc::new(Cell::new(false));
         for (provider, row) in PROVIDERS.iter().zip(&provider_rows) {

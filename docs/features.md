@@ -173,6 +173,28 @@ than the core, so other frontends can't use it as it is
 | Choose what to sync | ✓ | ✓ | – |
 | Sync through WebDAV | ✓ | ✓ | – |
 
+## Chats
+
+| Feature | Desktop & Web | GNOME | Mobile |
+|---|:---:|:---:|:---:|
+| Chat accounts on Telegram, Signal and Matrix | ✓ | ✓ | ✓ |
+| Verify this device, or unlock older messages | ✓ | ✓ | ✓ |
+| Read chats | ✓ | ✓ | ✓ |
+| Mark chats as read | ✓ | ✓ | ✓ |
+| Search chats and their messages | ✓ | ✓ | ✓ |
+| Write to somebody new, or join a group | ✓ | ✓ | ✓ |
+| Answer invitations and message requests | ✓ | ✓ | ✓ |
+| Members of a chat, and mentioning them | ✓ | ✓ | ✓ |
+| Mute, pin, archive and leave chats | ✓ | ✓ | ✓ |
+| Send messages and files in chats | ✓ | ✓ | ✓ |
+| Keep what is being written in a chat | ✓ | ✓ | ✓ |
+| Tell others that you are typing | ✓ | ✓ | ✓ |
+| Edit a chat message | ✓ | ✓ | ✓ |
+| Delete a chat message | ✓ | ✓ | ✓ |
+| React to a chat message | ✓ | ✓ | ✓ |
+| Forward a chat message | ✓ | ✓ | ✓ |
+| Pictures, sound, video and files in chats | ✓ | ✓ | ✓ |
+
 ## App
 
 | Feature | Desktop & Web | GNOME | Mobile |
@@ -201,6 +223,10 @@ belongs to a feature there, or under `infrastructure`.
 | `account.setRSSRetention` | ✓ | ✓ | ✓ |
 | `app.holdQuit` | ✓ | – | – |
 | `calendar.get` | ✓ | – | ✓ |
+| `chat.arrived` | – | ✓ | ✓ |
+| `chat.catchUp` | – | – | ✓ |
+| `chat.settled` | – | ✓ | ✓ |
+| `chat.watch` | – | – | ✓ |
 | `eml.read` | – | ✓ | – |
 | `mail.readAttachment` | – | – | ✓ |
 | `mail.search` | ✓ | – | ✓ |
@@ -219,6 +245,7 @@ belongs to a feature there, or under `infrastructure`.
 | `profile.rename` | ✓ | – | – |
 | `profile.serverInfo` | ✓ | – | – |
 | `profile.switch` | ✓ | – | – |
+| `reminder.due` | ✓ | – | – |
 | `system.openURL` | ✓ | – | – |
 | `tags.list` | – | ✓ | – |
 | `translate.html` | ✓ | – | – |
@@ -231,4 +258,4 @@ belongs to a feature there, or under `infrastructure`.
 
 | | Desktop & Web | GNOME | Mobile |
 |---|:---:|:---:|:---:|
-| Features supported | 123 of 126 | 119 of 126 | 97 of 126 |
+| Features supported | 140 of 143 | 136 of 143 | 114 of 143 |

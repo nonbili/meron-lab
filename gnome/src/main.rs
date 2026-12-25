@@ -22,6 +22,14 @@ mod boards;
 mod browser_sign_in;
 mod calendar_accounts;
 mod calendars;
+mod chat_bubble;
+mod chat_compose;
+mod chat_dialogs;
+mod chat_list;
+mod chat_media;
+mod chat_pane;
+mod chat_text;
+mod chats;
 mod compose;
 mod connection;
 mod contact_accounts;
@@ -174,6 +182,17 @@ fn main() -> glib::ExitCode {
         }
     });
     app.add_action(&reminded);
+    let chat = gio::SimpleAction::new(chats::SHOW_CHAT, Some(glib::VariantTy::STRING));
+    let (showing, weak) = (start.clone(), app.downgrade());
+    chat.connect_activate(move |_, target| {
+        let target = target.and_then(|target| target.get::<String>());
+        if let (Some(app), Some(target)) = (weak.upgrade(), target)
+            && let Some(w) = showing(&app)
+        {
+            w.show_notified_chat(&target);
+        }
+    });
+    app.add_action(&chat);
     let opening = start.clone();
     app.connect_activate(move |app| {
         start(app);
@@ -311,6 +330,7 @@ struct Window {
     /// The mail view's header bar, over the list and the reading pane.
     mail_header: adw::HeaderBar,
     board: board::Board,
+    chats: chats::Chats,
     /// The side panel on the right, and what it shows ("" when closed).
     side: adw::OverlaySplitView,
     panels: panels::Panels,
@@ -685,6 +705,8 @@ impl Window {
         // space beside the strip; each has the buttons at its top right.
         let board = board::Board::new();
         board.header.pack_end(&tools(&menu, false));
+        let chats = chats::Chats::new();
+        chats.view.header.pack_end(&tools(&menu, false));
         let panels = panels::Panels::new();
         panels.full_header.pack_end(&tools(&menu, false));
         panels.full_header.pack_end(&panels.full_actions);
@@ -699,6 +721,7 @@ impl Window {
         mail_view.set_content(Some(&resizable(&inner, &thread_page)));
         views.add_named(&mail_view, Some("mail"));
         views.add_named(&board.root, Some("board"));
+        views.add_named(&chats.view.root, Some("chats"));
         views.add_named(&panels.full, Some("calendar"));
 
         // The bar for conversations picked together goes below the views.
@@ -806,6 +829,7 @@ impl Window {
             adw::LengthUnit::Sp,
         ));
         narrow.add_setter(&inner, "collapsed", Some(&true.to_value()));
+        narrow.add_setter(&chats.view.split, "collapsed", Some(&true.to_value()));
         narrow.add_setter(&side, "collapsed", Some(&true.to_value()));
         window.add_breakpoint(narrow);
 
@@ -881,6 +905,7 @@ impl Window {
             mail_search,
             search_all: Cell::new(false),
             board,
+            chats,
             side,
             panels,
             panel_action,
@@ -910,6 +935,7 @@ impl Window {
             _ => glib::Propagation::Proceed,
         });
         this.wire_board();
+        this.wire_chats();
         this.wire_mail_search();
         this.wire_panels();
         this.wire_outbox();
@@ -959,6 +985,7 @@ impl Window {
                             w.blocked.set(false);
                             if event == "ready" {
                                 w.start_assistants();
+                                w.load_chats();
                             }
                         }
                     }
@@ -1017,6 +1044,31 @@ impl Window {
                             w.scheduled_sent(&detail);
                         }
                     }
+                    "chat.changed" => {
+                        if let Some(w) = w.upgrade() {
+                            w.chat_changed(&detail);
+                        }
+                    }
+                    "chat.arrived" => {
+                        if let Some(w) = w.upgrade() {
+                            w.chat_arrived(&detail);
+                        }
+                    }
+                    "chat.settled" => {
+                        if let Some(w) = w.upgrade() {
+                            w.chat_settled(&detail);
+                        }
+                    }
+                    "chat.typing" => {
+                        if let Some(w) = w.upgrade() {
+                            w.chat_typing(&detail);
+                        }
+                    }
+                    "chat.refused" => {
+                        if let Some(w) = w.upgrade() {
+                            w.chat_refused(&detail);
+                        }
+                    }
                     "mail.syncError" => {
                         if let Some(w) = w.upgrade() {
                             w.sync_failed(&detail);
@@ -1044,6 +1096,10 @@ impl Window {
                     name: str_of(&account, "display_name"),
                     feeds: is_feeds(&account),
                 },
+                Some(views::Rail::Chats) => return w.show_chats_of(""),
+                Some(views::Rail::Chat(account)) => {
+                    return w.show_chats_of(&str_of(&account, "id"));
+                }
                 None => return,
             };
             w.show_mailbox(mailbox);
@@ -1330,7 +1386,16 @@ impl Window {
         }
         let board = self.on_board().then(|| self.board.shown.borrow().clone());
         let mailbox = self.mailbox.borrow();
+        let chats = self.on_chats().then(|| {
+            let listed = self.chats.listed_account();
+            let id = listed.map(|account| str_of(&account, "id"));
+            // One left out of the strip is among all chats.
+            id.filter(|id| !self.prefs.hides(id)).unwrap_or_default()
+        });
         let is_shown = |item: &views::Rail| match (item, &board, &*mailbox) {
+            (views::Rail::Chats, ..) => chats.as_deref() == Some(""),
+            (views::Rail::Chat(item), ..) => chats.as_ref() == Some(&str_of(item, "id")),
+            _ if chats.is_some() => false,
             (views::Rail::Board(item), Some(shown), _) => str_of(item, "id") == *shown,
             (views::Rail::View(item), None, Mailbox::View { id, .. })
             | (views::Rail::Account(item), None, Mailbox::Account { id, .. }) => {
@@ -1436,6 +1501,19 @@ impl Window {
         let unified = mailbox_row(&inbox_icon, "Unified inbox", unread_in(None));
         unified.set_visible(self.prefs.unified());
         self.mailboxes.append(&unified);
+        let chat_accounts = self.chats.accounts.borrow();
+        let badge = |unread: u64| if self.prefs.badges() { unread } else { 0 };
+        let chats_icon = gtk::Image::from_icon_name("chat-message-new-symbolic");
+        chats_icon.set_pixel_size(20);
+        let chats = mailbox_row(&chats_icon, "Chats", badge(self.chats.unread()));
+        // With several accounts, or where one has no icon of its own.
+        chats.set_visible(
+            chat_accounts.len() > 1
+                || chat_accounts
+                    .iter()
+                    .any(|account| self.prefs.hides(&str_of(account, "id"))),
+        );
+        self.mailboxes.append(&chats);
         for view in self.prefs.views() {
             let counted = self.board.unreads.borrow();
             let unread = counted.get(&str_of(&view, "id")).copied().unwrap_or(0);
@@ -1472,6 +1550,17 @@ impl Window {
             row.set_visible(!self.prefs.hides(&id));
             self.mailboxes.append(&row);
         }
+        for account in chat_accounts.iter() {
+            let name = str_of(account, "name");
+            let avatar = self.chat_avatar(&name, &str_of(account, "avatar"), 36);
+            let service = str_of(account, "service");
+            let title = format!("{name} · {}", chats::service_name(&service));
+            let unread = account["unread"].as_u64().unwrap_or_default();
+            let row = mailbox_row(&avatar, &title, badge(unread));
+            row.set_visible(!self.prefs.hides(&str_of(account, "id")));
+            self.mailboxes.append(&row);
+        }
+        drop(chat_accounts);
         self.select_shown_mailbox();
         if let Some(row) = focused.and_then(|index| self.mailboxes.row_at_index(index)) {
             row.grab_focus();
@@ -2644,6 +2733,7 @@ impl Window {
         // open beside the columns, so they don't read as closing the pane.
         self.mail_header.set_show_end_title_buttons(!beside);
         self.board.header.set_show_end_title_buttons(!beside);
+        self.chats.view.header.set_show_end_title_buttons(!beside);
         self.panels.full_header.set_show_end_title_buttons(!beside);
     }
 

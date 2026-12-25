@@ -16,9 +16,13 @@ pub const VIEWS: &str = "custom_views";
 /// What an item of the strip opens, in the order they stand there.
 pub enum Rail {
     Unified,
+    /// Every chat account's chats.
+    Chats,
     View(Value),
     Board(Value),
     Account(Value),
+    /// An account of a chat service.
+    Chat(Value),
 }
 
 /// A folder of an account, by their ids.
@@ -97,10 +101,13 @@ impl Window {
     pub fn rail(&self) -> Vec<Rail> {
         let boards = self.board.boards.borrow();
         let accounts = self.accounts.borrow();
-        std::iter::once(Rail::Unified)
+        let chats = self.chats.accounts.borrow();
+        [Rail::Unified, Rail::Chats]
+            .into_iter()
             .chain(self.prefs.views().into_iter().map(Rail::View))
             .chain(boards.iter().cloned().map(Rail::Board))
             .chain(accounts.iter().cloned().map(Rail::Account))
+            .chain(chats.iter().cloned().map(Rail::Chat))
             .collect()
     }
 

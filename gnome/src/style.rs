@@ -594,6 +594,118 @@ button.event-chip.more-chip {
   min-height: 12px;
 }
 
+/* Chats on other services. */
+.chat-heading {
+  padding: 6px 8px 2px 12px;
+}
+.chat-heading .mailbox-title {
+  padding: 4px 6px;
+}
+.chat-spaces {
+  padding: 4px 14px 6px;
+}
+.chat-space {
+  min-height: 24px;
+  padding: 2px 12px;
+  border-radius: 999px;
+}
+.chat-notice {
+  margin: 0 14px;
+  padding: 6px 0;
+}
+.chat-pane {
+  background-color: var(--view-bg-color);
+}
+.chat-head {
+  padding: 8px 14px;
+  border-bottom: 1px solid var(--border-color);
+}
+.chat-messages {
+  padding: 8px 18px 14px;
+}
+.chat-row {
+  margin-top: 2px;
+}
+.chat-row.first {
+  margin-top: 10px;
+}
+.chat-found {
+  background-color: color-mix(in srgb, var(--accent-bg-color) 22%, transparent);
+  border-radius: 12px;
+}
+.chat-bubble {
+  min-width: 0;
+  padding: 7px 12px 6px;
+}
+.chat-sender,
+.chat-thread {
+  min-height: 0;
+  padding: 1px 6px;
+}
+.chat-aside {
+  font-style: italic;
+}
+.chat-quote {
+  padding-left: 10px;
+  border-left: 3px solid color-mix(in srgb, currentColor 30%, transparent);
+}
+.chat-code {
+  padding: 8px 36px 8px 10px;
+}
+.chat-bubble scrolledwindow {
+  background-color: color-mix(in srgb, currentColor 7%, transparent);
+  border-radius: 8px;
+}
+.chat-copy {
+  min-width: 24px;
+  min-height: 24px;
+  padding: 2px;
+  margin: 4px;
+}
+.chat-quoted {
+  padding: 4px 10px;
+  border-radius: 6px;
+  border-left: 3px solid var(--accent-bg-color);
+  background-color: color-mix(in srgb, currentColor 5%, transparent);
+  font-weight: normal;
+}
+.chat-picture {
+  padding: 0;
+  border-radius: 10px;
+}
+.chat-awaited {
+  background-color: color-mix(in srgb, currentColor 8%, transparent);
+}
+.chat-file {
+  font-weight: normal;
+  padding: 8px 12px;
+}
+.chat-reaction {
+  min-height: 0;
+  padding: 1px 8px;
+  border-radius: 999px;
+  background-color: color-mix(in srgb, currentColor 8%, transparent);
+  font-weight: normal;
+}
+.chat-reaction.mine,
+.chat-emoji.mine {
+  background-color: color-mix(in srgb, var(--accent-bg-color) 26%, transparent);
+}
+.chat-emoji {
+  min-width: 26px;
+  padding: 2px 4px;
+  font-size: 1.15em;
+}
+.chat-gap {
+  margin: 10px 0;
+}
+.chat-foot {
+  padding: 14px 18px;
+}
+.chat-composer {
+  padding: 6px 14px 14px;
+}
+
 /* Files going out with a message, each a chip to take out again. */
 .attaching {
   margin: 0 4px;

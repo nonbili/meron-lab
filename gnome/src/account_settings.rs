@@ -168,6 +168,7 @@ impl Window {
             })
         };
         fill();
+        self.keep_chat_accounts(&page);
         dialog.add(&page);
         dialog.add(&self.general_page());
         dialog.add(&self.messages_page());
@@ -186,6 +187,7 @@ impl Window {
         dialog.connect_closed(move |_| {
             if let Some(w) = w.upgrade() {
                 w.accounts_changed.take();
+                w.chats.settings.take();
             }
         });
         dialog.present(Some(&self.window));

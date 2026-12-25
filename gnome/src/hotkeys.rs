@@ -481,6 +481,8 @@ impl Window {
         self.action("search", |w| {
             if w.on_board() {
                 w.board.search.grab_focus();
+            } else if w.on_chats() {
+                w.chats.view.focus_search();
             } else {
                 w.search.grab_focus();
             }
@@ -586,7 +588,7 @@ impl Window {
         }
         // A menu that is open has the keys.
         let in_menu = |focus: &gtk::Widget| focus.ancestor(gtk::Popover::static_type()).is_some();
-        if focus.as_ref().is_some_and(in_menu) || self.on_calendar() {
+        if focus.as_ref().is_some_and(in_menu) || self.on_calendar() || self.on_chats() {
             return false;
         }
         if key == gdk::Key::Escape && self.is_picking() {
