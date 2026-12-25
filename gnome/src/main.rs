@@ -71,6 +71,7 @@ mod readable;
 mod reader;
 mod recipients;
 mod reconnect;
+mod refresh;
 mod reminders;
 mod remote;
 mod repeat;
@@ -256,6 +257,7 @@ struct Window {
     contact_accounts_changed: RefCell<Option<Rc<dyn Fn()>>>,
     pictures: pictures::Pictures,
     key_watches: keys::Watches,
+    mail_watches: refresh::Watches,
     syncing: sync::Syncing,
     here: here::Here,
     prefs: prefs::Prefs,
@@ -824,6 +826,7 @@ impl Window {
             contact_accounts_changed: RefCell::default(),
             pictures: pictures::Pictures::default(),
             key_watches: keys::Watches::default(),
+            mail_watches: refresh::Watches::default(),
             syncing: sync::Syncing::default(),
             here,
             assistants: mcp::Assistants::default(),
@@ -945,13 +948,16 @@ impl Window {
                     }
                     "mail.newMessages" => {
                         if let Some(w) = w.upgrade() {
+                            w.conversations_changed(&detail);
                             w.new_mail(&detail);
                         }
                     }
                     // Flags changed elsewhere (read on another device, a
-                    // rule moved mail): redraw from the store.
-                    "mail.synced" => {
+                    // rule moved mail), messages an open conversation lacked,
+                    // or the server's copy of a sent one: redraw from the store.
+                    "mail.synced" | "mail.sentCopyCached" => {
                         if let Some(w) = w.upgrade() {
+                            w.conversations_changed(&detail);
                             w.mail_changed();
                         }
                     }

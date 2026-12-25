@@ -5,6 +5,8 @@
 #   private network reaches them
 # - mail only between the demo's own accounts: nothing is relayed out
 # - the demo domain and its accounts, all with DEMO_MAIL_PASSWORD
+# - mail found by any header, not so by default: Meron looks for a
+#   conversation's missing messages by Message-ID
 #
 # The container's store starts empty each time it's created: the demo's
 # daily reset is a new container.
@@ -53,7 +55,8 @@ if [ ! -f "$READY" ]; then
 		    "imap": {"name": "imap", "bind": {"[::]:143": true}, "protocol": "imap", "useTls": false},
 		    "submission": {"name": "submission", "bind": {"[::]:587": true}, "protocol": "smtp", "useTls": false}}}, "4"],
 		  ["x:Domain/set", {"create": {"domain": {"name": "$DEMO_DOMAIN"}}}, "5"],
-		  ["x:Account/set", {"create": {${accounts%,}}}, "6"]
+		  ["x:Account/set", {"create": {${accounts%,}}}, "6"],
+		  ["x:Search/set", {"update": {"singleton": {"indexEmailFields/headers": true}}}, "7"]
 		]}
 	EOF
 

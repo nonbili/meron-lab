@@ -119,6 +119,18 @@ pub fn adopt_sent_copy(id: &str, outgoing: bool, body: &str, date: i64) {
     }
 }
 
+/// Whether message `id` is a sent reply shown before the server has it.
+pub fn is_stand_in(id: &str) -> bool {
+    id.starts_with(STAND_IN_PREFIX)
+}
+
+/// Whether a server's copy with `body` says what was sent, `said`.
+pub fn copy_says(body: &str, said: &str) -> bool {
+    let (body, said) = (comparable(body), comparable(said));
+    let said = said.trim();
+    !said.is_empty() && says_first(body.trim_start(), said)
+}
+
 /// `text` with "\r\n" line ends as "\n" and no spaces ending a line: how a
 /// server may store what was sent differs in these.
 fn comparable(text: &str) -> String {
@@ -1043,6 +1055,54 @@ impl Bodies {
             let value = top - covered_top - (room - height) / 2.0;
             adjustment.set_value(value.clamp(0.0, adjustment.upper() - adjustment.page_size()));
         }
+    }
+
+    /// The first of `rows` on screen, and how far down the view it is, unless
+    /// the view keeps to its end: for `keep_place`, once drawn anew.
+    pub fn place(&self, rows: &[(String, glib::WeakRef<gtk::Box>)]) -> Option<(String, f32)> {
+        let scroll = self.scroll.upgrade().filter(|_| !self.pinned.get())?;
+        let covered = self.top_cover.get() as f32;
+        rows.iter().find_map(|(id, row)| {
+            let row = row.upgrade().filter(|row| row.is_mapped())?;
+            let bounds = row.compute_bounds(&scroll)?;
+            (bounds.y() + bounds.height() > covered).then(|| (id.clone(), bounds.y()))
+        })
+    }
+
+    /// Scrolls so `row` is as far down the view as it was, `y`, once laid
+    /// out: what came before it moves nothing on screen.
+    pub fn keep_place(&self, row: &gtk::Box, y: f32) {
+        let (scroll, row) = (self.scroll.clone(), row.downgrade());
+        let Some(shown) = scroll.upgrade() else {
+            return;
+        };
+        after_layout(&shown, move || {
+            if let (Some(scroll), Some(row)) = (scroll.upgrade(), row.upgrade())
+                && let Some(bounds) = row.compute_bounds(&scroll)
+            {
+                let adjustment = scroll.vadjustment();
+                adjustment.set_value(adjustment.value() + f64::from(bounds.y() - y));
+            }
+        });
+    }
+
+    /// Goes to the conversation's end and stays there, as what was just sent
+    /// is added to it.
+    pub fn go_to_end(self: &Rc<Self>) {
+        self.pinned.set(self.stays_at_end);
+        self.update_after_layout();
+    }
+
+    /// Whether `row` can be read to its end as the view stands: clear of what
+    /// floats over the bottom, or scrolled past.
+    pub fn shows_end_of(&self, row: &gtk::Box) -> bool {
+        let Some(scroll) = self.scroll.upgrade().filter(|_| row.is_mapped()) else {
+            return false;
+        };
+        row.compute_bounds(&scroll).is_some_and(|bounds| {
+            let bottom = scroll.height() - self.bottom_covered();
+            bounds.y() + bounds.height() <= bottom as f32 + 2.0
+        })
     }
 
     /// Keeps the conversation where it is, rather than at its end.

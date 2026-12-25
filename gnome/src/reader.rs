@@ -38,7 +38,7 @@ thread_local! {
 }
 
 /// A bubble drawn in a conversation, by its message's id.
-type Drawn = (String, glib::WeakRef<gtk::Box>);
+pub type Drawn = (String, glib::WeakRef<gtk::Box>);
 
 /// How a conversation's bubbles show their messages: the text the core reads
 /// out of them, or each message's original formatting.
@@ -105,7 +105,7 @@ impl MailThread {
     }
 }
 
-fn with(mut params: Value, extra: Value) -> Value {
+pub fn with(mut params: Value, extra: Value) -> Value {
     if let (Some(params), Some(extra)) = (params.as_object_mut(), extra.as_object()) {
         params.extend(extra.clone());
     }
@@ -223,19 +223,26 @@ impl Window {
             .unwrap_or_default();
         reply.from = from.clone();
         forward.from = from;
-        let other = messages
+        let received = messages
             .iter()
-            .find(|message| !message["outgoing"].as_bool().unwrap_or(false))
-            .map(sender_name)
-            .unwrap_or_else(|| {
-                reply
-                    .to
-                    .split('<')
-                    .next()
-                    .unwrap_or_default()
-                    .trim()
-                    .to_string()
-            });
+            .find(|message| !message["outgoing"].as_bool().unwrap_or(false));
+        // Whose picture the header shows.
+        let address = match received {
+            Some(message) => str_of(message, "from_addr"),
+            None => crate::compose::split_addresses(&reply.to)
+                .first()
+                .map(|entry| crate::compose::bare_address(entry))
+                .unwrap_or_default(),
+        };
+        let other = received.map(sender_name).unwrap_or_else(|| {
+            reply
+                .to
+                .split('<')
+                .next()
+                .unwrap_or_default()
+                .trim()
+                .to_string()
+        });
 
         let bubbles = gtk::Box::new(gtk::Orientation::Vertical, 8);
         // The view the bubbles scroll in, and what their bodies share there:
@@ -316,39 +323,84 @@ impl Window {
         };
         let formatted_first = self.shows_formatting(&ids.account);
         fill(formatted_first);
-        // Whom a message can be trusted to be from depends on the keys: it is
-        // read again as they change.
+        // Run as messages were added or changed: what else shows them.
+        let changed: Rc<RefCell<Vec<Redraw>>> = Rc::default();
+        // Read again as the core finds more of it, or more arrives; and as
+        // the keys change, which whom a message can be trusted to be from
+        // depends on.
         let watch: Rc<dyn Fn()> = {
             let (w, fill, messages) = (
                 Rc::downgrade(&self),
                 Rc::downgrade(&fill),
                 Rc::downgrade(&messages),
             );
-            let shows_formatted = shows_formatted.clone();
+            let (bodies, rows) = (Rc::downgrade(&bodies), Rc::downgrade(&rows));
+            let (changed, shows_formatted) = (Rc::downgrade(&changed), shows_formatted.clone());
+            let arrivals = Rc::new(crate::refresh::Arrivals::new(
+                w.clone(),
+                ids,
+                messages.clone(),
+                bodies.clone(),
+                rows.clone(),
+            ));
             let params = with(ids.params(), json!({ "thread_id": thread_id, "limit": 50 }));
+            // Changes come in bursts, and one read may overtake another.
+            let (queued, asked) = (Rc::new(Cell::new(false)), Rc::new(Cell::new(0u64)));
             Rc::new(move || {
-                let (Some(w), fill, messages) = (w.upgrade(), fill.clone(), messages.clone())
-                else {
+                if queued.replace(true) {
                     return;
-                };
+                }
+                let (w, fill, messages) = (w.clone(), fill.clone(), messages.clone());
+                let (bodies, rows, changed) = (bodies.clone(), rows.clone(), changed.clone());
                 let (params, shows_formatted) = (params.clone(), shows_formatted.clone());
+                let (queued, asked) = (queued.clone(), asked.clone());
+                let arrivals = arrivals.clone();
                 glib::spawn_future_local(async move {
+                    glib::timeout_future(std::time::Duration::from_millis(300)).await;
+                    queued.set(false);
+                    let Some(w) = w.upgrade() else { return };
+                    let this = asked.get() + 1;
+                    asked.set(this);
                     let Ok(read) = w.core.call("messages.thread", params).await else {
                         return;
                     };
                     let (Some(fill), Some(messages)) = (fill.upgrade(), messages.upgrade()) else {
                         return;
                     };
+                    if asked.get() != this {
+                        return;
+                    }
+                    let more = !str_of(&read, "next_cursor").is_empty();
                     let read = read["messages"].as_array().cloned().unwrap_or_default();
-                    if put_in_place(&mut messages.borrow_mut(), read) {
-                        fill(shows_formatted.get());
+                    let (merged, differs) = crate::refresh::merge(&messages.borrow(), read, more);
+                    let arrived = crate::refresh::arrived(&messages.borrow(), &merged);
+                    messages.replace(merged);
+                    arrivals.read_once_seen(arrived);
+                    if !differs {
+                        return;
+                    }
+                    let (Some(bodies), Some(rows)) = (bodies.upgrade(), rows.upgrade()) else {
+                        return;
+                    };
+                    let place = bodies.place(&rows.borrow());
+                    fill(shows_formatted.get());
+                    if let Some((id, y)) = place
+                        && let Some((_, row)) = rows.borrow().iter().find(|(of, _)| *of == id)
+                        && let Some(row) = row.upgrade()
+                    {
+                        bodies.keep_place(&row, y);
+                    }
+                    if let Some(changed) = changed.upgrade() {
+                        changed.borrow().iter().for_each(|redraw| redraw());
                     }
                 });
             })
         };
         self.watch_keys(&watch);
+        self.watch_mail(&ids.account, &watch);
+        let kept = changed.clone();
         bubbles.connect_destroy(move |_| {
-            let _ = &watch;
+            let _ = (&watch, &kept);
         });
         // Only offered when a message has formatting of its own.
         let formatting = messages
@@ -357,8 +409,18 @@ impl Window {
             .any(|message| !str_of(message, "body_html").is_empty())
             .then(|| fill.clone());
         let (header, actions, more) = self.clone().conversation_header(
-            ids, thread_id, subject, &messages, starred, &other, &reply, &forward, place,
-            formatting, stack,
+            ids,
+            thread_id,
+            subject,
+            &messages,
+            starred,
+            (&other, &address),
+            &reply,
+            &forward,
+            place,
+            formatting,
+            stack,
+            &changed,
         );
         column.append(&header);
         column.append(&bubbles);
@@ -368,19 +430,17 @@ impl Window {
         column.append(&end);
 
         // The quick reply is as wide as the conversation above it.
-        // Draws the details again, when they are open, as a reply adds to
-        // the messages; set once the details are made, below.
-        let redraw_details: Rc<RefCell<Option<Redraw>>> = Rc::default();
         let sent = {
             let (fill, messages) = (fill.clone(), messages.clone());
-            let redraw_details = redraw_details.clone();
+            let (changed, bodies) = (changed.clone(), Rc::downgrade(&bodies));
             Rc::new(move |message: Value| {
                 messages.borrow_mut().push(message);
                 fill(shows_formatted.get());
-                let redraw = redraw_details.borrow().clone();
-                if let Some(redraw) = redraw {
-                    redraw();
+                // Shown, wherever the conversation was scrolled to.
+                if let Some(bodies) = bodies.upgrade() {
+                    bodies.go_to_end();
                 }
+                changed.borrow().iter().for_each(|redraw| redraw());
             })
         };
         // As in Meron, Local Folders have no box: they send nothing
@@ -543,7 +603,7 @@ impl Window {
             .filter(|account| str_of(account, "id") == ids.account)
             .map(|account| str_of(account, "email"))
             .collect();
-        // Drawn as it opens, and as a reply is sent while it is open, from
+        // Drawn as it opens, and as the messages change while it is open, from
         // the messages as they are then.
         let redraw: Redraw = {
             let (shown, open) = (side.downgrade(), details.downgrade());
@@ -562,7 +622,7 @@ impl Window {
                 }
             })
         };
-        *redraw_details.borrow_mut() = Some(redraw.clone());
+        changed.borrow_mut().push(redraw.clone());
         let sliding = revealer.clone();
         details.connect_toggled(move |details| {
             DETAILS_OPEN.set(details.is_active());
@@ -687,12 +747,13 @@ impl Window {
         subject: &str,
         conversation: &Rc<RefCell<Vec<Value>>>,
         starred: bool,
-        other: &str,
+        (other, address): (&str, &str),
         reply: &Draft,
         forward: &Draft,
         place: Place,
         formatting: Option<ShowFormatted>,
         stack: Option<Rc<Stack>>,
+        changed: &RefCell<Vec<Redraw>>,
     ) -> (gtk::Box, gtk::Box, gtk::Box) {
         let messages = conversation.borrow();
         let messages = messages.as_slice();
@@ -703,17 +764,6 @@ impl Window {
                 let shown = shown.upgrade();
                 shown.map(|all| all.borrow().clone()).unwrap_or_default()
             }
-        };
-        let mut people: Vec<String> = Vec::new();
-        for message in messages {
-            let name = sender_name(message);
-            if !people.contains(&name) {
-                people.push(name);
-            }
-        }
-        let count = match messages.len() {
-            1 => "1 message".to_string(),
-            n => format!("{n} messages"),
         };
         let title = gtk::Label::builder()
             .label(subject)
@@ -726,10 +776,14 @@ impl Window {
         names.set_valign(gtk::Align::Center);
         names.set_hexpand(true);
         names.append(&title);
-        names.append(&label(
-            &format!("{count} · {}", people.join(", ")),
-            &["caption", "dim-label"],
-        ));
+        let summary = label(&taking_part(messages), &["caption", "dim-label"]);
+        names.append(&summary);
+        let (summary, as_changed) = (summary.downgrade(), as_shown.clone());
+        changed.borrow_mut().push(Rc::new(move || {
+            if let Some(summary) = summary.upgrade() {
+                summary.set_label(&taking_part(&as_changed()));
+            }
+        }));
         let tags = self.tag_line(&ids.account, crate::mail_actions::tags_on(messages));
         names.append(&tags.shown);
 
@@ -1099,6 +1153,7 @@ impl Window {
         let header = gtk::Box::new(gtk::Orientation::Horizontal, 12);
         header.add_css_class("conversation-head");
         let avatar = adw::Avatar::new(40, Some(other), true);
+        self.picture(&avatar, address);
         avatar.set_valign(gtk::Align::Start);
         header.append(&avatar);
         header.append(&names);
@@ -1720,19 +1775,6 @@ async fn looked_at(view: gtk::Box, seconds: u32) -> bool {
         };
     }
     true
-}
-
-/// Take in messages read again, where they are shown. Whether any changed.
-fn put_in_place(shown: &mut [Value], read: Vec<Value>) -> bool {
-    let mut changed = false;
-    for message in read {
-        let old = shown.iter_mut().find(|old| old["id"] == message["id"]);
-        if let Some(old) = old.filter(|old| **old != message) {
-            *old = message;
-            changed = true;
-        }
-    }
-    changed
 }
 
 /// Marks a quick reply with words or files in it.
@@ -2697,6 +2739,23 @@ pub(crate) fn split_at_utf16(text: &str, at: usize) -> Option<(&str, &str)> {
     thread_search::byte_at_utf16(text, at)
         .filter(|&index| index > 0 && index < text.len())
         .map(|index| text.split_at(index))
+}
+
+/// How many messages a conversation has, and who wrote them.
+fn taking_part(messages: &[Value]) -> String {
+    let mut people: Vec<String> = Vec::new();
+    for message in messages {
+        // A reply just sent from here has no name yet.
+        let name = sender_name(message);
+        if !name.is_empty() && !people.contains(&name) {
+            people.push(name);
+        }
+    }
+    let count = match messages.len() {
+        1 => "1 message".to_string(),
+        n => format!("{n} messages"),
+    };
+    format!("{count} · {}", people.join(", "))
 }
 
 pub fn sender_name(message: &Value) -> String {
