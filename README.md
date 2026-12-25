@@ -25,6 +25,26 @@ builds use `meron-dev` and release builds use `meron`. Set `MERON_CORE_BIN`
 at launch to use a different core executable. The Meron checkout is still
 needed at build time for metadata, translations and shared constants.
 
+Release builds run the core installed with them: `meron-core` beside
+`meron-gnome`, or in the `libexec` folder next to its `bin`. To install a
+release build with its desktop entry and icon, under `~/.local` unless
+given another prefix:
+
+```sh
+cargo build --release --locked --manifest-path "${MERON_DIR:-../meron}/meron-core/Cargo.toml"
+cargo build --release --locked --manifest-path gnome/Cargo.toml
+gnome/install.sh
+```
+
+`gnome/package.sh` packs the same builds as a tarball and an AppImage in
+`gnome/dist/`, for x86_64. Neither holds libraries: they need libadwaita 1.7,
+GTK 4 and WebKitGTK 6.0 on the system, as Debian 13, Fedora 42, Ubuntu 25.04
+and later have. Unpack the tarball anywhere, or into `~/.local` with
+`tar -xzf meron-gnome-linux-amd64.tar.gz -C ~/.local --strip-components=1`.
+
+An installed build uses the `meron` profile, the desktop app's own. Only one
+of the two can have it open at a time.
+
 ## Demo
 
 [demo/](demo/) runs the public demo of Meron's web version at
@@ -45,6 +65,19 @@ cargo fmt --check
 cargo test --locked
 cargo clippy --locked --all-targets -- -D warnings
 ```
+
+### Releasing
+
+The app shares its major and minor version with the Meron it is built with;
+the patch version is its own. `package.sh` refuses any other. To release:
+
+1. Set `meron.rev` to a released Meron, as told by
+   `git -C ../meron rev-parse 'vX.Y.Z^{commit}'`. The two apps share a mail
+   database, which a newer core would upgrade past what the released desktop
+   app knows, so CI refuses others.
+2. Set the version in `gnome/Cargo.toml`, and run `cargo check` for the lock file.
+3. Push a tag such as `gnome/v0.6.0`. CI builds it on Debian 13 and drafts a
+   prerelease, to be looked over and published by hand.
 
 To check staged Rust formatting and whitespace before committing, run
 `git config core.hooksPath .githooks` from the lab root.

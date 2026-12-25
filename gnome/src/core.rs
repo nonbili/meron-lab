@@ -18,6 +18,9 @@ use std::sync::{Arc, Mutex};
 
 type Pending = Arc<Mutex<HashMap<u64, async_channel::Sender<Result<Value, String>>>>>;
 
+/// Announced here, not by the core: its process has ended.
+pub const STOPPED: &str = "core.stopped";
+
 pub struct Core {
     /// The profile the core works on, for the files it keeps beside it.
     pub profile: Profile,
@@ -27,17 +30,44 @@ pub struct Core {
     stdin: Mutex<ChildStdin>,
     next_id: AtomicU64,
     pending: Pending,
+    /// Closed once the core is up, or won't be: until then it takes only what
+    /// `answered_early` names, and refuses or holds the rest.
+    starting: async_channel::Receiver<()>,
+}
+
+/// What the core answers while it still waits to open the store.
+fn answered_early(method: &str) -> bool {
+    matches!(method, "store.askOtherToQuit" | "store.openNewer")
+}
+
+/// The core to run: `MERON_CORE_BIN` when set. A development build then takes
+/// the debug build in the Meron checkout, any other the one installed with it.
+pub fn binary() -> PathBuf {
+    if let Some(bin) = std::env::var_os("MERON_CORE_BIN") {
+        return bin.into();
+    }
+    #[cfg(debug_assertions)]
+    return PathBuf::from(env!("MERON_DIR")).join("meron-core/target/debug/meron-core");
+    #[cfg(not(debug_assertions))]
+    installed(&std::env::current_exe().unwrap_or_default())
+}
+
+/// The core installed with the app at `exe`: beside it, or in the libexec
+/// folder next to its bin.
+#[cfg(any(test, not(debug_assertions)))]
+fn installed(exe: &Path) -> PathBuf {
+    let bin = exe.parent().unwrap_or(Path::new("/"));
+    let beside = bin.join("meron-core");
+    if beside.is_file() {
+        return beside;
+    }
+    let prefix = bin.parent().unwrap_or(Path::new("/"));
+    prefix.join("libexec/meron-core")
 }
 
 impl Core {
-    /// Start the core on the given profile. Uses `MERON_CORE_BIN` when set,
-    /// else the debug build in the Meron checkout.
-    pub fn start(profile: Profile) -> std::io::Result<Arc<Core>> {
-        let bin = std::env::var_os("MERON_CORE_BIN")
-            .map(PathBuf::from)
-            .unwrap_or_else(|| {
-                PathBuf::from(env!("MERON_DIR")).join("meron-core/target/debug/meron-core")
-            });
+    /// Start the core at `bin` (see `binary`) on the given profile.
+    pub fn start(bin: &Path, profile: Profile) -> std::io::Result<Arc<Core>> {
         let mut child = Command::new(bin)
             .env("MERON_CORE_DB", &profile.db)
             .env("MERON_MEDIA_DIR", &profile.media)
@@ -57,6 +87,7 @@ impl Core {
 
         let reader_pending = pending.clone();
         let (announce, events) = async_channel::unbounded();
+        let (up, starting) = async_channel::bounded::<()>(1);
         std::thread::spawn(move || {
             for line in BufReader::new(stdout).lines() {
                 let Ok(line) = line else { break };
@@ -65,6 +96,9 @@ impl Core {
                 };
                 let Some(id) = message.get("id").and_then(Value::as_u64) else {
                     if let Some(event) = message.get("event").and_then(Value::as_str) {
+                        if matches!(event, "ready" | "core.fatal") {
+                            up.close();
+                        }
                         let detail = message.get("detail").cloned().unwrap_or(Value::Null);
                         let _ = announce.send_blocking((event.to_string(), detail));
                     }
@@ -83,10 +117,12 @@ impl Core {
                 };
                 let _ = reply.send_blocking(outcome);
             }
-            // The core is gone: fail whatever is still waiting.
+            // The core is gone: fail whatever is still waiting, and say so.
+            up.close();
             for (_, reply) in reader_pending.lock().unwrap().drain() {
                 let _ = reply.send_blocking(Err("the core stopped".into()));
             }
+            let _ = announce.send_blocking((STOPPED.to_string(), Value::Null));
         });
 
         Ok(Arc::new(Core {
@@ -96,10 +132,15 @@ impl Core {
             stdin: Mutex::new(stdin),
             next_id: AtomicU64::new(1),
             pending,
+            starting,
         }))
     }
 
     pub async fn call(&self, method: &str, params: Value) -> Result<Value, String> {
+        if !answered_early(method) {
+            // Nothing is ever sent: this ends as the channel is closed.
+            let _ = self.starting.recv().await;
+        }
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let (reply, response) = async_channel::bounded(1);
         self.pending.lock().unwrap().insert(id, reply);
@@ -290,6 +331,71 @@ impl Profile {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_installed_core_is_beside_the_app_or_in_libexec() {
+        assert_eq!(
+            installed(Path::new("/none/bin/meron-gnome")),
+            Path::new("/none/libexec/meron-core")
+        );
+        let dir = std::env::temp_dir().join(format!("meron-core-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("meron-core"), "").unwrap();
+        let found = installed(&dir.join("meron-gnome"));
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(found, dir.join("meron-core"));
+    }
+
+    /// A core that isn't up yet, played by a shell script.
+    #[test]
+    fn calls_wait_until_the_core_is_up() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("meron-gate-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let bin = dir.join("core");
+        // Takes the choice first, whatever else was called before it.
+        let script = r#"#!/bin/sh
+echo '{"event":"core.newerSchema","detail":{}}'
+read -r line
+case "$line" in *store.openNewer*) ;; *) exit 1 ;; esac
+echo '{"id":1,"result":"opened"}'
+echo '{"event":"ready","detail":{}}'
+read -r line
+echo '{"id":2,"result":"listed"}'
+"#;
+        std::fs::write(&bin, script).unwrap();
+        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let profile = Profile {
+            db: dir.join("meron.db"),
+            media: dir.join("cache/attachments"),
+            secure_media: dir.join("secure-media"),
+            user_media: dir.join("media"),
+            window_state: dir.join("gnome-window.json"),
+        };
+        let core = Core::start(&bin, profile).unwrap();
+        let context = gtk::glib::MainContext::new();
+        let (listing, opening) = (core.clone(), core.clone());
+        let listed = context
+            .with_thread_default(|| {
+                let listed = context
+                    .spawn_local(async move { listing.call("account.list", json!({})).await });
+                let opened = context.block_on(async move {
+                    // Lets the other call go first.
+                    gtk::glib::timeout_future(std::time::Duration::from_millis(50)).await;
+                    opening.call("store.openNewer", json!({})).await
+                });
+                assert_eq!(opened, Ok(json!("opened")));
+                context.block_on(listed).unwrap()
+            })
+            .unwrap();
+        assert_eq!(listed, Ok(json!("listed")));
+        let mut told = Vec::new();
+        while let Ok((event, _)) = core.events.recv_blocking() {
+            told.push(event);
+        }
+        assert_eq!(told, ["core.newerSchema", "ready", STOPPED]);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 
     #[test]
     fn media_file_stays_inside_media_folders() {

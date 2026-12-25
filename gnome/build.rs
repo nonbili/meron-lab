@@ -10,7 +10,7 @@ fn main() {
     println!("cargo:rustc-env=MERON_DIR={}", root.display());
 
     glib_build_tools::compile_resources(
-        &[root.join("metadata/flatpak")],
+        &[root.join("metadata/flatpak"), PathBuf::from("data/icons")],
         "data/meron.gresource.xml",
         "meron.gresource",
     );

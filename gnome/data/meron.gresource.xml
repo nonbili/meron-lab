@@ -1,7 +1,14 @@
 <?xml version="1.0" encoding="UTF-8"?>
-<!-- Meron's AppStream metadata, which the About dialog is built from. -->
+<!-- Meron's AppStream metadata, which the About dialog is built from, and the
+     icons the icon theme may lack. -->
 <gresources>
   <gresource prefix="/jp/nonbili/meron">
     <file alias="metainfo.xml">jp.nonbili.meron.metainfo.xml</file>
+  </gresource>
+  <gresource prefix="/jp/nonbili/meron/icons">
+    <file alias="512x512/apps/jp.nonbili.meron.gnome.png">jp.nonbili.meron.png</file>
+    <file alias="scalable/actions/meron-rules-symbolic.svg">meron-rules-symbolic.svg</file>
+    <file alias="scalable/actions/meron-search-options-symbolic.svg">meron-search-options-symbolic.svg</file>
+    <file alias="scalable/actions/meron-tag-symbolic.svg">meron-tag-symbolic.svg</file>
   </gresource>
 </gresources>

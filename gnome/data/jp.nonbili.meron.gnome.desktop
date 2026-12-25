@@ -1,0 +1,13 @@
+[Desktop Entry]
+Name=Meron GNOME
+GenericName=Mail Client
+Comment=Chat-style email with boards
+Exec=meron-gnome %U
+Type=Application
+Terminal=false
+StartupNotify=true
+Categories=GNOME;GTK;Network;Email;Feed;
+Keywords=mail;email;chat;calendar;tasks;contacts;rss;
+Icon=jp.nonbili.meron.gnome
+MimeType=x-scheme-handler/mailto;message/rfc822;
+X-GNOME-UsesNotifications=true

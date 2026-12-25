@@ -1,0 +1,96 @@
+name: GNOME release
+
+# A tag like gnome/v0.6.0 drafts a release; run by hand, it only builds.
+on:
+  push:
+    tags:
+      - 'gnome/v*'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    # The oldest distribution with libadwaita 1.7: what is built here runs on
+    # any with that and a glibc as new.
+    container: debian:trixie
+    timeout-minutes: 60
+    defaults:
+      run:
+        shell: bash
+        working-directory: meron-lab/gnome
+    steps:
+      - name: Install build dependencies
+        working-directory: /
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends \
+            build-essential ca-certificates curl desktop-file-utils file git perl pkg-config \
+            protobuf-compiler libprotobuf-dev libdbus-1-dev libgtk-4-dev libadwaita-1-dev libwebkitgtk-6.0-dev
+      - uses: actions/checkout@v7
+        with:
+          path: meron-lab
+      - id: meron
+        run: echo "rev=$(cat ../meron.rev)" >> "$GITHUB_OUTPUT"
+      - uses: actions/checkout@v7
+        with:
+          repository: nonbili/meron
+          ref: ${{ steps.meron.outputs.rev }}
+          path: meron
+          fetch-depth: 0
+      - name: Check the tag against the version
+        if: github.ref_type == 'tag'
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
+          if [[ $TAG != "gnome/v$version" ]]; then
+            echo "::error::$TAG doesn't match version $version in Cargo.toml"
+            exit 1
+          fi
+      # The app shares its mail database with the desktop app. A core newer
+      # than any released would upgrade it past what the desktop app knows.
+      - name: Check that the pinned Meron is released
+        if: github.ref_type == 'tag'
+        working-directory: meron
+        run: |
+          git config --global --add safe.directory "$PWD"
+          if [[ -z $(git tag --list 'v*' --contains HEAD) ]]; then
+            echo "::error::meron.rev is newer than every Meron release; release Meron first"
+            exit 1
+          fi
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            meron-lab/gnome
+            meron/meron-core
+      - run: cargo build --release --locked --manifest-path ../../meron/meron-core/Cargo.toml
+      - run: cargo test --release --locked
+      - run: cargo build --release --locked
+      - run: ./package.sh
+      - uses: actions/upload-artifact@v7
+        with:
+          name: meron-gnome
+          path: meron-lab/gnome/dist/meron-gnome-linux-*
+          if-no-files-found: error
+
+  release:
+    if: github.ref_type == 'tag'
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          name: meron-gnome
+      - name: Draft the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --verify-tag --draft \
+            --title "Meron GNOME ${TAG#gnome/v}" --generate-notes meron-gnome-linux-*

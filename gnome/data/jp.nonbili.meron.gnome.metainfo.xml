@@ -1,0 +1,32 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<component type="desktop-application">
+  <id>jp.nonbili.meron.gnome</id>
+
+  <name>Meron GNOME</name>
+  <summary>Chat-style email with boards</summary>
+
+  <developer id="jp.nonbili">
+    <name>Nonbili Inc.</name>
+  </developer>
+
+  <metadata_license>CC-BY-SA-4.0</metadata_license>
+  <project_license>AGPL-3.0-or-later</project_license>
+
+  <description>
+    <p>A native GNOME version of Meron, the email client with a unified inbox, kanban boards and chat view.</p>
+    <p>It also reads feeds, keeps calendars, tasks and contacts, and encrypts mail with OpenPGP.</p>
+  </description>
+
+  <launchable type="desktop-id">jp.nonbili.meron.gnome.desktop</launchable>
+  <provides>
+    <binary>meron-gnome</binary>
+  </provides>
+
+  <url type="homepage">https://github.com/nonbili/meron-lab</url>
+  <url type="bugtracker">https://github.com/nonbili/meron-lab/issues</url>
+  <url type="vcs-browser">https://github.com/nonbili/meron-lab</url>
+
+  <content_rating type="oars-1.1">
+    <content_attribute id="social-chat">intense</content_attribute>
+  </content_rating>
+</component>

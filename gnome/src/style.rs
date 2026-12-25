@@ -727,12 +727,11 @@ button.event-chip.more-chip {
 
 pub fn load() {
     // The app's own icons, such as the search options' sliders, which
-    // GNOME's icon theme has no match for, and Meron's app icon, which the
-    // app uses straight from the repository as it isn't installed.
+    // GNOME's icon theme has no match for, and Meron's app icon, which isn't
+    // installed when run from a build.
     if let Some(display) = gtk::gdk::Display::default() {
         let theme = gtk::IconTheme::for_display(&display);
-        theme.add_search_path(concat!(env!("CARGO_MANIFEST_DIR"), "/data/icons"));
-        theme.add_search_path(concat!(env!("MERON_DIR"), "/metadata/flatpak"));
+        theme.add_resource_path("/jp/nonbili/meron/icons");
     }
     let provider = gtk::CssProvider::new();
     provider.load_from_string(CSS);

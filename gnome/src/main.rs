@@ -82,6 +82,7 @@ mod shortcuts;
 mod sign_in;
 mod signature;
 mod stack;
+mod startup;
 mod style;
 mod sync;
 mod sync_setup;
@@ -123,8 +124,9 @@ const PROFILE: &str = if cfg!(debug_assertions) {
 /// The app's name where people see it: in notifications, and to the other
 /// Meron apps waiting for the accounts.
 pub const APP_NAME: &str = "Meron GNOME";
-/// Meron's app icon, as installed into the icon theme with the app.
-const ICON_NAME: &str = "jp.nonbili.meron";
+/// Meron's app icon, bundled, and installed into the icon theme with the app:
+/// under the app's ID, the only names Flatpak lets the shell see.
+const ICON_NAME: &str = "jp.nonbili.meron.gnome";
 
 /// The widest a conversation's cards get, for comfortable reading.
 const READABLE_WIDTH: i32 = 820;
@@ -160,14 +162,18 @@ fn main() -> glib::ExitCode {
                 return Some(w);
             }
             let profile = Profile::named(&std::env::var("MERON_PROFILE").unwrap_or(PROFILE.into()));
-            match Core::start(profile) {
+            // What a start that failed left.
+            app.windows().iter().for_each(|window| window.close());
+            let bin = core::binary();
+            match Core::start(&bin, profile) {
                 Ok(core) => {
                     let w = Window::build(app, core);
                     main.replace(Rc::downgrade(&w));
                     Some(w)
                 }
                 Err(err) => {
-                    eprintln!("meron-gnome: cannot start meron-core: {err}");
+                    eprintln!("meron-gnome: cannot start {}: {err}", bin.display());
+                    startup::cannot_start(app, &bin, &err);
                     None
                 }
             }
@@ -264,7 +270,7 @@ struct Window {
     translations: translation::Translations,
     /// Quitting for good, not only closing the window.
     quitting: Cell<bool>,
-    /// Another Meron app has the accounts, so there is nothing to go on with.
+    /// The core can't work (see startup.rs), so there is nothing to go on with.
     blocked: Cell<bool>,
     /// New mail is encrypted once everyone it goes to has a key.
     locks_when_possible: Cell<bool>,
@@ -753,32 +759,7 @@ impl Window {
         let toasts = adw::ToastOverlay::new();
         toasts.set_child(Some(&panes));
 
-        // While another Meron app has the accounts open, the core waits for
-        // it to quit; the window says so instead of loading forever, and can
-        // ask that app to quit, which may be running with no window.
-        let waiting = adw::StatusPage::builder()
-            .icon_name("window-new-symbolic")
-            .build();
-        let cancel = gtk::Button::builder()
-            .label("Cancel")
-            .css_classes(["pill"])
-            .build();
-        let quit_other = gtk::Button::builder()
-            .css_classes(["pill", "suggested-action"])
-            .build();
-        let choices = gtk::Box::new(gtk::Orientation::Horizontal, 12);
-        choices.set_halign(gtk::Align::Center);
-        choices.append(&cancel);
-        choices.append(&quit_other);
-        waiting.set_child(Some(&choices));
-        let screens = gtk::Stack::builder()
-            .transition_type(gtk::StackTransitionType::Crossfade)
-            .build();
-        screens.add_named(&toasts, Some("app"));
-        screens.add_named(&waiting, Some("waiting"));
-        // For what the waiting page has to say, the app's own being hidden.
-        let notices = adw::ToastOverlay::new();
-        notices.set_child(Some(&screens));
+        let startup = startup::Startup::new(&toasts, core.clone());
 
         // Before the window is there, so it never shows in the other colors.
         let here = here::Here::load(core.profile.here());
@@ -794,26 +775,9 @@ impl Window {
             .maximized(state.maximised)
             .width_request(window_state::MIN_WIDTH)
             .height_request(window_state::MIN_HEIGHT)
-            .content(&notices)
+            .content(&startup.notices)
             .build();
         window_state::track(&window, state, state_path);
-        let closing = window.clone();
-        cancel.connect_clicked(move |_| closing.close());
-        let (asker, shown) = (core.clone(), notices.clone());
-        quit_other.connect_clicked(move |button| {
-            // Stays off on success: the other app quits, and `ready` follows.
-            button.set_sensitive(false);
-            let (asker, button, shown) = (asker.clone(), button.clone(), shown.clone());
-            glib::spawn_future_local(async move {
-                if asker.call("store.askOtherToQuit", json!({})).await.is_err() {
-                    shown.add_toast(adw::Toast::new(
-                        "The other app couldn't be asked to quit. Please quit it yourself.",
-                    ));
-                    button.set_sensitive(true);
-                }
-            });
-        });
-
         // Below Meron's width for it, the side panel slides over the rest
         // instead of standing beside it.
         let medium = adw::Breakpoint::new(adw::BreakpointCondition::new_length(
@@ -948,30 +912,20 @@ impl Window {
         glib::spawn_future_local(async move {
             while let Ok((event, detail)) = events.recv().await {
                 match event.as_str() {
-                    "core.inUse" => {
-                        let app = detail["app"]
-                            .as_str()
-                            .map(str::trim)
-                            .filter(|app| !app.is_empty());
-                        waiting.set_title(&match app {
-                            Some(app) => format!("{app} is already running"),
-                            None => "Another Meron app is already running".to_string(),
-                        });
-                        waiting.set_description(Some(&match app {
-                            Some(app) => format!(
-                                "Only one Meron app can use your accounts at a time. Quit {app} to continue."
-                            ),
-                            None => "Only one Meron app can use your accounts at a time. Quit it to continue."
-                                .to_string(),
-                        }));
-                        quit_other.set_label(&match app {
-                            Some(app) => format!("Quit {app}"),
-                            None => "Quit the Other App".to_string(),
-                        });
-                        screens.set_visible_child_name("waiting");
+                    "core.inUse" | "core.newerSchema" | "core.fatal" | core::STOPPED => {
+                        match event.as_str() {
+                            "core.inUse" => startup.in_use(&detail),
+                            "core.newerSchema" => startup.newer(&detail),
+                            "core.fatal" => startup.fatal(&detail),
+                            _ => startup.stopped(),
+                        }
                         if let Some(w) = w.upgrade() {
                             w.blocked.set(true);
                             w.stop_assistants();
+                            // Closed, the app may be running with no window.
+                            if event == core::STOPPED {
+                                w.window.present();
+                            }
                         }
                     }
                     // Another Meron app waits for the accounts, and was told
@@ -981,14 +935,12 @@ impl Window {
                             w.quit();
                         }
                     }
-                    "ready" | "core.fatal" => {
-                        screens.set_visible_child_name("app");
+                    "ready" => {
+                        startup.show_app();
                         if let Some(w) = w.upgrade() {
                             w.blocked.set(false);
-                            if event == "ready" {
-                                w.start_assistants();
-                                w.load_chats();
-                            }
+                            w.start_assistants();
+                            w.load_chats();
                         }
                     }
                     "mail.newMessages" => {
@@ -3361,6 +3313,15 @@ fn about_dialog() -> adw::AboutDialog {
         "/jp/nonbili/meron/metainfo.xml",
         info["productVersion"].as_str(),
     );
+    // Not the name in the metadata, which is the desktop app's.
+    about.set_application_icon(ICON_NAME);
+    // This app's own version, and the Meron it was built with, whose release
+    // notes are shown.
+    about.set_version(&format!(
+        "{} (Meron {})",
+        env!("CARGO_PKG_VERSION"),
+        app_version()
+    ));
     if let Some(comments) = info["comments"].as_str() {
         about.set_comments(comments);
     }
