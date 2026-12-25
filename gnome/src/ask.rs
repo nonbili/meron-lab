@@ -344,17 +344,22 @@ pub type Choice<'a> = (&'a str, Rc<dyn Fn()>);
 
 /// A "More" button whose popover lists what can be done.
 pub fn menu(icon: &str, tooltip: &str, items: Vec<Choice>) -> gtk::MenuButton {
-    let choices = gtk::Box::new(gtk::Orientation::Vertical, 0);
-    let popover = gtk::Popover::builder()
-        .child(&choices)
-        .has_arrow(false)
-        .build();
-    let button = gtk::MenuButton::builder()
+    let popover = popover(items);
+    gtk::MenuButton::builder()
         .icon_name(icon)
         .tooltip_text(tooltip)
         .valign(gtk::Align::Center)
         .popover(&popover)
         .css_classes(["flat", "circular"])
+        .build()
+}
+
+/// The list of what can be done, to pop up from a button.
+pub fn popover(items: Vec<Choice>) -> gtk::Popover {
+    let choices = gtk::Box::new(gtk::Orientation::Vertical, 0);
+    let popover = gtk::Popover::builder()
+        .child(&choices)
+        .has_arrow(false)
         .build();
     for (text, run) in items {
         let item = gtk::Button::builder()
@@ -370,7 +375,7 @@ pub fn menu(icon: &str, tooltip: &str, items: Vec<Choice>) -> gtk::MenuButton {
         });
         choices.append(&item);
     }
-    button
+    popover
 }
 
 impl Window {

@@ -771,7 +771,10 @@ impl Window {
         };
         let all_feeds = thread["all_feeds"] == true;
         if is_feed_thread(thread) {
-            let mut groups = vec![vec![read], vec![tab, select]];
+            let mut groups = vec![vec![read], vec![select]];
+            if self.prefs.tabs() {
+                groups[1].insert(0, tab);
+            }
             if !all_feeds {
                 groups[0].push(star);
                 groups.push(self.feed_choices(thread));
@@ -785,7 +788,10 @@ impl Window {
             return vec![vec![tab]];
         };
         let local = ids.account == "local";
-        let mut marks = vec![read, star, ("Add to Tasks", run(|w, t| w.file_task(t)))];
+        let mut marks = vec![read, star];
+        if self.prefs.tasks() {
+            marks.push(("Add to Tasks", run(|w, t| w.file_task(t))));
+        }
         if !local {
             marks.push((
                 "Tags…",
@@ -797,8 +803,7 @@ impl Window {
                 }),
             ));
         }
-        let open = vec![
-            tab,
+        let mut open = vec![
             (
                 "Open in New Window",
                 run(|w, t| {
@@ -810,12 +815,15 @@ impl Window {
             ),
             select,
         ];
+        if self.prefs.tabs() {
+            open.insert(0, tab);
+        }
         let role = str_of(thread, "folder_role");
         let mut places = vec![("Save as File…", run(|w, t| w.save_threads(vec![t.clone()])))];
         if place.archivable {
             places.push(("Archive", run(|w, t| w.do_to(t, Deed::Archive))));
         }
-        if !local && role != "junk" && role != "drafts" {
+        if place.spammable {
             places.push(("Mark as Spam", run(Window::mark_spam)));
         }
         let (w, moved, spot) = (Rc::downgrade(self), thread.clone(), *spot);
@@ -879,7 +887,7 @@ impl Window {
         });
     }
 
-    fn mark_spam(self: &Rc<Self>, thread: &Value) {
+    pub fn mark_spam(self: &Rc<Self>, thread: &Value) {
         let (w, thread) = (self.clone(), thread.clone());
         glib::spawn_future_local(async move {
             let account = str_of(&thread, "account_id");

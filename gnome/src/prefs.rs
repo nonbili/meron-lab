@@ -27,7 +27,19 @@ pub const WEEK_NUMBERS: &str = "calendar_week_numbers";
 pub const DARK_BODIES: &str = "dark_message_bodies";
 pub const MESSAGE_SCALE: &str = "message_font_scale";
 
-const KEYS: [&str; 17] = [
+pub const FOOTER: &str = "conversation_footer";
+pub const TABS: &str = "conversation_tabs";
+pub const LONG_WHOLE: &str = "chat_full_messages";
+pub const LONG_SCROLLS: &str = "chat_scroll_long_messages";
+pub const FITS_WIDE: &str = "auto_fit_messages";
+pub const MESSAGE_FONT: &str = "message_font_family";
+pub const CALENDAR: &str = "calendar_enabled";
+pub const TASKS: &str = "tasks_enabled";
+
+pub const LAYOUT: &str = "conversation_layout";
+pub const TOOLBAR: &str = "conversation_toolbar";
+
+const KEYS: [&str; 27] = [
     crate::hotkeys::OVERRIDES,
     READ_AFTER,
     QUOTE,
@@ -45,18 +57,92 @@ const KEYS: [&str; 17] = [
     WEEK_NUMBERS,
     DARK_BODIES,
     MESSAGE_SCALE,
+    FOOTER,
+    TABS,
+    LONG_WHOLE,
+    LONG_SCROLLS,
+    FITS_WIDE,
+    MESSAGE_FONT,
+    CALENDAR,
+    TASKS,
+    LAYOUT,
+    TOOLBAR,
 ];
+
+/// What can stand at the top of a conversation, by Meron's names, in the
+/// order those that don't are listed.
+const TOOLS: [(&str, &str); 8] = [
+    ("archive", "Archive"),
+    ("spam", "Mark as Spam"),
+    ("delete", "Delete"),
+    ("tasks", "Add to Tasks"),
+    ("star", "Star"),
+    ("print", "Print"),
+    ("saveEml", "Save as File"),
+    ("openInNewWindow", "Open in New Window"),
+];
+const USUAL_TOOLS: [&str; 4] = ["archive", "delete", "tasks", "star"];
 
 /// The seconds Meron offers before an open conversation counts as read.
 const READ_CHOICES: [i64; 6] = [0, 1, 2, 3, 5, -1];
 const SUGGEST_CHOICES: [&str; 3] = ["everyone", "written", "none"];
 const SCALES: [i64; 9] = [80, 90, 100, 110, 125, 150, 200, 300, 400];
 
+const FOOTERS: [&str; 3] = ["reply", "actions", "none"];
+/// The fonts Meron offers for messages by a name of its own, with what each
+/// is here, as CSS and as Pango take them. Any other is a font's own name.
+const FONTS: [(&str, &str, &str); 4] = [
+    ("system", "System", "system-ui, sans-serif"),
+    ("helvetica", "Helvetica", "Helvetica Neue, Helvetica, Arial"),
+    ("georgia", "Georgia", "Georgia, Times New Roman, serif"),
+    ("mono", "Monospace", "monospace"),
+];
+
 thread_local!(static SCALE: Cell<f64> = const { Cell::new(1.0) });
+thread_local!(static FONT: RefCell<String> = const { RefCell::new(String::new()) });
+
+/// The fonts messages are drawn in, the first there is; empty for the usual.
+pub fn message_font() -> String {
+    FONT.with_borrow(String::clone)
+}
+
+/// A font as the setting names it, as a list of families.
+fn families(set: &str) -> String {
+    let set = set.trim();
+    let known = FONTS.iter().find(|(id, ..)| *id == set);
+    known.map_or_else(
+        // Nothing in a name may end it, in the page's style sheet.
+        || set.replace(['"', '\'', '\\', ';', '{', '}', '<', '>'], ""),
+        |(_, _, families)| families.to_string(),
+    )
+}
+
+/// `families` as CSS takes them, each name quoted unless it is a generic one.
+pub fn css_families(families: &str) -> String {
+    families
+        .split(',')
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
+        .map(|name| match name {
+            "system-ui" | "sans-serif" | "serif" | "monospace" => name.to_string(),
+            _ => format!("\"{name}\""),
+        })
+        .collect::<Vec<_>>()
+        .join(", ")
+}
 
 /// How large message bodies are drawn, for the labels that show them.
 pub fn message_scale() -> f64 {
     SCALE.get()
+}
+
+/// What becomes of a message too long to show whole, in the order offered.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub enum Long {
+    #[default]
+    Folds,
+    Scrolls,
+    Whole,
 }
 
 /// The settings as last read. One never set is missing, and has Meron's
@@ -142,6 +228,59 @@ impl Prefs {
         percent.clamp(80, 400) as f64 / 100.0
     }
 
+    /// What is at the bottom of a conversation: "reply", "actions" or "none".
+    pub fn footer(&self) -> &'static str {
+        let set = self.0.borrow()[FOOTER].clone();
+        let known = FOOTERS.into_iter().find(|footer| set == *footer);
+        known.unwrap_or("reply")
+    }
+
+    /// Whether messages stand one under the other rather than as in a chat.
+    pub fn stacks(&self) -> bool {
+        self.0.borrow()[LAYOUT] == "traditional"
+    }
+
+    /// What stands at the top of a conversation, in order.
+    pub fn toolbar(&self) -> Vec<&'static str> {
+        if !self.0.borrow()[TOOLBAR].is_array() {
+            return USUAL_TOOLS.to_vec();
+        }
+        let mut pinned = Vec::new();
+        for set in self.list(TOOLBAR) {
+            if let Some((id, _)) = TOOLS.iter().find(|(id, _)| *id == set)
+                && !pinned.contains(id)
+            {
+                pinned.push(*id);
+            }
+        }
+        pinned
+    }
+
+    /// Whether conversations open in tabs of their own.
+    pub fn tabs(&self) -> bool {
+        self.on(TABS, true)
+    }
+
+    pub fn long(&self) -> Long {
+        match (self.on(LONG_WHOLE, false), self.on(LONG_SCROLLS, false)) {
+            (true, _) => Long::Whole,
+            (_, true) => Long::Scrolls,
+            _ => Long::Folds,
+        }
+    }
+
+    pub fn fits_wide(&self) -> bool {
+        self.on(FITS_WIDE, false)
+    }
+
+    pub fn calendar(&self) -> bool {
+        self.on(CALENDAR, true)
+    }
+
+    pub fn tasks(&self) -> bool {
+        self.on(TASKS, true)
+    }
+
     pub fn hides(&self, account: &str) -> bool {
         self.list(HIDDEN_ACCOUNTS).iter().any(|id| id == account)
     }
@@ -178,7 +317,7 @@ fn clock(typed: &str) -> Option<String> {
 
 impl Window {
     /// Read the settings, as the core has them.
-    pub async fn read_prefs(&self) {
+    pub async fn read_prefs(self: &Rc<Self>) {
         let wanted = json!({ "keys": KEYS });
         match self.core.call("app.prefsGet", wanted).await {
             Ok(result) => {
@@ -191,10 +330,22 @@ impl Window {
     }
 
     /// What a setting changes outside the lists, which are drawn by them.
-    fn follow_prefs(&self) {
+    fn follow_prefs(self: &Rc<Self>) {
         SCALE.set(self.prefs.message_scale());
+        FONT.set(families(&str_of(&self.prefs.0.borrow(), MESSAGE_FONT)));
+        crate::fold::set_long(self.prefs.long());
+        let (calendar, tasks) = (self.prefs.calendar(), self.prefs.tasks());
         self.calendar_button
-            .set_visible(self.prefs.calendar_in_strip());
+            .set_visible(calendar && self.prefs.calendar_in_strip());
+        crate::offer_tool("calendar", calendar);
+        crate::offer_tool("tasks", tasks);
+        if !calendar && self.on_calendar() {
+            self.leave_full_calendar();
+        }
+        let panel = self.panel();
+        if (panel == "calendar" && !calendar) || (panel == "tasks" && !tasks) {
+            self.set_panel("");
+        }
         self.panels
             .mini
             .set_show_week_numbers(self.prefs.week_numbers());
@@ -327,6 +478,13 @@ impl Window {
             &json!(now),
         ));
         reading.add(&self.pref_switch(
+            "Fit Wide Messages",
+            "Shrink formatted mail too wide for the conversation",
+            FITS_WIDE,
+            prefs.fits_wide(),
+        ));
+        reading.add(&self.message_font_row());
+        reading.add(&self.pref_switch(
             "Dark Message Bodies",
             "Darken formatted mail while the app is dark. Images keep their colors.",
             DARK_BODIES,
@@ -339,6 +497,7 @@ impl Window {
             prefs.on(CODES, false),
         ));
         page.add(&reading);
+        page.add(&self.conversation_group());
 
         let lists = adw::PreferencesGroup::builder()
             .title("Message Lists")
@@ -360,6 +519,213 @@ impl Window {
         page.add(&self.quiet_hours_group());
         page.add(&self.remote_senders_group());
         page
+    }
+
+    /// How a conversation is laid out.
+    fn conversation_group(self: &Rc<Self>) -> adw::PreferencesGroup {
+        let prefs = &self.prefs;
+        let group = adw::PreferencesGroup::builder()
+            .title("Conversations")
+            .description("One already open changes when it is opened again")
+            .build();
+        group.add(&self.pref_choice(
+            "Layout",
+            "Bubbles, or full-width messages with older ones collapsed",
+            LAYOUT,
+            &["Chat", "Traditional"].map(str::to_string),
+            vec![json!("chat"), json!("traditional")],
+            &json!(if prefs.stacks() {
+                "traditional"
+            } else {
+                "chat"
+            }),
+        ));
+        let names = |names: [&str; 3]| names.map(str::to_string);
+        let w = Rc::downgrade(self);
+        group.add(&ask::combo(
+            "Long Messages",
+            "Fold to the first lines, scroll inside, or show in full",
+            &names(["Fold", "Scroll", "Full"]),
+            prefs.long() as usize,
+            move |at| {
+                let w = w.upgrade();
+                async move {
+                    // Two settings in Meron, the second of which only counts
+                    // while the first is off.
+                    match w {
+                        Some(w) => {
+                            w.change_pref(LONG_SCROLLS, json!(at == Long::Scrolls as usize))
+                                .await
+                                && w.change_pref(LONG_WHOLE, json!(at == Long::Whole as usize))
+                                    .await
+                        }
+                        None => false,
+                    }
+                }
+            },
+        ));
+        group.add(&self.pref_choice(
+            "Bottom of Conversation",
+            "A reply box, buttons to reply, forward and delete, or nothing",
+            FOOTER,
+            &names(["Reply Box", "Buttons", "Nothing"]),
+            FOOTERS.iter().map(|value| json!(value)).collect(),
+            &json!(prefs.footer()),
+        ));
+        group.add(&self.pref_switch(
+            "Several Conversation Tabs",
+            "Turn off to show one conversation at a time",
+            TABS,
+            prefs.tabs(),
+        ));
+        let toolbar = adw::ExpanderRow::builder()
+            .title("Top of Conversation")
+            .subtitle("What isn't there is in the conversation's menu")
+            .build();
+        self.fill_toolbar(&toolbar, &Rc::default());
+        group.add(&toolbar);
+        group
+    }
+
+    /// What can be at the top of a conversation: what is, in its order, then
+    /// the rest, each with a switch.
+    fn fill_toolbar(
+        self: &Rc<Self>,
+        list: &adw::ExpanderRow,
+        rows: &Rc<RefCell<Vec<adw::ActionRow>>>,
+    ) {
+        for row in rows.take() {
+            list.remove(&row);
+        }
+        let pinned = self.prefs.toolbar();
+        let change = {
+            let (w, list, rows) = (Rc::downgrade(self), list.downgrade(), rows.clone());
+            Rc::new(move |tools: Vec<&'static str>| {
+                let (w, list, rows) = (w.clone(), list.clone(), rows.clone());
+                glib::spawn_future_local(async move {
+                    let Some(w) = w.upgrade() else { return };
+                    w.change_pref(TOOLBAR, json!(tools)).await;
+                    if let Some(list) = list.upgrade() {
+                        w.fill_toolbar(&list, &rows);
+                    }
+                });
+            })
+        };
+        let rest = TOOLS.iter().filter(|(id, _)| !pinned.contains(id));
+        let all = pinned
+            .iter()
+            .filter_map(|id| TOOLS.iter().find(|(tool, _)| tool == id))
+            .chain(rest);
+        for (at, (id, title)) in all.enumerate() {
+            let row = adw::ActionRow::builder().title(*title).build();
+            let is_pinned = at < pinned.len();
+            for (icon, tooltip, to) in [
+                ("go-up-symbolic", "Move Up", at.checked_sub(1)),
+                ("go-down-symbolic", "Move Down", Some(at + 1)),
+            ] {
+                let to = to.filter(|to| *to < pinned.len());
+                let button = gtk::Button::builder()
+                    .icon_name(icon)
+                    .tooltip_text(tooltip)
+                    .valign(gtk::Align::Center)
+                    .css_classes(["flat", "circular"])
+                    .visible(is_pinned)
+                    .sensitive(to.is_some())
+                    .build();
+                let (change, pinned) = (change.clone(), pinned.clone());
+                button.connect_clicked(move |_| {
+                    if let Some(to) = to {
+                        let mut pinned = pinned.clone();
+                        pinned.swap(at, to);
+                        change(pinned);
+                    }
+                });
+                row.add_suffix(&button);
+            }
+            let switch = gtk::Switch::builder()
+                .valign(gtk::Align::Center)
+                .active(is_pinned)
+                .build();
+            let (change, pinned) = (change.clone(), pinned.clone());
+            switch.connect_active_notify(move |switch| {
+                let mut pinned = pinned.clone();
+                pinned.retain(|pinned| pinned != id);
+                if switch.is_active() {
+                    pinned.push(id);
+                }
+                change(pinned);
+            });
+            row.add_suffix(&switch);
+            row.set_activatable_widget(Some(&switch));
+            list.add_row(&row);
+            rows.borrow_mut().push(row);
+        }
+    }
+
+    /// The font of message bodies: a usual one, or any on this computer.
+    fn message_font_row(self: &Rc<Self>) -> adw::ActionRow {
+        let row = adw::ActionRow::builder()
+            .title("Message Font")
+            .subtitle("Mail that names its own fonts keeps them")
+            .build();
+        let menu = gtk::MenuButton::builder()
+            .valign(gtk::Align::Center)
+            .build();
+        menu.add_css_class("flat");
+        let show = {
+            let menu = menu.downgrade();
+            move |set: &str| {
+                let known = FONTS.iter().find(|(id, ..)| *id == set);
+                if let Some(menu) = menu.upgrade() {
+                    menu.set_label(match known {
+                        Some((_, name, _)) => name,
+                        None if set.is_empty() => "Default",
+                        None => set,
+                    });
+                }
+            }
+        };
+        show(&str_of(&self.prefs.0.borrow(), MESSAGE_FONT));
+        let choose: Rc<dyn Fn(String)> = {
+            let w = Rc::downgrade(self);
+            Rc::new(move |font: String| {
+                let (w, show) = (w.clone(), show.clone());
+                glib::spawn_future_local(async move {
+                    if let Some(w) = w.upgrade()
+                        && w.change_pref(MESSAGE_FONT, json!(font)).await
+                    {
+                        show(&font);
+                    }
+                });
+            })
+        };
+        let mut choices: Vec<ask::Choice> = Vec::new();
+        for (id, name) in
+            std::iter::once(("", "Default")).chain(FONTS.iter().map(|(id, name, _)| (*id, *name)))
+        {
+            let choose = choose.clone();
+            choices.push((name, Rc::new(move || choose(id.to_string()))));
+        }
+        let window = self.window.downgrade();
+        choices.push((
+            "Other…",
+            Rc::new(move || {
+                let (window, choose) = (window.upgrade(), choose.clone());
+                glib::spawn_future_local(async move {
+                    let dialog = gtk::FontDialog::builder().title("Message Font").build();
+                    // Closed without choosing, nothing changes.
+                    if let Ok(family) = dialog
+                        .choose_family_future(window.as_ref(), None::<&gtk::pango::FontFamily>)
+                        .await
+                    {
+                        choose(family.name().to_string());
+                    }
+                });
+            }),
+        ));
+        menu.set_popover(Some(&ask::popover(choices)));
+        row.add_suffix(&menu);
+        row
     }
 
     /// What the strip at the left shows.
@@ -628,6 +994,44 @@ mod tests {
             assert_eq!(prefs.suggests_from(), "everyone");
             assert_eq!(prefs.message_scale(), 1.0);
         }
+    }
+
+    #[test]
+    fn a_conversation_is_laid_out_as_set() {
+        let unset = prefs(json!({ FOOTER: "sideways" }));
+        assert_eq!(unset.footer(), "reply");
+        assert_eq!(unset.long(), Long::Folds);
+        assert!(unset.tabs() && unset.calendar() && unset.tasks() && !unset.fits_wide());
+        let set = prefs(json!({ FOOTER: "none", LONG_SCROLLS: true, TABS: false }));
+        assert_eq!(set.footer(), "none");
+        assert_eq!(set.long(), Long::Scrolls);
+        assert!(!set.tabs());
+        assert!(!set.stacks() && prefs(json!({ LAYOUT: "traditional" })).stacks());
+        assert_eq!(unset.toolbar(), USUAL_TOOLS);
+        // None at all is a choice too, and what isn't known is left out.
+        assert!(prefs(json!({ TOOLBAR: [] })).toolbar().is_empty());
+        let pinned = prefs(json!({ TOOLBAR: ["star", "launch", "print", "star"] }));
+        assert_eq!(pinned.toolbar(), ["star", "print"]);
+        // Shown whole, there is nothing to scroll.
+        let both = prefs(json!({ LONG_SCROLLS: true, LONG_WHOLE: true }));
+        assert_eq!(both.long(), Long::Whole);
+    }
+
+    #[test]
+    fn a_font_is_named_by_meron_or_by_itself() {
+        assert_eq!(families(""), "");
+        assert_eq!(families("mono"), "monospace");
+        assert_eq!(css_families(&families("mono")), "monospace");
+        assert_eq!(css_families(&families("Fira Sans")), "\"Fira Sans\"");
+        assert_eq!(
+            css_families(&families("georgia")),
+            "\"Georgia\", \"Times New Roman\", serif"
+        );
+        // Nothing gets out of the name.
+        assert_eq!(
+            css_families(&families("A\"; } body { display: none")),
+            "\"A  body  display: none\""
+        );
     }
 
     #[test]

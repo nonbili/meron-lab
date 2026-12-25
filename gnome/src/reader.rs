@@ -3,6 +3,7 @@
 //! keeps above a conversation, and a quick reply at the bottom.
 
 use super::lock::{Lock, Route, Secrecy};
+use super::stack::Stack;
 use super::{READABLE_WIDTH, Target, Window, label, scrolled, str_of};
 use crate::attachments::Attached;
 use crate::attachments::Attachments;
@@ -247,7 +248,14 @@ impl Window {
         // the Sent copy.
         let messages = Rc::new(RefCell::new(messages.to_vec()));
         let shows_formatted = Rc::new(Cell::new(false));
+        // Meron's other layout: each message as wide as the conversation, the
+        // read ones but the newest closed to a line.
+        let stack = self
+            .prefs
+            .stacks()
+            .then(|| Rc::new(Stack::new(&messages.borrow())));
         let fill: ShowFormatted = {
+            let stack = stack.clone();
             let (w, bubbles, messages) = (self.clone(), bubbles.clone(), messages.clone());
             let shows_formatted = shows_formatted.clone();
             let (bodies, search, rows) = (bodies.clone(), search.clone(), rows.clone());
@@ -259,6 +267,9 @@ impl Window {
                 }
                 search.clear();
                 rows.borrow_mut().clear();
+                if let Some(stack) = &stack {
+                    stack.arrived(&messages.borrow());
+                }
                 let mut day: Option<NaiveDate> = None;
                 for message in messages.borrow().iter() {
                     let date = message["date"].as_i64().unwrap_or(0);
@@ -266,7 +277,8 @@ impl Window {
                         .timestamp_opt(date, 0)
                         .single()
                         .map(|when| when.date_naive());
-                    if this_day != day {
+                    // Stacked, each message has its date.
+                    if stack.is_none() && this_day != day {
                         if let Some(this_day) = this_day {
                             let separator = label(
                                 &this_day.format("%A, %-d %B").to_string(),
@@ -284,7 +296,10 @@ impl Window {
                         move || w.clone().edit_shown_draft(&ids, &thread_id, &id)
                     });
                     let row = w.bubble(message, formatted, &bodies, &search, edit);
-                    bubbles.append(&row);
+                    match &stack {
+                        Some(stack) => bubbles.append(&stack.place(message, &row)),
+                        None => bubbles.append(&row),
+                    }
                     rows.borrow_mut()
                         .push((str_of(message, "id"), row.downgrade()));
                 }
@@ -345,6 +360,7 @@ impl Window {
             &forward,
             place,
             formatting,
+            stack,
         );
         column.append(&header);
         column.append(&bubbles);
@@ -375,9 +391,23 @@ impl Window {
             crate::compose::reply_all_extras(messages.borrow().as_slice()),
             sent,
         );
+        // The box, or the buttons in its place. With neither, the box comes
+        // when it is asked for by its key.
+        let footer = gtk::Box::new(gtk::Orientation::Vertical, 0);
+        footer.append(&reply);
+        match self.prefs.footer() {
+            "actions" => {
+                let bar = action_bar(&actions, &more);
+                footer.append(&bar);
+                reply.set_visible(false);
+                reply.connect_visible_notify(move |reply| bar.set_visible(!reply.is_visible()));
+            }
+            "none" => reply.set_visible(false),
+            _ => {}
+        }
         let width = gtk::SizeGroup::new(gtk::SizeGroupMode::Horizontal);
         width.add_widget(&column);
-        width.add_widget(&reply);
+        width.add_widget(&footer);
 
         // As in Meron, the conversation scrolls on under the controls
         // floating over it: the actions at the top, over a veil fading into
@@ -424,7 +454,7 @@ impl Window {
         });
         // Only the reply box itself takes the pointer: the conversation
         // showing through around it can still be clicked, and scrolled.
-        let band = readable(&reply, "reply-band");
+        let band = readable(&footer, "reply-band");
         band.pass_through();
         band.set_valign(gtk::Align::End);
         conversation.add_overlay(&band);
@@ -445,12 +475,12 @@ impl Window {
             adjustment.set_value(adjustment.value() + dy * step);
             glib::Propagation::Stop
         });
-        reply.add_controller(wheel);
+        footer.add_controller(wheel);
         let height = gtk::SizeGroup::new(gtk::SizeGroupMode::Vertical);
         height.add_widget(&end);
         height.add_widget(&band);
         // The box itself, not the veil around it, which still shows through.
-        bodies.set_covers(TOOLBAR_COVER, &reply);
+        bodies.set_covers(TOOLBAR_COVER, &footer);
 
         let side = gtk::ScrolledWindow::builder()
             .hscrollbar_policy(gtk::PolicyType::Never)
@@ -475,6 +505,14 @@ impl Window {
                         .find(|(shown, _)| shown == id)
                         .and_then(|(_, row)| row.upgrade());
                     if let (Some(row), Some(bodies)) = (row, bodies.upgrade()) {
+                        if !row.is_visible() {
+                            // Closed to a line: opened, then shown.
+                            row.set_visible(true);
+                            let shown = row.clone();
+                            return fold::after_layout(&row, move || {
+                                bodies.show_at(shown.upcast_ref(), 0.0, 48.0);
+                            });
+                        }
                         bodies.show_at(row.upcast_ref(), 0.0, 48.0);
                     }
                 }),
@@ -571,6 +609,7 @@ impl Window {
         forward: &Draft,
         place: Place,
         formatting: Option<ShowFormatted>,
+        stack: Option<Rc<Stack>>,
     ) -> (gtk::Box, gtk::Box, gtk::Box) {
         let mut people: Vec<String> = Vec::new();
         for message in messages {
@@ -601,8 +640,9 @@ impl Window {
         let tags = self.tag_line(&ids.account, crate::mail_actions::tags_on(messages));
         names.append(&tags.shown);
 
-        let actions = gtk::Box::new(gtk::Orientation::Horizontal, 2);
-        actions.add_css_class(crate::palette::OFFERED);
+        // What can be done, each as a button: those pinned stand at the top,
+        // the rest are in the menu.
+        let mut tools: Vec<(&str, gtk::Button)> = Vec::new();
         if place.archivable {
             let archive = round_button("folder-symbolic", "Archive");
             archive.set_widget_name(hotkeys::ARCHIVE);
@@ -611,7 +651,16 @@ impl Window {
                 w.clone()
                     .remove_thread(&of, button, "messages.archive", params.clone(), "Archived")
             });
-            actions.append(&archive);
+            tools.push(("archive", archive));
+        }
+        if place.spammable {
+            let spam = round_button("mail-mark-junk-symbolic", "Mark as Spam");
+            let (w, thread) = (
+                self.clone(),
+                json!({ "thread_id": thread_id, "account_id": ids.account }),
+            );
+            spam.connect_clicked(move |_| w.mark_spam(&thread));
+            tools.push(("spam", spam));
         }
         let delete = round_button(
             "user-trash-symbolic",
@@ -659,8 +708,7 @@ impl Window {
             });
             ask.present(Some(&over));
         });
-        actions.append(&delete);
-        actions.append(&self.move_button(ids));
+        tools.push(("delete", delete));
 
         // Adding to Tasks is real: the task links back to this conversation.
         let task = round_button("checkbox-checked-symbolic", "Add to Tasks");
@@ -683,7 +731,9 @@ impl Window {
                 filing.set(false);
             });
         });
-        actions.append(&task);
+        if self.prefs.tasks() {
+            tools.push(("tasks", task));
+        }
 
         let star = gtk::ToggleButton::builder()
             .icon_name(if starred {
@@ -724,7 +774,40 @@ impl Window {
                 w.reload_quiet();
             });
         });
-        actions.append(&star);
+        tools.push(("star", star.upcast()));
+
+        let print = round_button("document-print-symbolic", "Print…");
+        let (w, all) = (self.clone(), messages.to_vec());
+        print.connect_clicked(move |_| w.print_messages(&all));
+        tools.push(("print", print));
+        let save = round_button("document-save-symbolic", "Save as File…");
+        let (w, all) = (self.clone(), messages.to_vec());
+        save.connect_clicked(move |_| w.save_messages(&all));
+        tools.push(("saveEml", save));
+        let window = round_button("window-new-symbolic", "Open in New Window");
+        let (w, of, name) = (self.clone(), ids.clone(), subject.to_string());
+        window.connect_clicked(move |_| w.open_in_window(&of, &name, starred, place));
+        tools.push(("openInNewWindow", window));
+
+        let actions = gtk::Box::new(gtk::Orientation::Horizontal, 2);
+        actions.add_css_class(crate::palette::OFFERED);
+        let pinned = self.prefs.toolbar();
+        for id in &pinned {
+            if let Some((_, button)) = tools.iter().find(|(of, _)| of == id) {
+                actions.append(button);
+            }
+        }
+        // Meron has this one in its menu alone; here it opens its own list.
+        let mover = self.move_button(ids);
+        let delete = tools.iter().find(|(id, _)| *id == "delete");
+        actions.insert_child_after(
+            &mover,
+            delete
+                .map(|(_, button)| button)
+                .filter(|_| pinned.contains(&"delete"))
+                .or(actions.last_child().and_downcast::<gtk::Button>().as_ref()),
+        );
+        tools.retain(|(id, _)| !pinned.contains(id));
 
         // More: replying in the full editor, and marking unread.
         let more_box = gtk::Box::new(gtk::Orientation::Vertical, 0);
@@ -778,6 +861,7 @@ impl Window {
             });
         }
         let forward_button = item("mail-forward-symbolic", "Forward");
+        forward_button.set_widget_name(hotkeys::FORWARD);
         let (w, draft) = (self.clone(), forward.clone());
         let menu = more.clone();
         forward_button.connect_clicked(move |_| {
@@ -801,6 +885,25 @@ impl Window {
             toggle.set_active(self.shows_formatting(&ids.account));
             toggle.connect_toggled(move |toggle| show(toggle.is_active()));
             more_box.append(&toggle);
+        }
+        if let Some(stack) = stack {
+            let all = item("view-list-symbolic", "Expand All");
+            let menu = more.clone();
+            let opening = stack.clone();
+            all.connect_clicked(move |_| {
+                menu.popdown();
+                opening.show_all(opening.any_closed());
+            });
+            more.popover().expect("popover set").connect_show(move |_| {
+                all.set_visible(stack.is_several());
+                if let Some(look) = all.child().and_downcast::<adw::ButtonContent>() {
+                    look.set_label(if stack.any_closed() {
+                        "Expand All"
+                    } else {
+                        "Collapse All"
+                    });
+                }
+            });
         }
         // Only while the conversation is in the tab that follows the list.
         let keep = item("tab-new-symbolic", "Keep Open");
@@ -850,22 +953,6 @@ impl Window {
                 ),
             ));
         }
-        let (opening, name) = (run.clone(), subject.to_string());
-        others.push((
-            "window-new-symbolic",
-            (
-                "Open in New Window",
-                Rc::new(move || opening(&|w, ids| w.open_in_window(ids, &name, starred, place))),
-            ),
-        ));
-        let all = messages.to_vec();
-        others.push((
-            "document-save-symbolic",
-            (
-                "Save as File…",
-                Rc::new(move || run(&|w, _| w.save_messages(&all))),
-            ),
-        ));
         for (icon, (text, run)) in others {
             let menu = more.downgrade();
             item(icon, text).connect_clicked(move |_| {
@@ -873,6 +960,31 @@ impl Window {
                     menu.popdown();
                 }
                 run();
+            });
+        }
+        // What isn't pinned: its button stays out of sight among the pinned
+        // ones, where its key finds it, and is pressed from here.
+        for (_, own) in tools {
+            own.set_visible(false);
+            actions.append(&own);
+            let (icon, text) = (
+                own.icon_name().unwrap_or_default(),
+                own.tooltip_text().unwrap_or_default(),
+            );
+            let entry = item(&icon, &text);
+            let (menu, pressed) = (more.downgrade(), own.clone());
+            entry.connect_clicked(move |_| {
+                if let Some(menu) = menu.upgrade() {
+                    menu.popdown();
+                }
+                pressed.emit_clicked();
+            });
+            // A star says what pressing it would do now.
+            own.connect_tooltip_text_notify(move |own| {
+                if let Some(look) = entry.child().and_downcast::<adw::ButtonContent>() {
+                    look.set_label(&own.tooltip_text().unwrap_or_default());
+                    look.set_icon_name(&own.icon_name().unwrap_or_default());
+                }
             });
         }
         let more_pill = gtk::Box::new(gtk::Orientation::Horizontal, 2);
@@ -1773,6 +1885,31 @@ impl Window {
         web.set_hexpand(true);
         web.set_size_request(-1, 120);
         web.set_zoom_level(self.prefs.message_scale());
+        if let Some(content) = web.user_content_manager() {
+            let font = crate::prefs::css_families(&crate::prefs::message_font());
+            if !font.is_empty() {
+                // The reader's own style: what the mail sets goes before it.
+                content.add_style_sheet(&webkit::UserStyleSheet::new(
+                    &format!("html, body {{ font-family: {font}; }}"),
+                    webkit::UserContentInjectedFrames::TopFrame,
+                    webkit::UserStyleLevel::User,
+                    &[],
+                    &[],
+                ));
+            }
+            if self.prefs.fits_wide() {
+                run_in_page(&content, FIT_WIDE_SCRIPT);
+            }
+            // After what fits its parts: measured as they are then.
+            run_in_page(&content, WIDTH_SCRIPT);
+            content.register_script_message_handler("meronWidth", None);
+            let page = web.downgrade();
+            content.connect_script_message_received(Some("meronWidth"), move |_, _| {
+                if let Some(page) = page.upgrade() {
+                    fit_page_height(&page);
+                }
+            });
+        }
         if self.prefs.dark_bodies()
             && adw::StyleManager::default().is_dark()
             && let Some(content) = web.user_content_manager()
@@ -1906,6 +2043,8 @@ pub struct Place {
     pub archivable: bool,
     /// In Trash, in Drafts, and in local folders, deleting is for good.
     pub delete_is_final: bool,
+    /// Not for what is in Junk already, nor for what one writes.
+    pub spammable: bool,
 }
 
 impl Place {
@@ -1922,6 +2061,7 @@ impl Place {
         Place {
             archivable: !local && role != "archive",
             delete_is_final: local || role == "trash" || role == "drafts",
+            spammable: !local && role != "junk" && role != "drafts",
         }
     }
 }
@@ -1984,8 +2124,53 @@ fn bubble_card(
     card
 }
 
+/// Reply, reply all, forward and delete in a row under the conversation, for
+/// who chose them instead of the box. Each is the conversation's own action,
+/// in the pills at its top.
+fn action_bar(actions: &gtk::Box, more: &gtk::Box) -> gtk::Box {
+    let bar = gtk::Box::new(gtk::Orientation::Horizontal, 2);
+    bar.add_css_class("toolbar-pill");
+    bar.set_halign(gtk::Align::Center);
+    for (root, name, icon, text) in [
+        (more, hotkeys::REPLY, "mail-reply-sender-symbolic", "Reply"),
+        (
+            more,
+            hotkeys::REPLY_ALL,
+            "mail-reply-all-symbolic",
+            "Reply All",
+        ),
+        (more, hotkeys::FORWARD, "mail-forward-symbolic", "Forward"),
+        (actions, hotkeys::DELETE, "user-trash-symbolic", "Delete"),
+    ] {
+        let Some(own) = hotkeys::named(root.upcast_ref(), name).and_downcast::<gtk::Button>()
+        else {
+            continue;
+        };
+        let button = gtk::Button::builder()
+            .child(
+                &adw::ButtonContent::builder()
+                    .icon_name(icon)
+                    .label(text)
+                    .build(),
+            )
+            .build();
+        button.add_css_class("flat");
+        if name == hotkeys::DELETE {
+            button.add_css_class("error");
+        }
+        let own = own.downgrade();
+        button.connect_clicked(move |_| {
+            if let Some(own) = own.upgrade() {
+                own.emit_clicked();
+            }
+        });
+        bar.append(&button);
+    }
+    bar
+}
+
 /// Whether a message sits in Drafts.
-fn is_draft(message: &Value) -> bool {
+pub fn is_draft(message: &Value) -> bool {
     message["folder_role"].as_str() == Some("drafts")
 }
 
@@ -1994,6 +2179,10 @@ pub(crate) fn body_label(text: &str) -> gtk::Label {
     size.insert(gtk::pango::AttrFloat::new_scale(
         crate::prefs::message_scale(),
     ));
+    let font = crate::prefs::message_font();
+    if !font.is_empty() {
+        size.insert(gtk::pango::AttrString::new_family(&font));
+    }
     gtk::Label::builder()
         .attributes(&size)
         .label(text)
@@ -2206,7 +2395,7 @@ pub(crate) fn split_at_utf16(text: &str, at: usize) -> Option<(&str, &str)> {
         .map(|index| text.split_at(index))
 }
 
-fn sender_name(message: &Value) -> String {
+pub fn sender_name(message: &Value) -> String {
     let name = str_of(message, "from_name");
     if name.is_empty() {
         str_of(message, "from_addr")
@@ -2250,6 +2439,72 @@ fn fit_page_height(web: &webkit::WebView) {
         },
     );
 }
+
+fn run_in_page(content: &webkit::UserContentManager, script: &str) {
+    content.add_script(&webkit::UserScript::new(
+        script,
+        webkit::UserContentInjectedFrames::TopFrame,
+        webkit::UserScriptInjectionTime::End,
+        &[],
+        &[],
+    ));
+}
+
+/// Tells of a page's width as it changes, and with it how tall its text is:
+/// the page may load before it has a place, and its pane may be resized.
+const WIDTH_SCRIPT: &str = r#"(() => {
+  let width = document.documentElement.clientWidth;
+  window.addEventListener('resize', () => {
+    const now = document.documentElement.clientWidth;
+    if (now === width) return;
+    width = now;
+    window.webkit.messageHandlers.meronWidth.postMessage(true);
+  });
+})()"#;
+
+/// Shrinks the parts of a mail too wide for its page until they fit, now and
+/// as the page's width changes, as Meron does: the outermost part that sticks
+/// out, so what already fits keeps its size.
+const FIT_WIDE_SCRIPT: &str = r#"(() => {
+  const fitted = new Map();
+  const blocks = new Set(['block', 'table', 'flow-root', 'flex', 'grid']);
+  const find = (parent, limit) => {
+    // A flex or grid item is sized by what it is in: look inside it instead.
+    const placed = /\b(?:flex|grid)\b/.test(getComputedStyle(parent).display);
+    for (const child of parent.children) {
+      if (fitted.has(child)) continue;
+      const box = child.getBoundingClientRect();
+      const sticksOut = box.right > limit + 1;
+      if (!sticksOut && child.scrollWidth <= child.clientWidth + 1) continue;
+      const style = getComputedStyle(child);
+      if (!sticksOut && style.overflowX !== 'visible') continue;
+      if (sticksOut && !placed && blocks.has(style.display) && style.float === 'none'
+          && (style.position === 'static' || style.position === 'relative')) {
+        const side = (name) => Math.max(0, parseFloat(style[name]) || 0);
+        fitted.set(child, Math.max(child.scrollWidth, child.offsetWidth)
+          + side('marginLeft') + side('marginRight'));
+      } else {
+        find(child, limit);
+      }
+    }
+  };
+  const fit = () => {
+    const page = document.documentElement.clientWidth;
+    if (!document.body || !page) return;
+    find(document.body, page);
+    for (const [part, natural] of fitted) {
+      const parent = part.parentElement;
+      if (!parent) continue;
+      const style = getComputedStyle(parent);
+      const room = Math.min(parent.clientWidth, page - parent.getBoundingClientRect().left)
+        - (parseFloat(style.paddingLeft) || 0) - (parseFloat(style.paddingRight) || 0);
+      if (room > 0 && natural > 0) part.style.setProperty('zoom', String(Math.min(1, room / natural)));
+    }
+  };
+  fit();
+  window.addEventListener('load', fit);
+  window.addEventListener('resize', fit);
+})()"#;
 
 const PAGE_HEIGHT_SCRIPT: &str = r#"(() => {
   const body = document.body;

@@ -69,6 +69,7 @@ mod search;
 mod shortcuts;
 mod sign_in;
 mod signature;
+mod stack;
 mod style;
 mod sync;
 mod sync_setup;
@@ -1098,7 +1099,9 @@ impl Window {
                 if widget.css_name() == "tab" {
                     if widget.has_css_class("preview") {
                         gesture.set_state(gtk::EventSequenceState::Claimed);
-                        w.keep_current();
+                        if w.prefs.tabs() {
+                            w.keep_current();
+                        }
                     }
                     return;
                 }
@@ -2124,6 +2127,13 @@ impl Window {
     }
 
     fn open_thread(self: Rc<Self>, thread: Value, target: Target) {
+        // One conversation at a time, for who would rather: all of them show
+        // in the tab that follows the list.
+        let target = if self.prefs.tabs() {
+            target
+        } else {
+            Target::Current
+        };
         self.come_forward();
         let thread_id = str_of(&thread, "thread_id");
         // A conversation already kept in a tab is shown there, never twice.
@@ -2656,6 +2666,9 @@ impl Window {
     /// Keep the conversation a double click picked: its following tab becomes
     /// a kept one, now or as soon as the conversation has loaded.
     fn keep_thread(&self, thread_id: &str) {
+        if !self.prefs.tabs() {
+            return;
+        }
         if let Some(page) = self.preview.keep_thread(&self.tabs, thread_id) {
             self.kept(&page);
         }
@@ -2906,6 +2919,21 @@ fn open_uri(window: &impl IsA<gtk::Window>, uri: &str) {
     gtk::UriLauncher::new(uri).launch(Some(window), None::<&gtk::gio::Cancellable>, |_| {});
 }
 
+thread_local!(static TOOLS: RefCell<Vec<(&'static str, glib::WeakRef<gtk::ToggleButton>)>> =
+    const { RefCell::new(Vec::new()) });
+
+/// Show the header buttons of a side panel, or not.
+pub fn offer_tool(panel: &str, offered: bool) {
+    TOOLS.with_borrow_mut(|tools| {
+        tools.retain(|(_, button)| button.upgrade().is_some());
+        for (_, button) in tools.iter().filter(|(of, _)| *of == panel) {
+            if let Some(button) = button.upgrade() {
+                button.set_visible(offered);
+            }
+        }
+    });
+}
+
 /// The buttons at the top right, as in Meron: Contacts, the calendar and
 /// Tasks each show or hide the side panel, then the main menu. Each view has
 /// its own set; the panel's state keeps them in step.
@@ -2924,6 +2952,7 @@ fn tools(menu: &gio::Menu, primary: bool) -> gtk::Box {
         button.add_css_class("flat");
         button.set_action_name(Some("win.panel"));
         button.set_action_target_value(Some(&panel.to_variant()));
+        TOOLS.with_borrow_mut(|tools| tools.push((panel, button.downgrade())));
         tools.append(&button);
     }
     let menu_button = gtk::MenuButton::builder()

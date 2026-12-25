@@ -22,6 +22,7 @@ pub const DETAILS: &str = "key-details";
 pub const FORMATTING: &str = "key-formatting";
 pub const REPLY: &str = "key-reply";
 pub const REPLY_ALL: &str = "key-reply-all";
+pub const FORWARD: &str = "key-forward";
 pub const FULL_EDITOR: &str = "key-full-editor";
 pub const FIND: &str = "key-find";
 /// The quick reply's text, and the view a conversation scrolls in.
@@ -411,7 +412,7 @@ fn changed(overrides: &Value, shortcut: &Shortcut, chord: Option<Chord>) -> Valu
 }
 
 /// The first widget in `root` called `name`, menus included.
-fn named(root: &gtk::Widget, name: &str) -> Option<gtk::Widget> {
+pub fn named(root: &gtk::Widget, name: &str) -> Option<gtk::Widget> {
     let mut look = vec![root.clone()];
     while let Some(widget) = look.pop() {
         if widget.widget_name() == name {
@@ -492,10 +493,16 @@ impl Window {
         self.action("page-down", |w| w.page_conversation(1.0));
         self.action("page-up", |w| w.page_conversation(-1.0));
         self.action("quick-reply", |w| {
-            let text = w
-                .conversation_in_front()
-                .and_then(|page| named(&page, QUICK_REPLY));
-            if let Some(text) = text {
+            let Some(page) = w.conversation_in_front() else {
+                return;
+            };
+            if let Some(text) = named(&page, QUICK_REPLY) {
+                // Hidden, for who has something else at the bottom.
+                let mut around = Some(text.clone());
+                while let Some(widget) = around.filter(|widget| *widget != page) {
+                    widget.set_visible(true);
+                    around = widget.parent();
+                }
                 text.grab_focus();
             }
         });

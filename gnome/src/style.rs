@@ -478,6 +478,14 @@ button.event-chip.more-chip {
   border-radius: 18px;
   min-width: 160px;
 }
+.stacked .bubble {
+  border-radius: 12px;
+}
+.stacked-line {
+  padding: 8px 14px;
+  border-radius: 12px;
+  font-weight: normal;
+}
 .bubble-in {
   background-color: var(--card-bg-color);
   box-shadow: 0 0 0 1px var(--card-shade-color), 0 1px 3px var(--card-shade-color);

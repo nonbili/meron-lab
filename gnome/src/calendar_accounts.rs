@@ -45,6 +45,24 @@ impl Window {
             .name("calendars")
             .icon_name("x-office-calendar-symbolic")
             .build();
+        let shown = adw::PreferencesGroup::new();
+        for (title, hint, key, on) in [
+            (
+                "Calendar",
+                "Your events, and invitations that arrive by mail",
+                crate::prefs::CALENDAR,
+                self.prefs.calendar(),
+            ),
+            (
+                "Tasks",
+                "Lists of things to do, from mail or your own",
+                crate::prefs::TASKS,
+                self.prefs.tasks(),
+            ),
+        ] {
+            shown.add(&self.pref_switch(title, hint, key, on));
+        }
+        page.add(&shown);
         let this = Rc::new(Page {
             w: Rc::downgrade(self),
             page: page.downgrade(),

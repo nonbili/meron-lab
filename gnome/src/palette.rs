@@ -323,12 +323,6 @@ impl Window {
                 "win.new-board",
             ),
             action(
-                "New Event…",
-                "x-office-calendar-symbolic",
-                "create calendar appointment meeting",
-                "win.new-event",
-            ),
-            action(
                 "New Contact…",
                 "avatar-default-symbolic",
                 "create person address",
@@ -416,15 +410,23 @@ impl Window {
                 .active(shown == Some(at)),
             );
         }
-        all.push(
-            action(
-                "Go to Calendar",
+        if self.prefs.calendar() {
+            all.push(action(
+                "New Event…",
                 "x-office-calendar-symbolic",
-                "events month",
-                "win.calendar-full",
-            )
-            .active(on_calendar),
-        );
+                "create calendar appointment meeting",
+                "win.new-event",
+            ));
+            all.push(
+                action(
+                    "Go to Calendar",
+                    "x-office-calendar-symbolic",
+                    "events month",
+                    "win.calendar-full",
+                )
+                .active(on_calendar),
+            );
+        }
 
         // The folders of the mailbox shown.
         if !on_board && !on_calendar {

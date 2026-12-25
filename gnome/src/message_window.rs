@@ -108,6 +108,58 @@ fn titled(subject: &str) -> &str {
 /// The page a message is printed as: who wrote it and when, then its own
 /// formatting, or its text.
 fn print_page(message: &Value) -> String {
+    let head = print_head(message);
+    let html = str_of(message, "body_html");
+    if html.is_empty() {
+        return format!(
+            "<!doctype html><meta charset=\"utf-8\"><body>{head}{}</body>",
+            print_text(message)
+        );
+    }
+    // Inside its own page, so its styles and its policy still hold.
+    match html
+        .find("<body")
+        .and_then(|at| html[at..].find('>').map(|end| at + end + 1))
+    {
+        Some(at) => format!("{}{head}{}", &html[..at], &html[at..]),
+        None => format!("{head}{html}"),
+    }
+}
+
+/// Several messages as one page to print. Each is in a tree of its own, so
+/// one's styles don't reach another, and nothing is fetched for any.
+fn print_pages(messages: &[Value]) -> String {
+    let mut page = String::from(
+        "<!doctype html><meta charset=\"utf-8\"><meta http-equiv=\"Content-Security-Policy\" \
+         content=\"default-src 'none'; style-src 'unsafe-inline'; img-src meron-media: data:\">\
+         <body>",
+    );
+    for message in messages {
+        let html = str_of(message, "body_html");
+        let body = if html.is_empty() {
+            print_text(message)
+        } else {
+            // Nothing in it ends its tree early.
+            let html = html.replace("</template", "&lt;/template");
+            format!("<div><template shadowrootmode=\"open\">{html}</template></div>")
+        };
+        page.push_str(&format!(
+            "<section style=\"margin-bottom:28px\">{}{body}</section>",
+            print_head(message)
+        ));
+    }
+    page + "</body>"
+}
+
+fn print_text(message: &Value) -> String {
+    format!(
+        "<div style=\"font:11pt sans-serif;white-space:pre-wrap\">{}</div>",
+        glib::markup_escape_text(&str_of(message, "body"))
+    )
+}
+
+/// What stands above a printed message.
+fn print_head(message: &Value) -> String {
     let escaped = |text: &str| glib::markup_escape_text(text).to_string();
     let date = super::long_date(message["date"].as_i64().unwrap_or(0));
     let from = match (str_of(message, "from_name"), str_of(message, "from_addr")) {
@@ -128,26 +180,10 @@ fn print_page(message: &Value) -> String {
             head.push_str(&format!("<div><b>{name}:</b> {}</div>", escaped(&value)));
         }
     }
-    let head = format!(
+    format!(
         "<div style=\"font:11pt sans-serif;color:#000;border-bottom:1px solid #999;\
          padding-bottom:8px;margin-bottom:12px\">{head}</div>"
-    );
-    let html = str_of(message, "body_html");
-    if html.is_empty() {
-        let text = escaped(&str_of(message, "body"));
-        return format!(
-            "<!doctype html><meta charset=\"utf-8\"><body>{head}\
-             <div style=\"font:11pt sans-serif;white-space:pre-wrap\">{text}</div></body>"
-        );
-    }
-    // Inside its own page, so its styles and its policy still hold.
-    match html
-        .find("<body")
-        .and_then(|at| html[at..].find('>').map(|end| at + end + 1))
-    {
-        Some(at) => format!("{}{head}{}", &html[..at], &html[at..]),
-        None => format!("{head}{html}"),
-    }
+    )
 }
 
 impl Window {
@@ -412,6 +448,18 @@ impl Window {
     // feature: mail.print
     /// Print a message, with its own formatting where it has any.
     pub fn print_message(self: &Rc<Self>, message: &Value) {
+        self.print(print_page(message));
+    }
+
+    /// Print a conversation, its messages one after the other.
+    pub fn print_messages(self: &Rc<Self>, messages: &[Value]) {
+        match messages {
+            [only] => self.print_message(only),
+            _ => self.print(print_pages(messages)),
+        }
+    }
+
+    fn print(self: &Rc<Self>, page: String) {
         super::reader::serve_media(&self.core);
         let web = webkit::WebView::new();
         if let Some(settings) = WebViewExt::settings(&web) {
@@ -448,7 +496,7 @@ impl Window {
                 done();
             }
         });
-        web.load_html(&print_page(message), Some(super::reader::MAIL_BASE));
+        web.load_html(&page, Some(super::reader::MAIL_BASE));
     }
 
     /// Have the user pick an .eml file, and show it.
@@ -538,6 +586,20 @@ fn free_path(folder: &Path, name: &str) -> Option<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_conversation_is_printed_as_one_page() {
+        let page = print_pages(&[
+            json!({ "subject": "Plan", "from_addr": "maya@example.org", "body": "a < b" }),
+            json!({ "subject": "Re: Plan", "body_html": "<style>p{}</style><p>Hi</p></template>" }),
+        ]);
+        assert!(page.contains("a &lt; b"));
+        assert!(page.contains("maya@example.org"));
+        assert!(page.contains("default-src 'none'"));
+        // Each formatted one in a tree of its own, which it can't end.
+        assert_eq!(page.matches("<template shadowrootmode").count(), 1);
+        assert_eq!(page.matches("</template>").count(), 1);
+    }
 
     #[test]
     fn only_mail_on_a_server_has_a_source() {

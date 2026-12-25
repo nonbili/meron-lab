@@ -5,6 +5,7 @@
 //! describes this for every frontend; the tests below replay it against
 //! [`Fold`].
 
+use crate::prefs::Long;
 use adw::prelude::*;
 use gtk::subclass::prelude::*;
 use gtk::{gdk, glib, graphene, gsk};
@@ -44,6 +45,13 @@ pub fn folded_line_count(content: i32, line: i32) -> i32 {
     } else {
         0
     }
+}
+
+thread_local!(static LONG: Cell<Long> = const { Cell::new(Long::Folds) });
+
+/// What becomes of long bodies from now on.
+pub fn set_long(long: Long) {
+    LONG.set(long);
 }
 
 type Keys = RefCell<HashSet<String>>;
@@ -346,6 +354,18 @@ fn label_cursor(label: &gtk::Label) -> Option<i32> {
     Some(start)
 }
 
+/// How large `child` must and would like to be. A web view would like to be
+/// as tall as it already is, so it could only ever grow: it is as tall as its
+/// page was measured to be, which is what it is told to be at least.
+fn asked_size(child: &gtk::Widget, orientation: gtk::Orientation, for_size: i32) -> (i32, i32) {
+    let (min, natural, _, _) = child.measure(orientation, for_size);
+    if orientation == gtk::Orientation::Vertical && child.is::<webkit::WebView>() {
+        (min, min)
+    } else {
+        (min, natural)
+    }
+}
+
 mod imp {
     use super::*;
 
@@ -431,7 +451,7 @@ mod imp {
                 _ if for_size < 0 || self.fills_width.get() => for_size,
                 _ => for_size.min(child.measure(gtk::Orientation::Horizontal, -1).1),
             };
-            let (min, natural, _, _) = child.measure(orientation, for_size);
+            let (min, natural) = asked_size(&child, orientation, for_size);
             if orientation == gtk::Orientation::Vertical && self.folded.get() {
                 (min.min(FOLD_HEIGHT), natural.min(FOLD_HEIGHT), -1, -1)
             } else {
@@ -445,7 +465,7 @@ mod imp {
             let Some(child) = self.child.borrow().clone() else {
                 return;
             };
-            let (_, natural, _, _) = child.measure(gtk::Orientation::Vertical, width);
+            let (_, natural) = asked_size(&child, gtk::Orientation::Vertical, width);
             let offset = if self.folded.get() {
                 scrolled_offset(self.offset.get(), 0.0, natural, height)
             } else {
@@ -627,7 +647,8 @@ impl FoldBox {
         let imp = self.imp();
         imp.folded.get()
             && imp.content_height.get() > self.height()
-            && self.bodies().is_some_and(|bodies| !bodies.scrolls())
+            && (LONG.get() == Long::Scrolls
+                || self.bodies().is_some_and(|bodies| !bodies.scrolls()))
     }
 
     /// Scrolls a folded body by `delta` inside itself, when its conversation
@@ -639,12 +660,13 @@ impl FoldBox {
         }
         let imp = self.imp();
         let content = imp.content_height.get();
-        imp.offset.set(scrolled_offset(
-            imp.offset.get(),
-            delta,
-            content,
-            self.height(),
-        ));
+        let offset = scrolled_offset(imp.offset.get(), delta, content, self.height());
+        // At its end, the wheel goes on to the conversation, if that moves.
+        if imp.offset.replace(offset) == offset
+            && self.bodies().is_some_and(|bodies| bodies.scrolls())
+        {
+            return false;
+        }
         self.queue_allocate();
         self.queue_draw();
         true
@@ -662,6 +684,9 @@ impl FoldBox {
             return;
         }
         imp.search.replace(key.map(str::to_string));
+        if key.is_some() {
+            crate::stack::open_around(self);
+        }
         let opens = key.is_some_and(|key| !self.fold().dismissed(key)) && !self.fold().is_open();
         self.fold().search(key);
         if opens {
@@ -694,6 +719,9 @@ impl FoldBox {
     }
 
     fn hidden_lines(&self) -> i32 {
+        if LONG.get() == Long::Whole {
+            return 0;
+        }
         let metrics = self.pango_context().metrics(None, None);
         let line = metrics.height() / gtk::pango::SCALE;
         folded_line_count(self.imp().content_height.get(), line.max(1))
@@ -711,7 +739,7 @@ impl FoldBox {
             self.queue_resize();
         }
         if let (Some(more), Some(less)) = (imp.more.get(), imp.less.get()) {
-            more.set_visible(folded && hidden > 0);
+            more.set_visible(folded && hidden > 0 && LONG.get() == Long::Folds);
             more.set_label(&if hidden == 1 {
                 "… 1 more line".to_string()
             } else {
