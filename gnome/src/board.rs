@@ -29,11 +29,28 @@ struct Column {
 
 impl Filter {
     /// As the core takes it.
-    fn name(self) -> &'static str {
+    pub fn name(self) -> &'static str {
         match self {
             Filter::All => "",
             Filter::Unread => "unread",
             Filter::Starred => "starred",
+        }
+    }
+
+    pub fn named(name: &str) -> Filter {
+        match name {
+            "unread" => Filter::Unread,
+            "starred" => Filter::Starred,
+            _ => Filter::All,
+        }
+    }
+
+    /// Whether `thread` is one of those.
+    pub fn passes(self, thread: &Value) -> bool {
+        match self {
+            Filter::All => true,
+            Filter::Unread => thread["unread_count"].as_u64().unwrap_or(0) > 0,
+            Filter::Starred => thread["starred"] == true || thread["has_starred_items"] == true,
         }
     }
 }
@@ -92,8 +109,8 @@ const COLUMN_WIDTH: i32 = 360;
 const COLUMN_WIDTH_RANGE: (i32, i32) = (240, 700);
 const COLUMN_WIDTH_STEP: i32 = 20;
 
-#[derive(Clone, Copy, PartialEq)]
-enum Filter {
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Filter {
     All,
     Unread,
     Starred,

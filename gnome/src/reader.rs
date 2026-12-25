@@ -1716,6 +1716,7 @@ impl Window {
             plain_body(message, &fold, Some(search));
         }
         let card = bubble_card(message, &body, formatted, &self.message_menu(message));
+        self.offer_quoting(message, body.upcast_ref());
         self.place_translation(message, &card, &body);
         if let Some(strip) = self.seal_strip(message) {
             card.insert_child_after(&strip, card.first_child().as_ref());

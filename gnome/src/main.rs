@@ -31,6 +31,7 @@ mod dav;
 mod details;
 mod drafts;
 mod events;
+mod export;
 mod feeds;
 mod files;
 mod fold;
@@ -80,6 +81,7 @@ mod task_notice;
 mod thread_search;
 mod translation;
 mod triage;
+mod views;
 mod whats_new;
 mod when;
 mod window_state;
@@ -193,6 +195,11 @@ type FolderLine = (usize, String, &'static str, u64, Option<Shown>, String);
 #[derive(Clone, PartialEq)]
 enum Mailbox {
     Unified,
+    /// A smart folder, by its id.
+    View {
+        id: String,
+        name: String,
+    },
     /// `feeds` for an RSS account, which has no folders.
     Account {
         id: String,
@@ -259,6 +266,13 @@ struct Window {
     mailbox_title: gtk::Label,
     /// Subscribes to one more feed, in a feed account.
     add_feed: gtk::Button,
+    /// Which conversations the list shows, and whether only those with
+    /// files; its button shows that something is left out.
+    list_filter: Cell<board::Filter>,
+    list_attachments: Cell<bool>,
+    filter_button: gtk::MenuButton,
+    /// Whether a folder is being exported.
+    exporting: Cell<bool>,
     /// What of the mailbox is shown, and the switcher's rows: a folder or,
     /// for a path step no folder stands at, a heading.
     folder: RefCell<Shown>,
@@ -267,6 +281,8 @@ struct Window {
     folder_popover: gtk::Popover,
     /// Only for an account with folders of its own.
     new_folder: gtk::Button,
+    /// What can be done with the smart folder shown.
+    view_tools: gtk::Box,
     folder_rows: Rc<RefCell<Vec<FolderRow>>>,
     /// The account whose own folders the switcher lists, and them as the
     /// core last gave them: unchanged, the rows aren't drawn again.
@@ -536,6 +552,8 @@ impl Window {
             .visible(false)
             .build();
         folder_box.append(&new_folder);
+        let view_tools = gtk::Box::new(gtk::Orientation::Vertical, 0);
+        folder_box.append(&view_tools);
         let folder_popover = gtk::Popover::builder().child(&folder_box).build();
         let folder_rows: Rc<RefCell<Vec<FolderRow>>> = Rc::default();
         let rows = folder_rows.clone();
@@ -582,6 +600,8 @@ impl Window {
         let heading = gtk::Box::new(gtk::Orientation::Horizontal, 0);
         heading.append(&folder_button);
         heading.append(&add_feed);
+        let filter_button = list_filter_button();
+        heading.append(&filter_button);
         let thread_column = gtk::Box::new(gtk::Orientation::Vertical, 0);
         thread_column.add_css_class("thread-pane");
         thread_column.append(&heading);
@@ -832,11 +852,16 @@ impl Window {
             mailboxes,
             mailbox_title,
             add_feed,
+            list_filter: Cell::new(board::Filter::All),
+            list_attachments: Cell::new(false),
+            filter_button,
+            exporting: Cell::new(false),
             folder: RefCell::new(Shown::Role(&FOLDERS[0])),
             folder_list: folder_list.clone(),
             folder_filter,
             folder_popover: folder_popover.clone(),
             new_folder: new_folder.clone(),
+            view_tools,
             folder_rows,
             account_folders: RefCell::default(),
             search,
@@ -1003,45 +1028,46 @@ impl Window {
 
         let w = this.clone();
         this.mailboxes.connect_row_activated(move |_, row| {
-            let mailbox = match row.index() {
-                RAIL_MAIL => Mailbox::Unified,
-                index => {
-                    // The boards, then the accounts.
-                    let at = index as usize - 1;
-                    let board = w.board.boards.borrow().get(at).cloned();
-                    if let Some(board) = board {
-                        w.show_board_of(&str_of(&board, "id"));
-                        return;
-                    }
-                    let at = at - w.board.boards.borrow().len();
-                    let accounts = w.accounts.borrow();
-                    let Some(account) = accounts.get(at) else {
-                        return;
-                    };
-                    Mailbox::Account {
-                        id: str_of(account, "id"),
-                        name: str_of(account, "display_name"),
-                        feeds: is_feeds(account),
-                    }
+            let mailbox = match w.rail().into_iter().nth(row.index() as usize) {
+                Some(views::Rail::Unified) => Mailbox::Unified,
+                Some(views::Rail::View(view)) => Mailbox::View {
+                    id: str_of(&view, "id"),
+                    name: str_of(&view, "name"),
+                },
+                Some(views::Rail::Board(board)) => {
+                    w.show_board_of(&str_of(&board, "id"));
+                    return;
                 }
+                Some(views::Rail::Account(account)) => Mailbox::Account {
+                    id: str_of(&account, "id"),
+                    name: str_of(&account, "display_name"),
+                    feeds: is_feeds(&account),
+                },
+                None => return,
             };
-            w.show_board(false);
-            // One account's own folder means nothing in another: go back to
-            // its Inbox. A folder every account has stays chosen.
-            if *w.mailbox.borrow() != mailbox {
-                let mut folder = w.folder.borrow_mut();
-                if matches!(*folder, Shown::Own { .. }) {
-                    *folder = Shown::Role(&FOLDERS[0]);
-                }
-            }
-            *w.mailbox.borrow_mut() = mailbox;
-            w.account_folders.replace(None);
-            w.render_folders();
-            w.inner.set_show_content(false);
-            // What is stored shows at once; new items follow from the servers.
-            w.clone().load_threads(Load::Show);
-            w.clone().load_threads(Load::Fetch);
+            w.show_mailbox(mailbox);
         });
+        // What a smart folder offers, from its icon.
+        let w = this.clone();
+        let click = gtk::GestureClick::builder().button(3).build();
+        click.connect_pressed(move |click, _, x, y| {
+            let row = w.mailboxes.row_at_y(y as i32);
+            let at = row.map(|row| row.index() as usize);
+            let Some(views::Rail::View(view)) = at.and_then(|at| w.rail().into_iter().nth(at))
+            else {
+                return;
+            };
+            click.set_state(gtk::EventSequenceState::Claimed);
+            let menu = ask::popover(w.view_choices(&str_of(&view, "id")));
+            // The menu is of the box beside the strip, which can hold one.
+            let at = gtk::graphene::Point::new(x as f32, y as f32);
+            let at = w.mailboxes.compute_point(&w.under_views, &at);
+            let at = at.unwrap_or_else(|| gtk::graphene::Point::new(0.0, y as f32));
+            let spot = gtk::gdk::Rectangle::new(at.x() as i32, at.y() as i32, 1, 1);
+            triage::show_over(&w.under_views, &spot, &menu);
+            menu.popup();
+        });
+        this.mailboxes.add_controller(click);
 
         let w = this.clone();
         folder_list.connect_row_activated(move |_, row| {
@@ -1208,6 +1234,27 @@ impl Window {
         this
     }
 
+    /// Show a mailbox's list, in place of whatever the window shows.
+    fn show_mailbox(self: &Rc<Self>, mailbox: Mailbox) {
+        self.show_board(false);
+        // One account's own folder means nothing in another: go back to
+        // its Inbox. A folder every account has stays chosen.
+        if *self.mailbox.borrow() != mailbox {
+            let mut folder = self.folder.borrow_mut();
+            if matches!(*folder, Shown::Own { .. }) {
+                *folder = Shown::Role(&FOLDERS[0]);
+            }
+        }
+        *self.mailbox.borrow_mut() = mailbox;
+        self.account_folders.replace(None);
+        self.render_folders();
+        self.inner.set_show_content(false);
+        // What is stored shows at once; new items follow from the servers.
+        self.clone().load_threads(Load::Show);
+        self.clone().load_threads(Load::Fetch);
+        self.select_shown_mailbox();
+    }
+
     fn load_accounts(self: Rc<Self>) {
         glib::spawn_future_local(async move {
             self.read_accounts().await;
@@ -1280,21 +1327,21 @@ impl Window {
         if self.on_calendar() {
             return;
         }
-        let boards = self.board.boards.borrow();
-        let shown = self.board.shown.borrow();
-        let index = match &*self.mailbox.borrow() {
-            _ if self.on_board() => boards
-                .iter()
-                .position(|board| str_of(board, "id") == *shown)
-                .map_or(RAIL_MAIL, |at| at as i32 + 1),
-            Mailbox::Unified => RAIL_MAIL,
-            Mailbox::Account { id, .. } => self
-                .accounts
-                .borrow()
-                .iter()
-                .position(|account| str_of(account, "id") == *id)
-                .map_or(RAIL_MAIL, |at| (at + 1 + boards.len()) as i32),
+        let board = self.on_board().then(|| self.board.shown.borrow().clone());
+        let mailbox = self.mailbox.borrow();
+        let is_shown = |item: &views::Rail| match (item, &board, &*mailbox) {
+            (views::Rail::Board(item), Some(shown), _) => str_of(item, "id") == *shown,
+            (views::Rail::View(item), None, Mailbox::View { id, .. })
+            | (views::Rail::Account(item), None, Mailbox::Account { id, .. }) => {
+                str_of(item, "id") == *id
+            }
+            _ => false,
         };
+        let index = self
+            .rail()
+            .iter()
+            .position(is_shown)
+            .map_or(RAIL_MAIL, |at| at as i32);
         self.mailboxes
             .select_row(self.mailboxes.row_at_index(index).as_ref());
     }
@@ -1388,6 +1435,12 @@ impl Window {
         let unified = mailbox_row(&inbox_icon, "Unified inbox", unread_in(None));
         unified.set_visible(self.prefs.unified());
         self.mailboxes.append(&unified);
+        for view in self.prefs.views() {
+            let counted = self.board.unreads.borrow();
+            let unread = counted.get(&str_of(&view, "id")).copied().unwrap_or(0);
+            let row = mailbox_row(&self.view_tile(&view), &str_of(&view, "name"), unread);
+            self.mailboxes.append(&row);
+        }
         for board in self.board.boards.borrow().iter() {
             let icon: gtk::Widget = match self.board_picture(board) {
                 Some(picture) => {
@@ -1435,6 +1488,7 @@ impl Window {
     /// or every folder.
     fn wire_mail_search(self: &Rc<Self>) {
         self.wire_search_options(&self.mail_search);
+        self.wire_saving_searches();
         let label = gtk::Label::builder()
             .label("Search In")
             .hexpand(true)
@@ -1469,6 +1523,8 @@ impl Window {
         // comes back to it: feeds have their inbox, and folders of their own.
         let shown = match self.folder.borrow().clone() {
             Shown::Role(_) if feeds => Shown::Role(&FOLDERS[0]),
+            // A smart folder is a list of its own.
+            _ if matches!(&mailbox, Mailbox::View { .. }) => Shown::Role(&FOLDERS[0]),
             // Local folders' own store has no such list.
             Shown::Starred if matches!(&mailbox, Mailbox::Account { id, .. } if id == "local") => {
                 Shown::Role(&FOLDERS[0])
@@ -1476,6 +1532,7 @@ impl Window {
             shown => shown,
         };
         let (title, account) = match &mailbox {
+            Mailbox::View { name, .. } => (name.clone(), None),
             Mailbox::Unified if shown == Shown::Starred => (shown.label().to_string(), None),
             Mailbox::Unified => (format!("Unified {}", shown.label().to_lowercase()), None),
             Mailbox::Account {
@@ -1491,11 +1548,54 @@ impl Window {
         (shown, account)
     }
 
+    /// The list's filter, from the menu beside its title.
+    fn wire_list_filter(self: &Rc<Self>) {
+        let which = gio::SimpleAction::new_stateful(
+            "list-filter",
+            Some(glib::VariantTy::STRING),
+            &"".to_variant(),
+        );
+        let w = Rc::downgrade(self);
+        which.connect_activate(move |action, chosen| {
+            let (Some(w), Some(chosen)) = (w.upgrade(), chosen) else {
+                return;
+            };
+            action.set_state(chosen);
+            w.list_filter
+                .set(board::Filter::named(chosen.str().unwrap_or_default()));
+            w.filter_changed();
+        });
+        self.window.add_action(&which);
+        let files = gio::SimpleAction::new_stateful("list-attachments", None, &false.to_variant());
+        let w = Rc::downgrade(self);
+        files.connect_activate(move |action, _| {
+            let Some(w) = w.upgrade() else { return };
+            let on = !w.list_attachments.get();
+            action.set_state(&on.to_variant());
+            w.list_attachments.set(on);
+            w.filter_changed();
+        });
+        self.window.add_action(&files);
+    }
+
+    fn filter_changed(self: &Rc<Self>) {
+        let on = self.list_filter.get() != board::Filter::All || self.list_attachments.get();
+        if on {
+            self.filter_button.add_css_class("filter-on");
+        } else {
+            self.filter_button.remove_css_class("filter-on");
+        }
+        self.clone().load_threads(Load::Show);
+        self.clone().load_threads(Load::Fetch);
+    }
+
     fn load_threads(self: Rc<Self>, load: Load) {
         let mailbox = self.mailbox.borrow().clone();
         let (shown, account) = self.show_title();
         let query = self.search.text().to_string();
         let all_folders = self.search_all.get();
+        let filter = self.list_filter.get();
+        let with_files = self.list_attachments.get();
         if load == Load::Show {
             self.thread_stack.set_visible_child_name("loading");
         }
@@ -1516,6 +1616,8 @@ impl Window {
                 "refresh": load == Load::Fetch,
                 "query": query,
                 "scope": if all_folders { "all" } else { "folder" },
+                "filter": filter.name(),
+                "attachments": with_files,
             });
             // An account's folder is read from the account itself, the unified
             // view from every account's at once.
@@ -1527,7 +1629,10 @@ impl Window {
                         Shown::Role(folder) => folder.role,
                         _ => FOLDERS[0].role,
                     };
-                    let params = with_param(params, "folder_role", json!(role));
+                    let mut params = with_param(params, "folder_role", json!(role));
+                    if let Mailbox::View { id, .. } = &mailbox {
+                        params["account"] = json!(format!("view:{id}"));
+                    }
                     let result = self.core.call("messages.unifiedRecent", params).await;
                     // The strip's badges count unread mail in the inboxes.
                     // They hold even if the user has moved on meanwhile: a
@@ -1536,6 +1641,7 @@ impl Window {
                     if let Ok(result) = &result
                         && query.is_empty()
                         && shown.is_inbox()
+                        && mailbox == Mailbox::Unified
                     {
                         self.show_badges(badges, &result["folder_unreads"]);
                     }
@@ -1546,6 +1652,8 @@ impl Window {
             if *self.mailbox.borrow() != mailbox
                 || self.search.text() != query
                 || self.search_all.get() != all_folders
+                || self.list_filter.get() != filter
+                || self.list_attachments.get() != with_files
                 || self.show_title().0 != shown
             {
                 return;
@@ -1603,8 +1711,21 @@ impl Window {
                         .as_deref()
                         .is_none_or(|id| str_of(thread, "account_id") == id)
                 })
+                // Not every list the core gives is filtered there.
+                .filter(|thread| {
+                    filter.passes(thread) && (!with_files || thread["has_attachments"] == true)
+                })
                 .collect();
             let shown_threads = self.threads.borrow().clone();
+            let filtered = filter != board::Filter::All || with_files;
+            let threads = match self.open_thread_id.borrow().as_deref() {
+                // The conversation being read stays, though it isn't unread
+                // any more, as in Meron.
+                Some(open) if filtered && load != Load::Show => {
+                    keeping(&shown_threads, threads, open)
+                }
+                _ => threads,
+            };
             self.clone()
                 .fill_list(&self.thread_list, &shown_threads, &threads);
             let missing = result["missing"].as_bool().unwrap_or(false);
@@ -1627,8 +1748,9 @@ impl Window {
             self.awaiting_sync.replace(awaited);
             let account_name = match &mailbox {
                 Mailbox::Account { name, .. } => name.clone(),
-                Mailbox::Unified => String::new(),
+                _ => String::new(),
             };
+            let is_view = matches!(&mailbox, Mailbox::View { .. });
             let description = format!(
                 "{account_name} has no {} folder",
                 shown.label().to_lowercase()
@@ -1646,6 +1768,17 @@ impl Window {
                 )
             } else if !query.is_empty() {
                 ("No Results".to_string(), Some("Try different words"))
+            } else if filtered {
+                (
+                    match (filter, with_files) {
+                        (board::Filter::Unread, false) => "No Unread Messages",
+                        (board::Filter::Starred, false) => "Nothing Starred",
+                        (board::Filter::All, _) => "No Attachments",
+                        _ => "No Messages",
+                    }
+                    .to_string(),
+                    Some("The rest is hidden by the filter"),
+                )
             } else if shown == Shown::Starred {
                 (
                     "Nothing Starred".to_string(),
@@ -1653,6 +1786,8 @@ impl Window {
                 )
             } else if feeds && shown.is_inbox() {
                 ("No Feeds".to_string(), Some("Add a feed to start reading"))
+            } else if is_view {
+                ("No Messages".to_string(), None)
             } else if shown.is_inbox() {
                 ("Inbox Zero".to_string(), None)
             } else if feeds {
@@ -1797,7 +1932,35 @@ impl Window {
         let mut rows: Vec<FolderLine> = Vec::new();
         self.new_folder
             .set_visible(matches!(&*self.mailbox.borrow(), Mailbox::Account { .. }));
+        let is_view = matches!(&*self.mailbox.borrow(), Mailbox::View { .. });
+        if let Some(list) = self
+            .folder_list
+            .ancestor(gtk::ScrolledWindow::static_type())
+        {
+            list.set_visible(!is_view);
+        }
+        while let Some(tool) = self.view_tools.first_child() {
+            self.view_tools.remove(&tool);
+        }
         match &*self.mailbox.borrow() {
+            // It has no folders to switch to: what can be done with it is
+            // here instead.
+            Mailbox::View { id, .. } => {
+                for (text, run) in self.view_choices(id) {
+                    let tool = gtk::Button::builder()
+                        .child(&label(text, &[]))
+                        .css_classes(["flat"])
+                        .build();
+                    let popover = self.folder_popover.downgrade();
+                    tool.connect_clicked(move |_| {
+                        if let Some(popover) = popover.upgrade() {
+                            popover.popdown();
+                        }
+                        run();
+                    });
+                    self.view_tools.append(&tool);
+                }
+            }
             Mailbox::Unified => {
                 for folder in &FOLDERS {
                     rows.push((
@@ -1985,7 +2148,7 @@ impl Window {
         name.set_hexpand(true);
         let subject_line = gtk::Box::new(gtk::Orientation::Horizontal, 6);
         // In a list of several accounts, whose it is.
-        if (self.on_board() || *self.mailbox.borrow() == Mailbox::Unified)
+        if (self.on_board() || !matches!(&*self.mailbox.borrow(), Mailbox::Account { .. }))
             && let Some(mark) = self.account_mark(&str_of(thread, "account_id"))
         {
             subject_line.append(&mark);
@@ -2321,6 +2484,8 @@ impl Window {
         self.wire_task_lists();
         self.action("add-feed", |w| w.add_feed());
         self.action("new-board", |w| w.new_board());
+        self.wire_list_filter();
+        self.action("new-view", |w| w.new_view());
         self.action("open-eml", |w| w.pick_eml());
 
         let w = self.clone();
@@ -3091,6 +3256,7 @@ fn about_dialog() -> adw::AboutDialog {
 fn main_menu() -> gio::Menu {
     let add = gio::Menu::new();
     add.append(Some("Add Account…"), Some("win.add-account"));
+    add.append(Some("New Smart Folder…"), Some("win.new-view"));
     add.append(Some("New Board…"), Some("win.new-board"));
     add.append(Some("Open Message File…"), Some("win.open-eml"));
     add.append(Some("Sync Mailboxes"), Some("win.sync"));
@@ -3166,6 +3332,43 @@ fn scrolled(child: &impl IsA<gtk::Widget>) -> gtk::ScrolledWindow {
 }
 
 /// The row for Starred in the folder switcher.
+/// The list as `now` has it, with the conversation `open` where `before` had
+/// it, should it be gone.
+fn keeping(before: &[Value], mut now: Vec<Value>, open: &str) -> Vec<Value> {
+    let is_open = |thread: &Value| str_of(thread, "thread_id") == open;
+    if !now.iter().any(is_open)
+        && let Some(at) = before.iter().position(is_open)
+    {
+        let mut thread = before[at].clone();
+        thread["unread_count"] = json!(0);
+        now.insert(at.min(now.len()), thread);
+    }
+    now
+}
+
+/// The menu beside the list's title: which conversations it shows.
+fn list_filter_button() -> gtk::MenuButton {
+    let which = gio::Menu::new();
+    for (text, name) in [("All", ""), ("Unread", "unread"), ("Starred", "starred")] {
+        let item = gio::MenuItem::new(Some(text), None);
+        item.set_action_and_target_value(Some("win.list-filter"), Some(&name.to_variant()));
+        which.append_item(&item);
+    }
+    let files = gio::Menu::new();
+    files.append(Some("Has Attachment"), Some("win.list-attachments"));
+    let menu = gio::Menu::new();
+    menu.append_section(None, &which);
+    menu.append_section(None, &files);
+    gtk::MenuButton::builder()
+        .icon_name("view-more-horizontal-symbolic")
+        .tooltip_text("Filter")
+        .menu_model(&menu)
+        .css_classes(["flat"])
+        .valign(gtk::Align::Center)
+        .margin_end(6)
+        .build()
+}
+
 fn starred_row() -> FolderLine {
     (
         0,

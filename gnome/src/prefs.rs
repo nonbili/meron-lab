@@ -39,7 +39,7 @@ pub const TASKS: &str = "tasks_enabled";
 pub const LAYOUT: &str = "conversation_layout";
 pub const TOOLBAR: &str = "conversation_toolbar";
 
-const KEYS: [&str; 27] = [
+const KEYS: [&str; 28] = [
     crate::hotkeys::OVERRIDES,
     READ_AFTER,
     QUOTE,
@@ -67,6 +67,7 @@ const KEYS: [&str; 27] = [
     TASKS,
     LAYOUT,
     TOOLBAR,
+    crate::views::VIEWS,
 ];
 
 /// What can stand at the top of a conversation, by Meron's names, in the
@@ -235,6 +236,11 @@ impl Prefs {
         known.unwrap_or("reply")
     }
 
+    /// The smart folders, in order.
+    pub fn views(&self) -> Vec<Value> {
+        crate::views::readable(&self.0.borrow()[crate::views::VIEWS])
+    }
+
     /// Whether messages stand one under the other rather than as in a chat.
     pub fn stacks(&self) -> bool {
         self.0.borrow()[LAYOUT] == "traditional"
@@ -369,6 +375,7 @@ impl Window {
             }
             BADGES | UNIFIED | HIDDEN_ACCOUNTS => self.redraw_strip(),
             WEEK_NUMBERS if self.on_calendar() => self.clone().load_full_calendar(),
+            crate::views::VIEWS => self.views_changed(),
             crate::hotkeys::OVERRIDES => self.follow_hotkeys(),
             _ => {}
         }

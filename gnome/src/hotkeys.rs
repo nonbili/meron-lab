@@ -445,7 +445,7 @@ impl Window {
 
     /// The conversation in front, to act on. None where none is on screen,
     /// or a message being written is.
-    fn conversation_in_front(&self) -> Option<gtk::Widget> {
+    pub fn conversation_in_front(&self) -> Option<gtk::Widget> {
         self.tabs
             .selected_page()
             .filter(|_| self.reader_shown())

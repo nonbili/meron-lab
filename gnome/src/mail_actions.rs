@@ -8,11 +8,12 @@ use super::reader::MailThread;
 use super::{Load, Mailbox, Shown, Window, ask, label, str_of};
 use adw::prelude::*;
 use base64::Engine as _;
-use gtk::glib;
+use gtk::{gio, glib};
 use serde_json::{Value, json};
 use std::cell::RefCell;
 use std::collections::BTreeSet;
 use std::rc::Rc;
+use webkit::prelude::WebViewExt;
 
 /// A tag as the core keeps it: small letters, words joined.
 fn tag_of(typed: &str) -> Option<String> {
@@ -57,6 +58,74 @@ pub fn tags_on(messages: &[Value]) -> Vec<String> {
         }
     }
     tags.into_iter().collect()
+}
+
+const QUOTE: &str = "Quote in Reply";
+
+/// Offer it in a plain text's own menu, for what is selected in it.
+fn quote_from_label(label: &gtk::Label, quote: impl Fn(&str) + 'static) {
+    let menu = gio::Menu::new();
+    menu.append(Some(QUOTE), Some("passage.quote"));
+    label.set_extra_menu(Some(&menu));
+    let action = gio::SimpleAction::new("quote", None);
+    let from = label.downgrade();
+    action.connect_activate(move |_, _| {
+        let Some(label) = from.upgrade() else { return };
+        let picked = label.selection_bounds().map(|(start, end)| {
+            let text = label.text();
+            let count = (end - start).max(0) as usize;
+            text.chars()
+                .skip(start.max(0) as usize)
+                .take(count)
+                .collect()
+        });
+        let picked: String = picked.unwrap_or_default();
+        quote(&picked);
+    });
+    let group = gio::SimpleActionGroup::new();
+    group.add_action(&action);
+    label.insert_action_group("passage", Some(&group));
+    // Offered only while something is selected, looked at as the menu opens.
+    let click = gtk::GestureClick::builder()
+        .button(3)
+        .propagation_phase(gtk::PropagationPhase::Capture)
+        .build();
+    let of = label.downgrade();
+    click.connect_pressed(move |_, _, _, _| {
+        if let Some(label) = of.upgrade() {
+            action.set_enabled(label.selection_bounds().is_some());
+        }
+    });
+    label.add_controller(click);
+}
+
+/// The same for a formatted message, in WebKit's menu.
+fn quote_from_page(page: &webkit::WebView, quote: impl Fn(&str) + 'static) {
+    let action = gio::SimpleAction::new("quote", None);
+    let from = page.downgrade();
+    let quote = Rc::new(quote);
+    action.connect_activate(move |_, _| {
+        let Some(page) = from.upgrade() else { return };
+        let quote = quote.clone();
+        page.evaluate_javascript(
+            "String(window.getSelection())",
+            None,
+            None,
+            None::<&gio::Cancellable>,
+            move |picked| {
+                if let Ok(picked) = picked {
+                    quote(&picked.to_str());
+                }
+            },
+        );
+    });
+    page.connect_context_menu(move |_, menu, hit| {
+        if hit.context_is_selection() {
+            menu.append(&webkit::ContextMenuItem::from_gaction(&action, QUOTE, None));
+        }
+        // The reader's own look at it goes on after this.
+        false
+    });
 }
 
 /// A tag as a small pill.
@@ -104,15 +173,90 @@ impl Window {
     }
 
     fn reply_to(self: &Rc<Self>, message: &Value) {
-        self.answer_one(message, Draft::reply);
+        self.answer_one(message, Draft::reply, "");
     }
 
     fn forward_one(self: &Rc<Self>, message: &Value) {
-        self.answer_one(message, Draft::forward);
+        self.answer_one(message, Draft::forward, "");
     }
 
-    /// Answer one message, from the address it came to.
-    fn answer_one(self: &Rc<Self>, message: &Value, make: fn(&str, &[Value], &str) -> Draft) {
+    /// Offer "Quote in Reply" for text picked in a message shown in `body`.
+    pub fn offer_quoting(self: &Rc<Self>, message: &Value, body: &gtk::Widget) {
+        // What came encrypted isn't quoted, and what came from a file has no
+        // account to answer from.
+        if message["crypto"]["encrypted"] == true
+            || str_of(message, "account_id").is_empty()
+            || crate::reader::is_draft(message)
+        {
+            return;
+        }
+        let mut look = vec![body.clone()];
+        while let Some(widget) = look.pop() {
+            let quote = {
+                let (w, message) = (Rc::downgrade(self), message.clone());
+                let from = widget.downgrade();
+                move |passage: &str| {
+                    if let (Some(w), Some(from)) = (w.upgrade(), from.upgrade()) {
+                        w.quote_in_reply(&message, passage, &from);
+                    }
+                }
+            };
+            if let Some(page) = widget.downcast_ref::<webkit::WebView>() {
+                quote_from_page(page, quote);
+                continue;
+            }
+            match widget.downcast_ref::<gtk::Label>() {
+                Some(label) if label.is_selectable() => quote_from_label(label, quote),
+                _ => {}
+            }
+            let mut child = widget.first_child();
+            while let Some(next) = child {
+                child = next.next_sibling();
+                look.push(next);
+            }
+        }
+    }
+
+    /// Put a passage of `message` in the reply below its conversation, or in
+    /// a new one where there is no box for it.
+    fn quote_in_reply(self: &Rc<Self>, message: &Value, passage: &str, from: &gtk::Widget) {
+        let quoted = super::compose::passage_quote(passage);
+        if quoted.is_empty() {
+            return self.say("Select what to quote first");
+        }
+        let below = self
+            .conversation_in_front()
+            .filter(|page| from.is_ancestor(page))
+            .and_then(|page| crate::hotkeys::named(&page, crate::hotkeys::QUICK_REPLY))
+            .and_downcast::<gtk::TextView>()
+            .filter(|text| text.is_mapped() && text.is_sensitive());
+        let Some(text) = below else {
+            return self.answer_one(message, Draft::reply, &quoted);
+        };
+        let buffer = text.buffer();
+        let written = buffer.text(&buffer.start_iter(), &buffer.end_iter(), false);
+        let written = written.trim_end();
+        let between = if written.is_empty() { "" } else { "\n\n" };
+        // What is there already stays as it is, to be undone to.
+        let mut end = buffer.end_iter();
+        let mut start = buffer.iter_at_offset(written.chars().count() as i32);
+        buffer.begin_user_action();
+        buffer.delete(&mut start, &mut end);
+        buffer.insert(&mut buffer.end_iter(), &format!("{between}{quoted}\n\n"));
+        buffer.end_user_action();
+        buffer.place_cursor(&buffer.end_iter());
+        text.grab_focus();
+        text.scroll_mark_onscreen(&buffer.get_insert());
+    }
+
+    /// Answer one message, from the address it came to, with `begun` written
+    /// already.
+    fn answer_one(
+        self: &Rc<Self>,
+        message: &Value,
+        make: fn(&str, &[Value], &str) -> Draft,
+        begun: &str,
+    ) {
         let account = str_of(message, "account_id");
         let messages = std::slice::from_ref(message);
         let mut draft = make(&account, messages, &str_of(message, "subject"));
@@ -123,7 +267,10 @@ impl Window {
             .find(|known| str_of(known, "id") == account)
             .map(|known| super::compose::answering_alias(known, messages))
             .unwrap_or_default();
-        if draft.answers && self.prefs.quotes() {
+        if !begun.is_empty() {
+            // The passage stands for the whole.
+            draft.body = format!("{begun}\n\n");
+        } else if draft.answers && self.prefs.quotes() {
             draft.quote = super::compose::reply_quote(messages);
         }
         self.compose(draft);

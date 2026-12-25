@@ -448,6 +448,31 @@ pub fn reply_quote(messages: &[Value]) -> String {
     )
 }
 
+/// A passage picked in a message, quoted for the reply written under it. The
+/// blank lines around it go; empty when there is nothing else.
+pub fn passage_quote(passage: &str) -> String {
+    let passage = passage
+        .replace("\r\n", "\n")
+        .replace('\r', "\n")
+        .replace('\u{a0}', " ");
+    let lines: Vec<&str> = passage.lines().map(str::trim_end).collect();
+    let Some(first) = lines.iter().position(|line| !line.is_empty()) else {
+        return String::new();
+    };
+    let last = lines
+        .iter()
+        .rposition(|line| !line.is_empty())
+        .unwrap_or(first);
+    let quoted: Vec<String> = lines[first..=last]
+        .iter()
+        .map(|line| match *line {
+            "" => ">".to_string(),
+            line => format!("> {line}"),
+        })
+        .collect();
+    quoted.join("\n")
+}
+
 /// What is written, with `quote` below it.
 pub fn with_quote(written: &str, quote: &str) -> String {
     if quote.is_empty() {
@@ -551,7 +576,7 @@ impl Window {
         // From the reply's address, else the mailbox shown, else the first.
         let shown = match &*self.mailbox.borrow() {
             Mailbox::Account { id, .. } => id.clone(),
-            Mailbox::Unified => String::new(),
+            _ => String::new(),
         };
         let chosen = senders
             .iter()
@@ -1170,6 +1195,12 @@ mod tests {
         assert_eq!(alias(&[sent, to("sales@a.test")]), "desk@a.test");
         let sent = json!({ "outgoing": true, "from_addr": "ann@a.test" });
         assert_eq!(alias(&[sent, to("sales@a.test")]), "");
+    }
+
+    #[test]
+    fn a_passage_is_quoted_without_the_blank_lines_around_it() {
+        assert_eq!(passage_quote("\n\nHi \n\nthere\r\n \n"), "> Hi\n>\n> there");
+        assert_eq!(passage_quote(" \n\u{a0}\n"), "");
     }
 
     #[test]

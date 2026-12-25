@@ -515,6 +515,7 @@ impl Window {
 
     /// Columns of folders that were renamed show them under their new names.
     pub fn follow_renames(self: &Rc<Self>, account: &str, renames: &Value) {
+        self.reread_views();
         self.change_folders_shown(account, |folder| {
             Some(renamed(renames, folder).unwrap_or(folder).to_string())
         });
@@ -522,6 +523,7 @@ impl Window {
 
     /// Columns of folders that were deleted go.
     pub fn follow_removals(self: &Rc<Self>, account: &str, removed: &Value) {
+        self.reread_views();
         let gone = |folder: &str| {
             let removed = removed.as_array();
             removed.is_some_and(|all| all.iter().any(|one| one.as_str() == Some(folder)))
@@ -588,10 +590,13 @@ impl Window {
         let counting = |board: &Value| board["showUnreadBadge"] == true;
         let counted: Vec<Value> = {
             let boards = self.board.boards.borrow();
+            // A smart folder's count always shows, as in Meron.
+            let views = self.prefs.views();
             boards
                 .iter()
                 .filter(|board| counting(board))
                 .cloned()
+                .chain(views.iter().map(crate::views::counted_as_board))
                 .collect()
         };
         // Only the latest count is shown, whichever ends last.

@@ -305,7 +305,7 @@ impl Window {
     }
 
     /// A folder of its own for a file on its way, for this user only.
-    fn passing_folder(&self) -> Result<PathBuf, String> {
+    pub fn passing_folder(&self) -> Result<PathBuf, String> {
         use std::os::unix::fs::DirBuilderExt;
         let root = self.core.profile.opened_files("");
         let dir = root.join(glib::uuid_string_random().as_str());
@@ -576,7 +576,7 @@ impl Window {
 }
 
 /// `name` in `folder`, with a number where a file there has it already.
-fn free_path(folder: &Path, name: &str) -> Option<PathBuf> {
+pub fn free_path(folder: &Path, name: &str) -> Option<PathBuf> {
     let (stem, ext) = name.rsplit_once('.').unwrap_or((name, ""));
     std::iter::once(folder.join(name))
         .chain((2..1000).map(|n| folder.join(format!("{stem} ({n}).{ext}"))))

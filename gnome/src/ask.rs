@@ -296,7 +296,7 @@ pub async fn write_file(path: &Path, data: Vec<u8>, private: bool) -> Result<(),
         .unwrap_or_else(|_| Err("something went wrong".into()))
 }
 
-fn write_whole(path: &Path, data: &[u8], private: bool) -> std::io::Result<()> {
+pub fn write_whole(path: &Path, data: &[u8], private: bool) -> std::io::Result<()> {
     use std::io::Write;
     use std::os::unix::fs::OpenOptionsExt;
     let name = path

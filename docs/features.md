@@ -205,7 +205,9 @@ belongs to a feature there, or under `infrastructure`.
 | `mail.readAttachment` | – | – | ✓ |
 | `mail.search` | ✓ | – | ✓ |
 | `mcp.prepareDelete` | – | ✓ | – |
+| `messages.exportUids` | – | ✓ | – |
 | `messages.saveRaw` | – | ✓ | – |
+| `messages.saveRawBatch` | – | ✓ | – |
 | `messages.setTags` | – | ✓ | – |
 | `oauth.gmailBegin` | ✓ | – | ✓ |
 | `oauth.gmailPollProfile` | ✓ | – | – |

@@ -344,6 +344,18 @@ impl Window {
                 })),
             ));
         }
+        if !feeds {
+            items.push((
+                "Export Messages…",
+                run(Rc::new(|w, account, folder| {
+                    let name = match folder["role"].as_str() {
+                        Some("inbox") => "Inbox".to_string(),
+                        _ => shown_name(folder),
+                    };
+                    w.export_folder(account, &str_of(folder, "name"), &name)
+                })),
+            ));
+        }
         // The server's special folders stay.
         if role == "folder" {
             items.push((

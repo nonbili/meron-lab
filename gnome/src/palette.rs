@@ -317,6 +317,12 @@ impl Window {
                 "win.add-account",
             ),
             action(
+                "New Smart Folder…",
+                "list-add-symbolic",
+                "create view saved search merge folders",
+                "win.new-view",
+            ),
+            action(
                 "New Board…",
                 "list-add-symbolic",
                 "create kanban columns",
@@ -376,21 +382,25 @@ impl Window {
 
         // What the strip goes to, in its order.
         let names: Vec<(String, &str, &str)> = {
-            let boards = self.board.boards.borrow();
-            let accounts = self.accounts.borrow();
-            let mail = [(
-                "Unified Inbox".to_string(),
-                "mail-unread-symbolic",
-                "all mail accounts",
-            )];
-            let boards = boards
-                .iter()
-                .map(|board| (str_of(board, "name"), "view-dual-symbolic", "kanban board"));
-            let accounts = accounts.iter().map(|account| {
-                let name = str_of(account, "display_name");
-                (name, "avatar-default-symbolic", "account mailbox")
-            });
-            mail.into_iter().chain(boards).chain(accounts).collect()
+            let named = |item: crate::views::Rail| match item {
+                crate::views::Rail::Unified => (
+                    "Unified Inbox".to_string(),
+                    "mail-unread-symbolic",
+                    "all mail accounts",
+                ),
+                crate::views::Rail::View(view) => {
+                    (str_of(&view, "name"), "view-list-symbolic", "smart folder")
+                }
+                crate::views::Rail::Board(board) => {
+                    (str_of(&board, "name"), "view-dual-symbolic", "kanban board")
+                }
+                crate::views::Rail::Account(account) => (
+                    str_of(&account, "display_name"),
+                    "avatar-default-symbolic",
+                    "account mailbox",
+                ),
+            };
+            self.rail().into_iter().map(named).collect()
         };
         let shown = self.mailboxes.selected_row().map(|row| row.index());
         for (at, (name, icon, words)) in names.into_iter().enumerate() {

@@ -1074,7 +1074,7 @@ fn focus_on(list: &gtk::ListBox, threads: &[Value], id: &str) {
 
 /// Put `popover` over `over`, pointing at `spot`, until it is closed. The
 /// keyboard goes back to where it was.
-fn show_over(over: &gtk::Box, spot: &gdk::Rectangle, popover: &gtk::Popover) {
+pub fn show_over(over: &gtk::Box, spot: &gdk::Rectangle, popover: &gtk::Popover) {
     let before = over
         .root()
         .and_then(|root| root.focus())
