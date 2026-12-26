@@ -4,6 +4,7 @@
 //! key only where nothing is being typed and no dialog is open.
 
 use super::chat_sources::is_chat;
+use super::settings::SettingsDialog;
 use super::{Target, Window};
 use adw::prelude::*;
 use gtk::glib::translate::from_glib;
@@ -709,24 +710,19 @@ impl Window {
     }
 
     /// Preferences: a row that leads to the shortcuts, to change them.
-    pub fn hotkeys_group(self: &Rc<Self>) -> adw::PreferencesGroup {
-        let group = adw::PreferencesGroup::new();
+    pub fn hotkeys_row(self: &Rc<Self>, dialog: &SettingsDialog) -> adw::ActionRow {
         let row = adw::ActionRow::builder()
             .title("Keyboard Shortcuts")
             .activatable(true)
             .build();
         row.add_suffix(&gtk::Image::from_icon_name("go-next-symbolic"));
-        let w = Rc::downgrade(self);
-        row.connect_activated(move |row| {
-            let dialog = row
-                .ancestor(adw::PreferencesDialog::static_type())
-                .and_downcast::<adw::PreferencesDialog>();
-            if let (Some(w), Some(dialog)) = (w.upgrade(), dialog) {
+        let (w, dialog) = (Rc::downgrade(self), dialog.downgrade());
+        row.connect_activated(move |_| {
+            if let (Some(w), Some(dialog)) = (w.upgrade(), dialog.upgrade()) {
                 dialog.push_subpage(&w.hotkeys_page());
             }
         });
-        group.add(&row);
-        group
+        row
     }
 
     fn hotkeys_page(self: &Rc<Self>) -> adw::NavigationPage {

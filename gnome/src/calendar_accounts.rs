@@ -4,6 +4,7 @@
 
 use super::dav::{self, CALENDARS};
 use super::events::{ALERT_DAYS, ALERT_MINUTES, NO_ALERT, alert_label, calendar_label};
+use super::settings::SettingsDialog;
 use super::{Window, ask, feeds, str_of};
 use adw::prelude::*;
 use gtk::{gdk, glib};
@@ -36,10 +37,7 @@ struct Page {
 }
 
 impl Window {
-    pub fn calendars_page(
-        self: &Rc<Self>,
-        dialog: &adw::PreferencesDialog,
-    ) -> adw::PreferencesPage {
+    pub fn calendars_page(self: &Rc<Self>, dialog: &SettingsDialog) -> adw::PreferencesPage {
         let page = adw::PreferencesPage::builder()
             .title("Calendars")
             .name("calendars")
@@ -81,7 +79,7 @@ impl Window {
                 }
             })));
         let (kept, w) = (RefCell::new(Some(this)), Rc::downgrade(self));
-        dialog.connect_closed(move |_| {
+        dialog.on_page_leave(move || {
             kept.take();
             if let Some(w) = w.upgrade() {
                 w.calendar_accounts_changed.take();

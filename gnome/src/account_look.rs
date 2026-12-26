@@ -61,7 +61,12 @@ fn hex(color: &gdk::RGBA) -> String {
 impl Window {
     /// The account's picture, or its initials.
     pub fn account_avatar(&self, account: &Value, size: i32) -> adw::Avatar {
-        let avatar = adw::Avatar::new(size, Some(&str_of(account, "display_name")), true);
+        let label = ["display_name", "email", "id"]
+            .into_iter()
+            .map(|key| str_of(account, key))
+            .find(|val| !val.trim().is_empty())
+            .unwrap_or_default();
+        let avatar = adw::Avatar::new(size, Some(&label), true);
         let picture = self.kept_picture(&str_of(account, "avatar_url"));
         avatar.set_custom_image(picture.as_ref());
         avatar
@@ -82,6 +87,15 @@ impl Window {
         // Said by the row already, which names who wrote.
         mark.set_accessible_role(gtk::AccessibleRole::Presentation);
         Some(mark)
+    }
+
+    /// Whether the picture at `url` is already on disk locally (without
+    /// decoding it or triggering a server fetch).
+    pub fn has_kept_picture(&self, url: &str) -> bool {
+        let Some(key) = url.strip_prefix("/media/") else {
+            return false;
+        };
+        !self.core.is_elsewhere(key) && self.core.media_file(key).is_some_and(|file| file.is_file())
     }
 
     /// The picture at an address Meron keeps its own pictures by. One still on

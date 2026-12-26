@@ -104,30 +104,13 @@ impl Window {
         }
     }
 
-    /// The way in from the General page.
-    pub fn assistants_group(self: &Rc<Self>) -> adw::PreferencesGroup {
-        let group = adw::PreferencesGroup::new();
-        let row = adw::ActionRow::builder()
+    /// The AI Assistants page under Settings → Advanced.
+    pub fn assistants_prefs_page(self: &Rc<Self>) -> adw::PreferencesPage {
+        let page = adw::PreferencesPage::builder()
             .title("AI Assistants")
-            .subtitle("Let assistants on this computer work with your mail")
-            .activatable(true)
+            .name("mcp")
+            .icon_name("computer-symbolic")
             .build();
-        row.add_suffix(&gtk::Image::from_icon_name("go-next-symbolic"));
-        let w = Rc::downgrade(self);
-        row.connect_activated(move |row| {
-            let dialog = row
-                .ancestor(adw::PreferencesDialog::static_type())
-                .and_downcast::<adw::PreferencesDialog>();
-            if let (Some(w), Some(dialog)) = (w.upgrade(), dialog) {
-                dialog.push_subpage(&w.assistants_page());
-            }
-        });
-        group.add(&row);
-        group
-    }
-
-    fn assistants_page(self: &Rc<Self>) -> adw::NavigationPage {
-        let page = adw::PreferencesPage::new();
         let server = adw::PreferencesGroup::builder()
             .description(
                 "Clients that speak MCP can search and read the accounts you choose for them. \
@@ -257,20 +240,7 @@ impl Window {
             });
         })));
 
-        let view = adw::ToolbarView::new();
-        view.add_top_bar(&adw::HeaderBar::new());
-        view.set_content(Some(&page));
-        let sub = adw::NavigationPage::builder()
-            .title("AI Assistants")
-            .child(&view)
-            .build();
-        let w = Rc::downgrade(self);
-        sub.connect_hidden(move |_| {
-            if let Some(w) = w.upgrade() {
-                w.assistants.changed.take();
-            }
-        });
-        sub
+        page
     }
 
     fn clients_group(self: &Rc<Self>, clients: &[Value]) -> adw::PreferencesGroup {

@@ -106,13 +106,15 @@ impl Window {
         )
     }
 
-    /// The certificates of the account's two servers, to look at and accept
-    /// when they can't be verified (a mail bridge on this computer, say).
-    pub fn certificate_group(self: &Rc<Self>, account: &Value) -> adw::PreferencesGroup {
-        let group = adw::PreferencesGroup::builder()
-            .title("Server Certificates")
-            .description("Accept one yourself when it can't be verified")
-            .build();
+    /// Populate `group` with the certificates of the account's two servers, to
+    /// look at and accept when they can't be verified (a mail bridge on this
+    /// computer, say).
+    pub fn fill_certificate_group(
+        self: &Rc<Self>,
+        account: &Value,
+        group: &adw::PreferencesGroup,
+    ) -> Vec<gtk::Widget> {
+        let mut rows = Vec::new();
         for (title, protocol, pin) in [
             ("Incoming Mail", "imap", "cert_pin"),
             ("Outgoing Mail", "smtp", "smtp_cert_pin"),
@@ -156,8 +158,9 @@ impl Window {
             });
             row.add_suffix(&check);
             group.add(&row);
+            rows.push(row.upcast());
         }
-        group
+        rows
     }
 
     /// Add an account, asking about a certificate that can't be verified and

@@ -537,8 +537,7 @@ impl Window {
 
     fn account_added(self: &Rc<Self>, dialog: &adw::Dialog, address: &str) {
         dialog.close();
-        self.toasts
-            .add_toast(adw::Toast::new(&format!("{address} added")));
+        self.say_in_front(&format!("{address} added"));
         self.clone().load_accounts();
     }
 }

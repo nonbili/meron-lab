@@ -740,6 +740,38 @@ button.event-chip.more-chip {
   min-height: 24px;
   padding: 0;
 }
+
+/* Settings dialog sidebar, matching Meron's Settings navigation rail. */
+.settings-search {
+  margin: 8px 10px 4px;
+}
+.settings-sidebar {
+  padding: 4px 10px 14px;
+}
+.settings-nav-item {
+  min-height: 34px;
+  padding: 5px 10px;
+  border-radius: 10px;
+  font-weight: 500;
+}
+.settings-nav-item.active {
+  background-color: color-mix(in srgb, var(--accent-bg-color) 14%, transparent);
+  color: var(--accent-color);
+  font-weight: 600;
+}
+.settings-group-header {
+  margin-top: 14px;
+  margin-bottom: 2px;
+  padding: 0 4px 0 10px;
+}
+.settings-group-add {
+  min-width: 24px;
+  min-height: 24px;
+  padding: 0;
+}
+.settings-empty-hint {
+  padding: 2px 10px 4px;
+}
 "#;
 
 pub fn load() {

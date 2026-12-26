@@ -183,15 +183,20 @@ impl Window {
             async move {
                 let added = w.core.call("account.addRss", params).await?;
                 let account = &added["account"];
-                w.mailbox.replace(Mailbox::Account {
-                    id: str_of(account, "id"),
-                    name: str_of(account, "display_name"),
-                    feeds: true,
-                });
-                // The folder open was another account's.
-                w.folder.replace(super::Shown::Role(&super::FOLDERS[0]));
-                w.account_folders.replace(None);
-                w.show_board(false);
+                let label = str_of(account, "display_name");
+                if w.settings_open() {
+                    w.say_in_front(&format!("{label} added"));
+                } else {
+                    w.mailbox.replace(Mailbox::Account {
+                        id: str_of(account, "id"),
+                        name: label,
+                        feeds: true,
+                    });
+                    // The folder open was another account's.
+                    w.folder.replace(super::Shown::Role(&super::FOLDERS[0]));
+                    w.account_folders.replace(None);
+                    w.show_board(false);
+                }
                 w.clone().load_accounts();
                 Ok(())
             }

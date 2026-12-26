@@ -1,7 +1,8 @@
 //! The General page of Preferences: settings of the whole app.
 
 use super::here::{BACKGROUND, COLORS, color_scheme};
-use super::{Window, ask};
+use super::settings::SettingsDialog;
+use super::{Window, ask, pictures, prefs};
 use adw::prelude::*;
 use gtk::{gio, glib};
 use serde_json::{Value, json};
@@ -46,16 +47,18 @@ fn clear(folder: &Path) -> std::io::Result<()> {
 }
 
 impl Window {
-    /// Filled in as the settings are read.
-    pub fn general_page(self: &Rc<Self>) -> adw::PreferencesPage {
+    /// Preferences, "General": organized to match Meron's General settings
+    /// (Appearance, Notifications, Sidebar, Proxy, App, Data).
+    pub fn general_page(self: &Rc<Self>, dialog: &SettingsDialog) -> adw::PreferencesPage {
         let page = adw::PreferencesPage::builder()
             .title("General")
             .name("general")
             .icon_name("preferences-system-symbolic")
             .build();
-        page.add(&self.here_group());
-        page.add(&self.hotkeys_group());
-        let (w, weak) = (self.clone(), page.downgrade());
+        page.add(&self.appearance_group());
+        page.add(&self.quiet_hours_group());
+        page.add(&self.sidebar_group());
+        let (w, weak, dialog) = (self.clone(), page.downgrade(), dialog.clone());
         glib::spawn_future_local(async move {
             let wanted = json!({ "keys": ["proxy"] });
             let read = w.core.call("app.prefsGet", wanted).await;
@@ -67,20 +70,18 @@ impl Window {
                 // Shown without values, a change would replace unseen ones.
                 Err(err) => w.say_in_front(&format!("Couldn't read the settings: {err}")),
             }
-            page.add(&w.translation_group());
+            page.add(&w.app_group(&dialog));
             if w.server().is_none() {
-                page.add(&w.assistants_group());
                 page.add(&w.backup_group());
             }
-            page.add(&w.storage_group());
-            page.add(&w.log_group());
+            page.add(&w.data_group());
         });
         page
     }
 
-    /// The settings of this computer alone.
-    fn here_group(self: &Rc<Self>) -> adw::PreferencesGroup {
-        let group = adw::PreferencesGroup::new();
+    /// Appearance: theme, sender avatars, message list rows, tray icon.
+    fn appearance_group(self: &Rc<Self>) -> adw::PreferencesGroup {
+        let group = adw::PreferencesGroup::builder().title("Appearance").build();
         // feature: app.appearance
         const SCHEMES: [&str; 3] = ["system", "light", "dark"];
         let chosen = self.here.get(COLORS);
@@ -90,7 +91,7 @@ impl Window {
             .unwrap_or(0);
         let w = Rc::downgrade(self);
         group.add(&ask::combo(
-            "Appearance",
+            "Theme",
             "",
             &["Same as the System".into(), "Light".into(), "Dark".into()],
             at,
@@ -103,6 +104,48 @@ impl Window {
                 async { true }
             },
         ));
+        let sender_avatars = adw::SwitchRow::builder()
+            .title("Show Sender Avatars")
+            .subtitle(
+                "Sends a hash of each sender's address to Gravatar and, failing that, their \
+                 domain to DuckDuckGo",
+            )
+            .active(self.show_pictures())
+            .build();
+        let w = Rc::downgrade(self);
+        sender_avatars.connect_active_notify(move |row| {
+            let (w, on) = (w.upgrade(), row.is_active());
+            glib::spawn_future_local(async move {
+                if let Some(w) = w
+                    && w.set_pref(pictures::PREF, json!(on)).await
+                {
+                    w.set_show_pictures(on);
+                }
+            });
+        });
+        group.add(&sender_avatars);
+        group.add(&self.pref_switch(
+            "Show Avatars in Message Lists",
+            "Turn off for more compact rows",
+            prefs::AVATARS,
+            self.prefs.avatars(),
+        ));
+        group.add(&self.pref_switch(
+            "Preview Line",
+            "How the message begins, below its subject",
+            prefs::PREVIEW,
+            self.prefs.preview_line(),
+        ));
+        if let Some(monochrome) = self.monochrome_tray_row() {
+            group.add(&monochrome);
+        }
+        group
+    }
+
+    /// App behavior on this computer: shortcuts, background running, updates.
+    fn app_group(self: &Rc<Self>, dialog: &SettingsDialog) -> adw::PreferencesGroup {
+        let group = adw::PreferencesGroup::builder().title("App").build();
+        group.add(&self.hotkeys_row(dialog));
         // feature: app.close-to-tray
         // Also without a tray, as in GNOME: the app is brought back by starting
         // it again or from a notification.
@@ -124,9 +167,6 @@ impl Window {
             }
         });
         group.add(&background);
-        if let Some(monochrome) = self.monochrome_tray_row() {
-            group.add(&monochrome);
-        }
         if let Some(checks) = self.update_checks_row() {
             group.add(&checks);
         }
@@ -140,8 +180,8 @@ impl Window {
     }
 
     // feature: app.storage
-    fn storage_group(self: &Rc<Self>) -> adw::PreferencesGroup {
-        let group = adw::PreferencesGroup::builder().title("Storage").build();
+    fn data_group(self: &Rc<Self>) -> adw::PreferencesGroup {
+        let group = adw::PreferencesGroup::builder().title("Data").build();
         let row = |title: &str| {
             let row = adw::ActionRow::builder().title(title).build();
             group.add(&row);
@@ -211,26 +251,19 @@ impl Window {
                 measure();
             });
         });
-        group
-    }
-
-    fn log_group(self: &Rc<Self>) -> adw::PreferencesGroup {
-        let group = adw::PreferencesGroup::builder()
-            .title("Troubleshooting")
-            .build();
-        let row = adw::ActionRow::builder()
+        let log = adw::ActionRow::builder()
             .title("Log")
             .subtitle("What went on while syncing. It stays here unless you share it.")
             .activatable(true)
             .build();
-        row.add_suffix(&gtk::Image::from_icon_name("go-next-symbolic"));
+        log.add_suffix(&gtk::Image::from_icon_name("go-next-symbolic"));
         let w = Rc::downgrade(self);
-        row.connect_activated(move |_| {
+        log.connect_activated(move |_| {
             if let Some(w) = w.upgrade() {
                 w.show_log();
             }
         });
-        group.add(&row);
+        group.add(&log);
         group
     }
 }

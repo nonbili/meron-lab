@@ -520,26 +520,41 @@ impl Window {
             (
                 "general",
                 "General",
-                "appearance background proxy network assistants mcp backup restore storage cache log",
+                "appearance theme avatars sender pictures preview sidebar quiet hours notifications background shortcuts proxy network backup restore storage cache log",
             ),
             (
                 "messages",
                 "Messages",
-                "reading mark read remote images dark size preview avatars codes",
+                "reading layout tabs mark read remote images dark size font typography translation meronpan privacy codes",
             ),
             (
-                "writing",
-                "Writing",
-                "compose quote reply send enter suggestions",
+                "composer",
+                "Composer",
+                "writing compose quote reply send enter suggestions",
             ),
             ("rules", "Rules", "filters automatic move tag"),
-            ("calendars", "Calendars", "caldav google events reminders"),
+            (
+                "calendars",
+                "Calendars & Tasks",
+                "caldav google events reminders",
+            ),
             ("contacts", "Contacts", "carddav google address books"),
             ("encryption", "Encryption", "openpgp keys sign keyserver"),
             ("sync", "Sync", "devices join code"),
-            ("servers", "Servers", "meron server switch sign in"),
+            (
+                "servers",
+                "Meron Servers",
+                "meron server switch sign in profiles",
+            ),
+            ("mcp", "AI Assistants", "mcp assistants claude clients"),
         ] {
             // Left out of the settings as well.
+            if page == "mcp" && self.server().is_some() {
+                continue;
+            }
+            if page == "contacts" && !self.has_contacts_settings() {
+                continue;
+            }
             let needs = match page {
                 "encryption" => "pgp.account.state",
                 "sync" => "sync.status",
@@ -550,9 +565,9 @@ impl Window {
             }
             all.push(
                 doing(
-                    &format!("Preferences: {name}"),
+                    &format!("Settings: {name}"),
                     "emblem-system-symbolic",
-                    &format!("settings {words}"),
+                    &format!("settings preferences {words}"),
                     Rc::new(move |w| w.preferences_on(page)),
                 )
                 .typed_for(),

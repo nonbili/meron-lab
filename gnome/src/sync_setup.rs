@@ -3,6 +3,7 @@
 //! code, as in Meron.
 
 use super::keys::copy_button;
+use super::settings::SettingsDialog;
 use super::sync::error_text;
 use super::{Window, feeds, str_of};
 use adw::prelude::*;
@@ -93,7 +94,7 @@ impl Window {
     /// Start a sync group on this computer, or `join` one; `then` once done.
     pub fn set_up_sync(
         self: &Rc<Self>,
-        over: &adw::PreferencesDialog,
+        over: &SettingsDialog,
         join: bool,
         then: impl Fn() + 'static,
     ) {
@@ -320,7 +321,7 @@ impl Window {
         }
         // Room for a WebDAV server's fields, which come and go.
         form.set_content_height(if join { 640 } else { 520 });
-        form.present(Some(over));
+        form.present(Some(over.as_dialog()));
         if join {
             code.grab_focus();
         }

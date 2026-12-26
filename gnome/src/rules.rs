@@ -1,6 +1,7 @@
 //! Mail rules, as pages of Preferences: what they do with mail that matches,
 //! in which order, and what they did lately. The core keeps and runs them.
 
+use super::settings::{SettingsDialog, WeakSettingsDialog};
 use super::{Window, ask, folders, long_date, str_of};
 use adw::prelude::*;
 use gtk::{gdk, glib};
@@ -228,7 +229,7 @@ fn problem(rule: &Value, scoped: bool) -> Option<&'static str> {
 /// The rules as last read, and what shows them.
 struct Page {
     w: std::rc::Weak<Window>,
-    dialog: glib::WeakRef<adw::PreferencesDialog>,
+    dialog: WeakSettingsDialog,
     page: adw::PreferencesPage,
     groups: RefCell<Vec<adw::PreferencesGroup>>,
     rules: RefCell<Vec<Value>>,
@@ -245,7 +246,7 @@ struct DraggedRule(String);
 
 impl Window {
     // feature: rules.edit
-    pub fn rules_page(self: &Rc<Self>, dialog: &adw::PreferencesDialog) -> adw::PreferencesPage {
+    pub fn rules_page(self: &Rc<Self>, dialog: &SettingsDialog) -> adw::PreferencesPage {
         let page = adw::PreferencesPage::builder()
             .title("Rules")
             .name("rules")
@@ -263,9 +264,9 @@ impl Window {
         });
         let loading = this.clone();
         glib::spawn_future_local(async move { loading.load().await });
-        // The rows hold this weakly: it stays for as long as the dialog does.
+        // The rows hold this weakly: it stays for as long as the page is shown.
         let kept = RefCell::new(Some(this));
-        dialog.connect_closed(move |_| {
+        dialog.on_page_leave(move || {
             kept.take();
         });
         page
@@ -832,7 +833,8 @@ impl Page {
                 Ok(())
             }
         });
-        dialog.present(self.dialog.upgrade().as_ref());
+        let over = self.dialog.upgrade();
+        dialog.present(over.as_ref().map(|d| d.as_dialog()));
     }
 
     fn edit(self: &Rc<Self>, rule: Value, title: &str) {
@@ -952,7 +954,7 @@ impl Editor {
     fn open(
         w: &Rc<Window>,
         page: &Rc<Page>,
-        dialog: &adw::PreferencesDialog,
+        dialog: &SettingsDialog,
         mut rule: Value,
         title: &str,
     ) {
@@ -1016,14 +1018,14 @@ impl Editor {
         crate::forms::submit_on_shortcut(&view, &this.save);
         let sub = adw::NavigationPage::new(&view, title);
         // The page keeps the rule being written, and lets it go with itself.
-        let (saving, shown) = (Rc::downgrade(&this), dialog.downgrade());
+        let (saving, shown, sub_weak) = (Rc::downgrade(&this), dialog.downgrade(), sub.downgrade());
         this.save.connect_clicked(move |_| {
             if let (Some(this), Some(dialog)) = (saving.upgrade(), shown.upgrade()) {
-                this.submit(&dialog);
+                this.submit(&dialog, sub_weak.upgrade());
             }
         });
         let kept = RefCell::new(Some(this.clone()));
-        sub.connect_hidden(move |_| {
+        dialog.on_subpage_popped(&sub, move || {
             kept.take();
         });
         this.check();
@@ -1608,7 +1610,7 @@ impl Editor {
         });
     }
 
-    fn submit(self: &Rc<Self>, dialog: &adw::PreferencesDialog) {
+    fn submit(self: &Rc<Self>, dialog: &SettingsDialog, sub: Option<adw::NavigationPage>) {
         let Some(delay) = self.delay() else { return };
         let mut rule = self.rule.borrow().clone();
         let timing = self.timing();
@@ -1645,14 +1647,20 @@ impl Editor {
             }
         }
         self.save.set_sensitive(false);
-        let (this, dialog) = (self.clone(), dialog.downgrade());
+        let (this, dialog, sub) = (
+            self.clone(),
+            dialog.downgrade(),
+            sub.map(|page| page.downgrade()),
+        );
         glib::spawn_future_local(async move {
             let saved = this.page.save(next).await;
             this.save.set_sensitive(true);
             match saved {
                 Ok(true) => {
-                    if let Some(dialog) = dialog.upgrade() {
-                        dialog.pop_subpage();
+                    if let (Some(dialog), Some(sub)) =
+                        (dialog.upgrade(), sub.and_then(|page| page.upgrade()))
+                    {
+                        dialog.pop_subpage_if(&sub);
                     }
                 }
                 Ok(false) => {

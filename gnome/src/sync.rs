@@ -4,6 +4,7 @@
 //! Starting, joining and adding a device are in `sync_setup.rs`.
 
 use super::keys::swap_rows;
+use super::settings::{SettingsDialog, WeakSettingsDialog};
 use super::{Window, ask, is_feeds, str_of};
 use adw::prelude::*;
 use gtk::glib;
@@ -403,7 +404,7 @@ impl Window {
     }
 
     /// Ask how to remove an account other devices have too.
-    pub async fn ask_removal(&self, over: &adw::PreferencesDialog, account: &Value) -> Removal {
+    pub async fn ask_removal(&self, over: &SettingsDialog, account: &Value) -> Removal {
         let call = |method: &'static str| self.core.call(method, json!({}));
         let status = match call("sync.status").await {
             Ok(status) => status,
@@ -461,7 +462,7 @@ impl Window {
         ask.set_response_appearance("all", adw::ResponseAppearance::Destructive);
         ask.set_close_response("cancel");
         ask.set_prefer_wide_layout(false);
-        match ask.choose_future(Some(over)).await.as_str() {
+        match ask.choose_future(Some(over.as_dialog())).await.as_str() {
             "all" => Removal::Everywhere,
             "here" => {
                 let here = self.accounts.borrow().clone();
@@ -473,7 +474,7 @@ impl Window {
 
     // feature: sync.basic
     // feature: sync.choices
-    pub fn sync_page(self: &Rc<Self>, dialog: &adw::PreferencesDialog) -> adw::PreferencesPage {
+    pub fn sync_page(self: &Rc<Self>, dialog: &SettingsDialog) -> adw::PreferencesPage {
         let page = adw::PreferencesPage::builder()
             .title("Sync")
             .name("sync")
@@ -527,7 +528,7 @@ impl Window {
             None => glib::ControlFlow::Break,
         });
         let (kept, w) = (RefCell::new(Some(this)), Rc::downgrade(self));
-        dialog.connect_closed(move |_| {
+        dialog.on_page_leave(move || {
             kept.take();
             if let Some(w) = w.upgrade() {
                 w.syncing.changed.take();
@@ -569,7 +570,7 @@ impl Section {
 
 pub struct Page {
     w: Weak<Window>,
-    dialog: glib::WeakRef<adw::PreferencesDialog>,
+    dialog: WeakSettingsDialog,
     loads: Cell<u32>,
     state: RefCell<State>,
     filling: Cell<bool>,

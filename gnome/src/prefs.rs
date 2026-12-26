@@ -381,7 +381,18 @@ impl Window {
                 }
                 self.clone().load_threads(Load::Quiet);
             }
-            BADGES | UNIFIED | HIDDEN_ACCOUNTS | crate::rail_order::ORDER => self.redraw_strip(),
+            BADGES | UNIFIED | HIDDEN_ACCOUNTS | crate::rail_order::ORDER => {
+                self.redraw_strip();
+                if key == crate::rail_order::ORDER
+                    && let Some(settings) = self
+                        .settings_dialog
+                        .borrow()
+                        .as_ref()
+                        .and_then(|d| d.upgrade())
+                {
+                    settings.rebuild_sidebar();
+                }
+            }
             WEEK_NUMBERS if self.on_calendar() => self.clone().load_full_calendar(),
             crate::views::VIEWS => self.views_changed(),
             crate::hotkeys::OVERRIDES => self.follow_hotkeys(),
@@ -449,7 +460,7 @@ impl Window {
         })
     }
 
-    /// Preferences, "Messages": reading them.
+    /// Preferences, "Messages": layout, toolbar, typography, translation, privacy.
     pub fn messages_page(self: &Rc<Self>) -> adw::PreferencesPage {
         let page = adw::PreferencesPage::builder()
             .title("Messages")
@@ -458,93 +469,12 @@ impl Window {
             .build();
         let prefs = &self.prefs;
 
-        let reading = adw::PreferencesGroup::builder().title("Reading").build();
-        let names: Vec<String> = READ_CHOICES
-            .iter()
-            .map(|seconds| match seconds {
-                0 => "Immediately".to_string(),
-                1 => "1 Second".to_string(),
-                -1 => "Never".to_string(),
-                n => format!("{n} Seconds"),
-            })
-            .collect();
-        reading.add(&self.pref_choice(
-            "Mark as Read After",
-            "How long a conversation is open first",
-            READ_AFTER,
-            &names,
-            READ_CHOICES.iter().map(|value| json!(value)).collect(),
-            &json!(prefs.read_after().map_or(-1, i64::from)),
-        ));
-        let now = (prefs.message_scale() * 100.0).round() as i64;
-        let mut scales = SCALES.to_vec();
-        if !scales.contains(&now) {
-            // Set in between by another Meron app.
-            scales.push(now);
-            scales.sort();
-        }
-        let names: Vec<String> = scales.iter().map(|scale| format!("{scale}%")).collect();
-        reading.add(&self.pref_choice(
-            "Message Text Size",
-            "Other text follows your system text size",
-            MESSAGE_SCALE,
-            &names,
-            scales.iter().map(|value| json!(value)).collect(),
-            &json!(now),
-        ));
-        reading.add(&self.pref_switch(
-            "Fit Wide Messages",
-            "Shrink formatted mail too wide for the conversation",
-            FITS_WIDE,
-            prefs.fits_wide(),
-        ));
-        reading.add(&self.message_font_row());
-        reading.add(&self.pref_switch(
-            "Dark Message Bodies",
-            "Darken formatted mail while the app is dark. Images keep their colors.",
-            DARK_BODIES,
-            prefs.dark_bodies(),
-        ));
-        reading.add(&self.pref_switch(
-            "Detect One-Time Codes",
-            "Offer the code of a sign-in mail to copy",
-            CODES,
-            prefs.on(CODES, false),
-        ));
-        page.add(&reading);
-        page.add(&self.conversation_group());
-
-        let lists = adw::PreferencesGroup::builder()
-            .title("Message Lists")
+        let appearance = adw::PreferencesGroup::builder()
+            .title("Appearance")
+            .description("An open conversation reflects layout changes when opened again")
             .build();
-        lists.add(&self.pref_switch(
-            "Avatars",
-            "Turn off for more compact rows",
-            AVATARS,
-            prefs.avatars(),
-        ));
-        lists.add(&self.pref_switch(
-            "Preview Line",
-            "How the message begins, below its subject",
-            PREVIEW,
-            prefs.preview_line(),
-        ));
-        page.add(&lists);
-        page.add(&self.sidebar_group());
-        page.add(&self.quiet_hours_group());
-        page.add(&self.remote_senders_group());
-        page
-    }
-
-    /// How a conversation is laid out.
-    fn conversation_group(self: &Rc<Self>) -> adw::PreferencesGroup {
-        let prefs = &self.prefs;
-        let group = adw::PreferencesGroup::builder()
-            .title("Conversations")
-            .description("One already open changes when it is opened again")
-            .build();
-        group.add(&self.pref_choice(
-            "Layout",
+        appearance.add(&self.pref_choice(
+            "Conversation Layout",
             "Bubbles, or full-width messages with older ones collapsed",
             LAYOUT,
             &["Chat", "Traditional"].map(str::to_string),
@@ -555,12 +485,35 @@ impl Window {
                 "chat"
             }),
         ));
-        let names = |names: [&str; 3]| names.map(str::to_string);
+        let names: Vec<String> = READ_CHOICES
+            .iter()
+            .map(|seconds| match seconds {
+                0 => "Immediately".to_string(),
+                1 => "1 Second".to_string(),
+                -1 => "Never".to_string(),
+                n => format!("{n} Seconds"),
+            })
+            .collect();
+        appearance.add(&self.pref_choice(
+            "Mark as Read After",
+            "How long a conversation is open first",
+            READ_AFTER,
+            &names,
+            READ_CHOICES.iter().map(|value| json!(value)).collect(),
+            &json!(prefs.read_after().map_or(-1, i64::from)),
+        ));
+        appearance.add(&self.pref_switch(
+            "Several Conversation Tabs",
+            "Turn off to show one conversation at a time",
+            TABS,
+            prefs.tabs(),
+        ));
+        let long_names = |names: [&str; 3]| names.map(str::to_string);
         let w = Rc::downgrade(self);
-        group.add(&ask::combo(
+        appearance.add(&ask::combo(
             "Long Messages",
             "Fold to the first lines, scroll inside, or show in full",
-            &names(["Fold", "Scroll", "Full"]),
+            &long_names(["Fold", "Scroll", "Full"]),
             prefs.long() as usize,
             move |at| {
                 let w = w.upgrade();
@@ -579,28 +532,63 @@ impl Window {
                 }
             },
         ));
-        group.add(&self.pref_choice(
+        appearance.add(&self.pref_switch(
+            "Dark Message Bodies",
+            "Darken formatted mail while the app is dark. Images keep their colors.",
+            DARK_BODIES,
+            prefs.dark_bodies(),
+        ));
+        appearance.add(&self.pref_switch(
+            "Fit Wide Messages",
+            "Shrink formatted mail too wide for the conversation",
+            FITS_WIDE,
+            prefs.fits_wide(),
+        ));
+        appearance.add(&self.pref_choice(
             "Bottom of Conversation",
             "A reply box, buttons to reply, forward and delete, or nothing",
             FOOTER,
-            &names(["Reply Box", "Buttons", "Nothing"]),
+            &long_names(["Reply Box", "Buttons", "Nothing"]),
             FOOTERS.iter().map(|value| json!(value)).collect(),
             &json!(prefs.footer()),
         ));
-        group.add(&self.pref_switch(
-            "Several Conversation Tabs",
-            "Turn off to show one conversation at a time",
-            TABS,
-            prefs.tabs(),
-        ));
+        page.add(&appearance);
+
+        let toolbar_group = adw::PreferencesGroup::builder()
+            .title("Conversation Toolbar")
+            .build();
         let toolbar = adw::ExpanderRow::builder()
             .title("Top of Conversation")
             .subtitle("What isn't there is in the conversation's menu")
             .build();
         let pinned = Rc::new(RefCell::new(prefs.toolbar()));
         self.fill_toolbar(&toolbar, &pinned, &Rc::default());
-        group.add(&toolbar);
-        group
+        toolbar_group.add(&toolbar);
+        page.add(&toolbar_group);
+
+        let typography = adw::PreferencesGroup::builder().title("Typography").build();
+        let now = (prefs.message_scale() * 100.0).round() as i64;
+        let mut scales = SCALES.to_vec();
+        if !scales.contains(&now) {
+            // Set in between by another Meron app.
+            scales.push(now);
+            scales.sort();
+        }
+        let scale_names: Vec<String> = scales.iter().map(|scale| format!("{scale}%")).collect();
+        typography.add(&self.pref_choice(
+            "Message Text Size",
+            "Other text follows your system text size",
+            MESSAGE_SCALE,
+            &scale_names,
+            scales.iter().map(|value| json!(value)).collect(),
+            &json!(now),
+        ));
+        typography.add(&self.message_font_row());
+        page.add(&typography);
+
+        page.add(&self.translation_group());
+        page.add(&self.privacy_group());
+        page
     }
 
     /// What can be at the top of a conversation: what is, in its order, then
@@ -759,7 +747,7 @@ impl Window {
     }
 
     /// What the strip at the left shows.
-    fn sidebar_group(self: &Rc<Self>) -> adw::PreferencesGroup {
+    pub fn sidebar_group(self: &Rc<Self>) -> adw::PreferencesGroup {
         let prefs = &self.prefs;
         let group = adw::PreferencesGroup::builder().title("Sidebar").build();
         group.add(&self.pref_switch("Unified Inbox", "", UNIFIED, prefs.unified()));
@@ -813,11 +801,11 @@ impl Window {
     }
 
     /// The hours no new mail is told of, each a row to change.
-    fn quiet_hours_group(self: &Rc<Self>) -> adw::PreferencesGroup {
+    pub fn quiet_hours_group(self: &Rc<Self>) -> adw::PreferencesGroup {
         let group = adw::PreferencesGroup::builder()
-            .title("Quiet Hours")
+            .title("Notifications")
             .description(
-                "No new-mail notifications during these hours, every day. Mail still arrives.",
+                "Quiet hours: no new-mail notifications during these hours, every day. Mail still arrives.",
             )
             .build();
         let ranges = Rc::new(RefCell::new(self.stored_quiet_hours()));
@@ -958,17 +946,23 @@ impl Window {
         rows.borrow_mut().push(add.upcast());
     }
 
-    /// The senders whose remote content loads, each to take off again.
-    fn remote_senders_group(self: &Rc<Self>) -> adw::PreferencesGroup {
+    /// Privacy: one-time code detection and senders whose remote content loads.
+    fn privacy_group(self: &Rc<Self>) -> adw::PreferencesGroup {
         let senders = self.prefs.list(REMOTE_SENDERS);
         let group = adw::PreferencesGroup::builder()
-            .title("Remote Content")
+            .title("Privacy")
             .description(if senders.is_empty() {
-                "Senders you always allow from a message are listed here."
+                "Senders whose remote images you always allow from a message are listed here."
             } else {
-                "Loaded from these senders in every account."
+                "Remote images are loaded automatically from these senders in every account."
             })
             .build();
+        group.add(&self.pref_switch(
+            "Detect One-Time Codes",
+            "Offer the code of a sign-in mail to copy",
+            CODES,
+            self.prefs.on(CODES, false),
+        ));
         for sender in senders {
             let row = adw::ActionRow::builder()
                 .title(&sender)
@@ -1006,15 +1000,15 @@ impl Window {
         self.change_pref(REMOTE_SENDERS, json!(senders)).await
     }
 
-    /// Preferences, "Writing": composing messages.
-    pub fn writing_page(self: &Rc<Self>) -> adw::PreferencesPage {
+    /// Preferences, "Composer": composing messages.
+    pub fn composer_page(self: &Rc<Self>) -> adw::PreferencesPage {
         let page = adw::PreferencesPage::builder()
-            .title("Writing")
-            .name("writing")
+            .title("Composer")
+            .name("composer")
             .icon_name("document-edit-symbolic")
             .build();
         let prefs = &self.prefs;
-        let group = adw::PreferencesGroup::new();
+        let group = adw::PreferencesGroup::builder().title("General").build();
         group.add(&self.pref_switch(
             "Quote Original in Replies",
             "Include the message you're replying to below your reply",

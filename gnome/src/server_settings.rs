@@ -4,6 +4,7 @@
 
 use super::server::{self, Server};
 use super::server_profiles::{ServerProfile, ServerProfiles, SignedIn, in_the_clear, normalized};
+use super::settings::SettingsDialog;
 use super::startup::{self, Startup};
 use super::{Window, ask, str_of};
 use adw::prelude::*;
@@ -48,7 +49,7 @@ impl Window {
     }
 
     // feature: app.server
-    pub fn servers_page(self: &Rc<Self>, dialog: &adw::PreferencesDialog) -> adw::PreferencesPage {
+    pub fn servers_page(self: &Rc<Self>, dialog: &SettingsDialog) -> adw::PreferencesPage {
         let page = adw::PreferencesPage::builder()
             .title("Servers")
             .name("servers")
@@ -71,7 +72,7 @@ impl Window {
         fill();
         self.servers_changed.replace(Some(fill));
         let w = Rc::downgrade(self);
-        dialog.connect_closed(move |_| {
+        dialog.on_page_leave(move || {
             if let Some(w) = w.upgrade() {
                 w.servers_changed.take();
             }
@@ -79,7 +80,7 @@ impl Window {
         page
     }
 
-    fn servers_list(self: &Rc<Self>, dialog: &adw::PreferencesDialog) -> adw::PreferencesGroup {
+    fn servers_list(self: &Rc<Self>, dialog: &SettingsDialog) -> adw::PreferencesGroup {
         let group = adw::PreferencesGroup::builder()
             .title("Mail to Open")
             .description(
@@ -130,7 +131,7 @@ impl Window {
                 .activatable(signed_out || open.as_ref() != Some(&profile.id))
                 .build();
             check(&row, Some(&profile.id));
-            let choice = |run: fn(&Rc<Window>, &adw::PreferencesDialog, &ServerProfile)| {
+            let choice = |run: fn(&Rc<Window>, &SettingsDialog, &ServerProfile)| {
                 let (w, dialog) = (Rc::downgrade(self), dialog.downgrade());
                 let profile = profile.clone();
                 Rc::new(move || {
@@ -149,7 +150,7 @@ impl Window {
                     ),
                     (
                         "Sign In Again…",
-                        choice(|w, dialog, of| w.sign_in_to_server(dialog, Some(of))),
+                        choice(|w, dialog, of| w.sign_in_to_server(dialog.as_dialog(), Some(of))),
                     ),
                     (
                         "Sign Out and Remove…",
@@ -163,7 +164,7 @@ impl Window {
                     return;
                 };
                 if signed_out {
-                    w.sign_in_to_server(&dialog, Some(&profile));
+                    w.sign_in_to_server(dialog.as_dialog(), Some(&profile));
                 } else {
                     w.offer_opening(&profile.id, &profile.title());
                 }
@@ -177,7 +178,7 @@ impl Window {
         let (w, dialog) = (Rc::downgrade(self), dialog.downgrade());
         add.connect_activated(move |_| {
             if let (Some(w), Some(dialog)) = (w.upgrade(), dialog.upgrade()) {
-                w.sign_in_to_server(&dialog, None);
+                w.sign_in_to_server(dialog.as_dialog(), None);
             }
         });
         group.add(&add);
@@ -215,11 +216,11 @@ impl Window {
         }
     }
 
-    fn rename_server(self: &Rc<Self>, dialog: &adw::PreferencesDialog, profile: &ServerProfile) {
+    fn rename_server(self: &Rc<Self>, dialog: &SettingsDialog, profile: &ServerProfile) {
         let (w, dialog, profile) = (self.clone(), dialog.clone(), profile.clone());
         glib::spawn_future_local(async move {
             let old = profile.title();
-            let name = ask::text(&dialog, "Rename", "", "Name", &old, "_Rename").await;
+            let name = ask::text(dialog.as_dialog(), "Rename", "", "Name", &old, "_Rename").await;
             let Some(name) = name else { return };
             if let Err(err) = w.server_profiles().rename(&profile.id, &name) {
                 w.say_in_front(&err);
@@ -228,7 +229,7 @@ impl Window {
         });
     }
 
-    fn remove_server(self: &Rc<Self>, dialog: &adw::PreferencesDialog, profile: &ServerProfile) {
+    fn remove_server(self: &Rc<Self>, dialog: &SettingsDialog, profile: &ServerProfile) {
         let (w, dialog, profile) = (self.clone(), dialog.clone(), profile.clone());
         glib::spawn_future_local(async move {
             let title = format!("Sign Out of {}?", profile.title());
@@ -238,7 +239,7 @@ impl Window {
             } else {
                 "Your mail stays on the server."
             };
-            if !ask::confirm(&dialog, &title, body, "_Sign Out", true).await {
+            if !ask::confirm(dialog.as_dialog(), &title, body, "_Sign Out", true).await {
                 return;
             }
             if is_open {

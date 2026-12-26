@@ -691,25 +691,91 @@ impl Window {
         self.kept_picture(&str_of(board, "avatarUrl"))
     }
 
+    /// Settings page for a board, embedded in the main Settings dialog.
+    pub fn board_settings_page(
+        self: &Rc<Self>,
+        dialog: &crate::settings::SettingsDialog,
+        id: &str,
+    ) -> Option<adw::PreferencesPage> {
+        let board = self.board_of(id)?;
+        let (group, end) = self.board_settings_groups(
+            &board,
+            dialog.as_dialog().clone().upcast(),
+            {
+                let dialog = dialog.downgrade();
+                Rc::new(move || {
+                    if let Some(dialog) = dialog.upgrade() {
+                        dialog.rebuild_sidebar();
+                        dialog.select("general");
+                    }
+                })
+            },
+            Some({
+                let (w, dialog, id) = (Rc::downgrade(self), dialog.downgrade(), id.to_string());
+                Rc::new(move || {
+                    if let Some(dialog) = dialog.upgrade() {
+                        if let Some(name) = w
+                            .upgrade()
+                            .and_then(|w| w.board_of(&id))
+                            .map(|b| str_of(&b, "name"))
+                        {
+                            dialog.set_current_title(&name);
+                        }
+                        dialog.rebuild_sidebar();
+                    }
+                })
+            }),
+        );
+        let page = adw::PreferencesPage::new();
+        page.add(&group);
+        page.add(&end);
+        Some(page)
+    }
+
     /// How the board looks, its name and place, and deleting it.
     pub fn board_settings(self: &Rc<Self>) {
         let Some(board) = self.shown_board() else {
             return;
         };
-        let id = str_of(&board, "id");
         let dialog = adw::PreferencesDialog::builder()
             .title("Board Settings")
             .search_enabled(false)
             .content_width(480)
             .build();
+        let closing = dialog.downgrade();
+        let (group, end) = self.board_settings_groups(
+            &board,
+            dialog.clone().upcast(),
+            Rc::new(move || {
+                if let Some(dialog) = closing.upgrade() {
+                    dialog.close();
+                }
+            }),
+            None,
+        );
+        let page = adw::PreferencesPage::new();
+        page.add(&group);
+        page.add(&end);
+        dialog.add(&page);
+        dialog.present(Some(&self.window));
+    }
+
+    fn board_settings_groups(
+        self: &Rc<Self>,
+        board: &Value,
+        over: gtk::Widget,
+        on_deleted: Rc<dyn Fn()>,
+        on_changed: Option<Rc<dyn Fn()>>,
+    ) -> (adw::PreferencesGroup, adw::PreferencesGroup) {
+        let id = str_of(board, "id");
         let group = adw::PreferencesGroup::new();
 
         let name = adw::EntryRow::builder()
             .title("Name")
-            .text(str_of(&board, "name"))
+            .text(str_of(board, "name"))
             .show_apply_button(true)
             .build();
-        let (w, of) = (Rc::downgrade(self), id.clone());
+        let (w, of, changed) = (Rc::downgrade(self), id.clone(), on_changed.clone());
         name.connect_apply(move |row| {
             let Some(w) = w.upgrade() else { return };
             let typed = row.text().trim().to_string();
@@ -722,12 +788,15 @@ impl Window {
             }
             w.change_board(&of, |board| board["name"] = json!(typed));
             w.show_board_look();
+            if let Some(cb) = &changed {
+                cb();
+            }
         });
         group.add(&name);
 
         // Kept at once, so whoever asks hears it took.
         let look = |key: &'static str| {
-            let (w, id) = (Rc::downgrade(self), id.clone());
+            let (w, id, changed) = (Rc::downgrade(self), id.clone(), on_changed.clone());
             move |value: Value| {
                 if let Some(w) = w.upgrade() {
                     w.change_board(&id, |board| {
@@ -740,12 +809,15 @@ impl Window {
                         }
                     });
                     w.show_board_look();
+                    if let Some(cb) = &changed {
+                        cb();
+                    }
                 }
             }
         };
         let avatar = adw::Avatar::new(40, None, false);
         avatar.set_icon_name(Some("view-dual-symbolic"));
-        avatar.set_custom_image(self.board_picture(&board).as_ref());
+        avatar.set_custom_image(self.board_picture(board).as_ref());
         let set = look("avatarUrl");
         group.add(&self.picture_choice(&id, &avatar, move |url| {
             set(json!(url));
@@ -785,10 +857,13 @@ impl Window {
                 .valign(gtk::Align::Center)
                 .css_classes(["flat"])
                 .build();
-            let (w, id) = (Rc::downgrade(self), id.clone());
+            let (w, id, changed) = (Rc::downgrade(self), id.clone(), on_changed.clone());
             button.connect_clicked(move |_| {
                 if let Some(w) = w.upgrade() {
                     w.move_board(&id, step);
+                    if let Some(cb) = &changed {
+                        cb();
+                    }
                 }
             });
             place.add_suffix(&button);
@@ -799,29 +874,24 @@ impl Window {
         let end = adw::PreferencesGroup::new();
         let delete = adw::ButtonRow::builder().title("Delete Board…").build();
         delete.add_css_class("destructive-action");
-        let (w, closing) = (Rc::downgrade(self), dialog.downgrade());
+        let (w, over) = (Rc::downgrade(self), over.downgrade());
         delete.connect_activated(move |_| {
-            let (Some(w), Some(dialog)) = (w.upgrade(), closing.upgrade()) else {
+            let (Some(w), Some(over)) = (w.upgrade(), over.upgrade()) else {
                 return;
             };
-            let id = id.clone();
+            let (id, on_deleted) = (id.clone(), on_deleted.clone());
             glib::spawn_future_local(async move {
                 let name = w.board_of(&id).map(|board| str_of(&board, "name"));
                 let title = format!("Delete {}?", name.unwrap_or_default());
                 let body = "Its columns go with it. No mail is deleted.";
-                if ask::confirm(&dialog, &title, body, "_Delete", true).await {
-                    dialog.close();
+                if ask::confirm(&over, &title, body, "_Delete", true).await {
                     w.delete_board(&id);
+                    on_deleted();
                 }
             });
         });
         end.add(&delete);
-
-        let page = adw::PreferencesPage::new();
-        page.add(&group);
-        page.add(&end);
-        dialog.add(&page);
-        dialog.present(Some(&self.window));
+        (group, end)
     }
 
     /// Carry out what dropping a card on a column does, and say so.

@@ -3,6 +3,7 @@
 //! Meron.
 
 use super::accounts::{Server, provider_name};
+use super::settings::SettingsDialog;
 use super::{Window, feeds, str_of};
 use adw::prelude::*;
 use gtk::glib;
@@ -19,13 +20,16 @@ fn kept(stored: (u16, Security), form: (u16, Security)) -> Security {
 }
 
 impl Window {
-    /// What an account that can't sign in needs, for the top of its page;
-    /// for one that can, where its servers are.
-    pub fn servers_group(
+    /// Populate `group` with what an account that can't sign in needs, or its
+    /// servers row. Returns `Some(row)` when `group` should be shown (`Some(None)`
+    /// for a description-only notice), or `None` when nothing should be shown.
+    pub fn fill_servers_group(
         self: &Rc<Self>,
-        dialog: &adw::PreferencesDialog,
+        dialog: &SettingsDialog,
         account: &Value,
-    ) -> Option<adw::PreferencesGroup> {
+        group: &adw::PreferencesGroup,
+        on_connected: Rc<dyn Fn()>,
+    ) -> Option<Option<gtk::Widget>> {
         let lost = account["needs_reconnect"] == true;
         let provider = provider_name(&str_of(account, "provider"))
             .filter(|_| account["auth_type"] != "password");
@@ -36,13 +40,14 @@ impl Window {
         let set_there = self
             .server()
             .is_some_and(|server| server.has_own_mailboxes());
-        let group = adw::PreferencesGroup::new();
+        group.set_title("");
+        group.set_description(None);
         if let Some(name) = provider.filter(|_| !self.core.offers("oauth.authorizeUrl")) {
             group.set_title("Signed Out");
             group.set_description(Some(&format!(
                 "Sign in with {name} again on the server's web page."
             )));
-            return Some(group);
+            return Some(None);
         }
         let row = if lost {
             let synced = account["from_sync"] == true;
@@ -95,8 +100,8 @@ impl Window {
                 return;
             };
             match provider {
-                Some(name) => w.sign_in_again(&dialog, &id, name),
-                None => w.edit_servers(&dialog, &id),
+                Some(name) => w.sign_in_again(&id, name, on_connected.clone()),
+                None => w.edit_servers(&dialog, &id, on_connected.clone()),
             }
         };
         match row.downcast_ref::<adw::ButtonRow>() {
@@ -110,19 +115,14 @@ impl Window {
             }
         }
         group.add(&row);
-        Some(group)
+        Some(Some(row))
     }
 
-    fn sign_in_again(self: &Rc<Self>, dialog: &adw::PreferencesDialog, id: &str, name: &str) {
+    fn sign_in_again(self: &Rc<Self>, id: &str, name: &str, on_connected: Rc<dyn Fn()>) {
         let Some(account) = self.account(id) else {
             return;
         };
-        let (w, dialog, id, name) = (
-            self.clone(),
-            dialog.downgrade(),
-            id.to_string(),
-            name.to_string(),
-        );
+        let (w, id, name) = (self.clone(), id.to_string(), name.to_string());
         glib::spawn_future_local(async move {
             let (provider, email) = (str_of(&account, "provider"), str_of(&account, "email"));
             let signed_in = w
@@ -138,28 +138,36 @@ impl Window {
                 return w.say_in_front(&format!("You signed in as {address}, not as {email}"));
             }
             match w.connect_signed_in(&provider, &profile, &id).await {
-                Ok(()) => w.signed_in_again(dialog.upgrade(), &id),
+                Ok(()) => w.signed_in_again(&id, on_connected),
                 Err(err) => w.say_in_front(&format!("Couldn't sign in: {err}")),
             }
         });
     }
 
-    /// The page showed an account that couldn't sign in; it starts over.
-    fn signed_in_again(self: &Rc<Self>, dialog: Option<adw::PreferencesDialog>, id: &str) {
-        if let Some(dialog) = dialog {
-            dialog.pop_subpage();
-        }
+    /// The account is connected again: refresh accounts first, then update only
+    /// the servers section so unsaved edits on the page stay intact.
+    fn signed_in_again(self: &Rc<Self>, id: &str, on_connected: Rc<dyn Fn()>) {
         let name = self
             .account(id)
             .map(|account| str_of(&account, "display_name"))
             .unwrap_or_default();
         self.say_in_front(&format!("{name} is connected"));
-        self.clone().load_accounts();
+        let w = self.clone();
+        glib::spawn_future_local(async move {
+            w.read_accounts().await;
+            on_connected();
+            w.load_accounts();
+        });
     }
 
     /// The servers of a password account, and its password: a missing one is
     /// asked for, the one it has stays unless another is typed.
-    fn edit_servers(self: &Rc<Self>, dialog: &adw::PreferencesDialog, id: &str) {
+    fn edit_servers(
+        self: &Rc<Self>,
+        dialog: &SettingsDialog,
+        id: &str,
+        on_connected: Rc<dyn Fn()>,
+    ) {
         let Some(account) = self.account(id) else {
             return;
         };
@@ -218,7 +226,7 @@ impl Window {
         ] {
             servers.add(row);
         }
-        let (w, over, id) = (self.clone(), dialog.downgrade(), id.to_string());
+        let (w, id) = (self.clone(), id.to_string());
         let (typed, typed_user) = (password.clone(), user.clone());
         let (form, done) = feeds::form(
             match (lost, set_there) {
@@ -229,7 +237,7 @@ impl Window {
             if lost { "Sign In" } else { "Save" },
             &[&who, &servers],
             move || {
-                let (w, over, id, account) = (w.clone(), over.clone(), id.clone(), account.clone());
+                let (w, id, account) = (w.clone(), id.clone(), account.clone());
                 let (host, port, tls, starttls) = imap.settings();
                 let (smtp_host, smtp_port, smtp_tls, smtp_starttls) = smtp.settings();
                 let on = |key: &str| account[key] == true;
@@ -265,11 +273,12 @@ impl Window {
                 if !password.is_empty() {
                     connect["password"] = json!(password.as_str());
                 }
+                let on_connected = on_connected.clone();
                 async move {
                     w.connect_account(connect)
                         .await
                         .map_err(|err| format!("Couldn't sign in: {err}"))?;
-                    w.signed_in_again(over.upgrade(), &id);
+                    w.signed_in_again(&id, on_connected);
                     Ok(())
                 }
             },
@@ -287,7 +296,7 @@ impl Window {
         let on_user = ready.clone();
         user.connect_changed(move |_| on_user());
         password.connect_changed(move |_| ready());
-        form.present(Some(dialog));
+        form.present(Some(dialog.as_dialog()));
         password.grab_focus();
     }
 }

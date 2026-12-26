@@ -1,6 +1,7 @@
 //! Preferences: the accounts, and each one's settings. A switch or a choice
 //! holds at once; text is saved as it is applied, or as the page is left.
 
+use super::settings::SettingsDialog;
 use super::sync::Removal;
 use super::{Window, is_feeds, signature, str_of};
 use adw::prelude::*;
@@ -78,128 +79,6 @@ fn with_alias(account: &Value, name: &str, email: &str) -> Option<Vec<Value>> {
 }
 
 impl Window {
-    /// The Preferences window: every account, each with a page of its own.
-    /// Opened on the page called `shown_page`, the first when empty.
-    pub fn preferences_on(self: &Rc<Self>, shown_page: &str) {
-        let dialog = adw::PreferencesDialog::builder()
-            .content_height(680)
-            .build();
-        let page = adw::PreferencesPage::builder()
-            .title("Accounts")
-            .icon_name("system-users-symbolic")
-            .build();
-        let shown: Rc<RefCell<Option<adw::PreferencesGroup>>> = Rc::default();
-        let fill: Rc<dyn Fn()> = {
-            let (w, page, dialog) = (Rc::downgrade(self), page.downgrade(), dialog.downgrade());
-            Rc::new(move || {
-                let (Some(w), Some(page), Some(dialog)) =
-                    (w.upgrade(), page.upgrade(), dialog.upgrade())
-                else {
-                    return;
-                };
-                if let Some(old) = shown.take() {
-                    page.remove(&old);
-                }
-                let group = adw::PreferencesGroup::builder().title("Accounts").build();
-                for account in w.accounts.borrow().iter() {
-                    let row = adw::ActionRow::builder()
-                        .title(str_of(account, "display_name"))
-                        .subtitle(if account["needs_reconnect"] == true {
-                            "Sign in to get its mail".to_string()
-                        } else {
-                            str_of(account, "email")
-                        })
-                        .use_markup(false)
-                        .activatable(true)
-                        .build();
-                    row.add_prefix(&w.account_avatar(account, 32));
-                    let step = |step: i32| -> Rc<dyn Fn()> {
-                        let (w, id) = (Rc::downgrade(&w), str_of(account, "id"));
-                        Rc::new(move || {
-                            if let Some(w) = w.upgrade() {
-                                w.move_account(&id, step);
-                            }
-                        })
-                    };
-                    if w.core.offers("account.reorder") {
-                        row.add_suffix(&crate::ask::menu(
-                            "view-more-symbolic",
-                            "Account Order",
-                            vec![("Move Up", step(-1)), ("Move Down", step(1))],
-                        ));
-                    }
-                    row.add_suffix(&gtk::Image::from_icon_name("go-next-symbolic"));
-                    let (w, id) = (Rc::downgrade(&w), str_of(account, "id"));
-                    let dialog = dialog.downgrade();
-                    row.connect_activated(move |_| {
-                        if let (Some(w), Some(dialog)) = (w.upgrade(), dialog.upgrade()) {
-                            w.show_account_settings(&dialog, &id);
-                        }
-                    });
-                    group.add(&row);
-                }
-                let add = adw::ButtonRow::builder()
-                    .title("Add Account…")
-                    .start_icon_name("list-add-symbolic")
-                    .build();
-                let (weak, dialog) = (Rc::downgrade(&w), dialog.downgrade());
-                add.connect_activated(move |_| {
-                    if let Some(dialog) = dialog.upgrade() {
-                        dialog.close();
-                    }
-                    if let Some(w) = weak.upgrade() {
-                        w.add_account();
-                    }
-                });
-                group.add(&add);
-                if !w.has_local_folders() && w.core.offers("account.addLocal") {
-                    let local = adw::ButtonRow::builder()
-                        .title("Add Local Folders")
-                        .start_icon_name("folder-new-symbolic")
-                        .build();
-                    let w = Rc::downgrade(&w);
-                    local.connect_activated(move |_| {
-                        if let Some(w) = w.upgrade() {
-                            w.add_local_folders();
-                        }
-                    });
-                    group.add(&local);
-                }
-                page.add(&group);
-                shown.replace(Some(group));
-            })
-        };
-        fill();
-        self.keep_chat_accounts(&page);
-        dialog.add(&page);
-        dialog.add(&self.general_page());
-        dialog.add(&self.messages_page());
-        dialog.add(&self.writing_page());
-        dialog.add(&self.rules_page(&dialog));
-        dialog.add(&self.calendars_page(&dialog));
-        dialog.add(&self.contacts_page(&dialog));
-        if self.core.offers("pgp.account.state") {
-            dialog.add(&self.encryption_page(&dialog));
-        }
-        if self.core.offers("sync.status") {
-            dialog.add(&self.sync_page(&dialog));
-        }
-        dialog.add(&self.servers_page(&dialog));
-        if !shown_page.is_empty() {
-            dialog.set_visible_page_name(shown_page);
-        }
-        // Names may have changed on an account's page.
-        self.accounts_changed.replace(Some(fill));
-        let w = Rc::downgrade(self);
-        dialog.connect_closed(move |_| {
-            if let Some(w) = w.upgrade() {
-                w.accounts_changed.take();
-                w.chats.settings.take();
-            }
-        });
-        dialog.present(Some(&self.window));
-    }
-
     /// Change one of an account's settings, then read the accounts again.
     /// Whether it took.
     pub async fn set_account(self: &Rc<Self>, method: &str, params: Value) -> bool {
@@ -215,13 +94,22 @@ impl Window {
 
     /// Say something over the open dialog, which covers the window's toasts.
     pub fn say_in_front(&self, text: &str) {
+        let toast = adw::Toast::new(text);
+        toast.set_use_markup(false);
+        if let Some(settings) = self
+            .settings_dialog
+            .borrow()
+            .as_ref()
+            .and_then(|weak| weak.upgrade())
+        {
+            settings.toasts().add_toast(toast);
+            return;
+        }
         // Not the dialog in front: that may be a question still fading.
         let dialogs = self.window.dialogs();
         let front = (0..dialogs.n_items())
             .rev()
             .find_map(|at| dialogs.item(at).and_downcast::<adw::PreferencesDialog>());
-        let toast = adw::Toast::new(text);
-        toast.set_use_markup(false);
         match front {
             Some(dialog) => dialog.add_toast(toast),
             None => self.toasts.add_toast(toast),
@@ -236,18 +124,115 @@ impl Window {
             .cloned()
     }
 
-    fn show_account_settings(self: &Rc<Self>, dialog: &adw::PreferencesDialog, id: &str) {
-        let Some(account) = self.account(id) else {
-            return;
-        };
+    pub fn account_settings_page(
+        self: &Rc<Self>,
+        dialog: &SettingsDialog,
+        id: &str,
+    ) -> Option<adw::PreferencesPage> {
+        let account = self.account(id)?;
         let feeds = is_feeds(&account);
         let mail = !feeds && id != "local";
         let page = adw::PreferencesPage::new();
 
-        let servers = mail.then(|| self.servers_group(dialog, &account)).flatten();
-        let lost = account["needs_reconnect"] == true;
-        if let Some(servers) = servers.as_ref().filter(|_| lost) {
-            page.add(servers);
+        // Permanent slots for servers and certificates so reconnecting or
+        // background account refreshes update in-place without tearing down
+        // unsaved edits (like the signature) or moving groups around.
+        type CallbackSlot = Rc<RefCell<Option<Rc<dyn Fn()>>>>;
+        let top_servers = adw::PreferencesGroup::builder().visible(false).build();
+        let normal_servers = adw::PreferencesGroup::builder().visible(false).build();
+        let cert_group = adw::PreferencesGroup::builder()
+            .title("Server Certificates")
+            .description("Accept one yourself when it can't be verified")
+            .visible(false)
+            .build();
+        let top_row: Rc<RefCell<Option<gtk::Widget>>> = Rc::default();
+        let normal_row: Rc<RefCell<Option<gtk::Widget>>> = Rc::default();
+        let cert_rows: Rc<RefCell<Vec<gtk::Widget>>> = Rc::default();
+        let last_conn: Rc<RefCell<Option<Vec<String>>>> = Rc::default();
+        let refresh_servers: CallbackSlot = Rc::default();
+        let on_connected: Rc<dyn Fn()> = {
+            let refresh_servers = refresh_servers.clone();
+            Rc::new(move || {
+                if let Some(cb) = refresh_servers.borrow().clone() {
+                    cb();
+                }
+            })
+        };
+        if mail {
+            page.add(&top_servers);
+            let (w, weak_dialog, id) = (Rc::downgrade(self), dialog.downgrade(), id.to_string());
+            let (top_servers, normal_servers, cert_group) = (
+                top_servers.downgrade(),
+                normal_servers.downgrade(),
+                cert_group.downgrade(),
+            );
+            let (top_row, normal_row, cert_rows) =
+                (top_row.clone(), normal_row.clone(), cert_rows.clone());
+            let on_connected = on_connected.clone();
+            let offers_cert = self.core.offers("account.setCertPin");
+            let fill: Rc<dyn Fn()> = Rc::new(move || {
+                let (Some(w), Some(dialog), Some(top), Some(normal), Some(certs)) = (
+                    w.upgrade(),
+                    weak_dialog.upgrade(),
+                    top_servers.upgrade(),
+                    normal_servers.upgrade(),
+                    cert_group.upgrade(),
+                ) else {
+                    return;
+                };
+                let Some(account) = w.account(&id) else {
+                    return;
+                };
+                let state = vec![
+                    (account["needs_reconnect"] == true).to_string(),
+                    (account["from_sync"] == true).to_string(),
+                    str_of(&account, "imap_host"),
+                    account["imap_port"].to_string(),
+                    str_of(&account, "smtp_host"),
+                    account["smtp_port"].to_string(),
+                    str_of(&account, "cert_pin"),
+                    str_of(&account, "smtp_cert_pin"),
+                ];
+                if last_conn.borrow().as_ref() == Some(&state) {
+                    return;
+                }
+                last_conn.replace(Some(state));
+
+                if let Some(old) = top_row.take() {
+                    top.remove(&old);
+                }
+                if let Some(old) = normal_row.take() {
+                    normal.remove(&old);
+                }
+                top.set_visible(false);
+                normal.set_visible(false);
+                let lost = account["needs_reconnect"] == true;
+                let (slot, row_slot) = if lost {
+                    (&top, &top_row)
+                } else {
+                    (&normal, &normal_row)
+                };
+                if let Some(row) =
+                    w.fill_servers_group(&dialog, &account, slot, on_connected.clone())
+                {
+                    row_slot.replace(row);
+                    slot.set_visible(true);
+                }
+                if offers_cert {
+                    for old in cert_rows.take() {
+                        certs.remove(&old);
+                    }
+                    let rows = w.fill_certificate_group(&account, &certs);
+                    cert_rows.replace(rows);
+                    certs.set_visible(true);
+                }
+            });
+            refresh_servers.replace(Some(fill.clone()));
+            dialog.on_accounts_refresh(fill.clone());
+            fill();
+            dialog.on_page_leave(move || {
+                refresh_servers.take();
+            });
         }
         let about = adw::PreferencesGroup::new();
         about.add(&self.name_row(&account, "Account Name", "display_name", "account.setName"));
@@ -266,7 +251,7 @@ impl Window {
         page.add(&about);
 
         if mail {
-            page.add(&self.signature_group(&account));
+            page.add(&self.signature_group(dialog, &account));
             page.add(&self.alias_group(id));
             if self.core.offers("pgp.account.state") {
                 page.add(&self.encryption_group(&account));
@@ -316,19 +301,41 @@ impl Window {
             how.add(&self.sent_copy_row(&account));
             how.add(&self.invite_calendar_row(&account));
         }
+        if self.core.offers("account.reorder") {
+            let place = adw::ActionRow::builder()
+                .title("Place Among Accounts")
+                .build();
+            for (icon, tooltip, step) in [
+                ("go-up-symbolic", "Move Up", -1),
+                ("go-down-symbolic", "Move Down", 1),
+            ] {
+                let button = gtk::Button::builder()
+                    .icon_name(icon)
+                    .tooltip_text(tooltip)
+                    .valign(gtk::Align::Center)
+                    .css_classes(["flat"])
+                    .build();
+                let (w, id) = (Rc::downgrade(self), id.to_string());
+                button.connect_clicked(move |_| {
+                    if let Some(w) = w.upgrade() {
+                        w.move_account(&id, step);
+                    }
+                });
+                place.add_suffix(&button);
+            }
+            how.add(&place);
+        }
         page.add(&how);
         if !feeds {
             page.add(&self.look_group(&account));
         }
-        if let Some(servers) = servers.as_ref().filter(|_| !lost) {
-            page.add(servers);
-        }
         if mail {
+            page.add(&normal_servers);
             if self.core.offers("account.setProxy") {
                 page.add(&self.account_proxy_group(&account));
             }
             if self.core.offers("account.setCertPin") {
-                page.add(&self.certificate_group(&account));
+                page.add(&cert_group);
             }
         }
         if feeds {
@@ -358,14 +365,7 @@ impl Window {
             page.add(&end);
         }
 
-        let view = adw::ToolbarView::new();
-        view.add_top_bar(&adw::HeaderBar::new());
-        view.set_content(Some(&page));
-        let subpage = adw::NavigationPage::builder()
-            .title(str_of(&account, "display_name"))
-            .child(&view)
-            .build();
-        dialog.push_subpage(&subpage);
+        Some(page)
     }
 
     /// A name of the account, changed with the row's own button or Enter.
@@ -454,7 +454,11 @@ impl Window {
     }
 
     /// How the account signs, and its own signature.
-    fn signature_group(self: &Rc<Self>, account: &Value) -> adw::PreferencesGroup {
+    fn signature_group(
+        self: &Rc<Self>,
+        dialog: &SettingsDialog,
+        account: &Value,
+    ) -> adw::PreferencesGroup {
         let group = adw::PreferencesGroup::builder().title("Signature").build();
         let own = signature::own_html(account);
         let mode = account["signature"]["mode"].as_str().unwrap_or("global");
@@ -588,11 +592,14 @@ impl Window {
         });
         let storing = store.clone();
         save.connect_clicked(move |_| storing());
-        // Left without pressing Save, the text is kept all the same.
-        let unsaved = save.downgrade();
-        editor.connect_unmap(move |editor| {
-            // Hidden with another choice, that stores it too.
-            if editor.is_visible() && unsaved.upgrade().is_some_and(|save| save.is_sensitive()) {
+        // Left without pressing Save, the text is kept all the same. Using
+        // on_page_leave avoids saving on resize when the split view collapses.
+        let (unsaved, choice_weak) = (save.downgrade(), choice.downgrade());
+        dialog.on_page_leave(move || {
+            let is_custom = choice_weak
+                .upgrade()
+                .is_some_and(|c| SIGNING[c.selected() as usize].0 == "custom");
+            if is_custom && unsaved.upgrade().is_some_and(|save| save.is_sensitive()) {
                 store();
             }
         });
@@ -898,7 +905,7 @@ impl Window {
         group
     }
 
-    fn remove_account(self: &Rc<Self>, dialog: &adw::PreferencesDialog, id: &str) {
+    fn remove_account(self: &Rc<Self>, dialog: &SettingsDialog, id: &str) {
         let Some(account) = self.account(id) else {
             return;
         };
@@ -918,7 +925,7 @@ impl Window {
             let going = match &how {
                 Removal::Here => {
                     let title = format!("Remove {name}?");
-                    crate::ask::confirm(&dialog, &title, kept, "_Remove", true).await
+                    crate::ask::confirm(dialog.as_dialog(), &title, kept, "_Remove", true).await
                 }
                 Removal::Everywhere | Removal::OnlyHere(_) => true,
                 Removal::Canceled => false,
@@ -953,9 +960,9 @@ impl Window {
                 .await
             {
                 Ok(_) => {
-                    dialog.close();
+                    dialog.leave_if_showing(&format!("account:{id}"));
                     w.close_tabs_of(&id);
-                    w.say(&format!("{name} removed"));
+                    w.say_in_front(&format!("{name} removed"));
                     w.leave_account(&id);
                     w.load_accounts();
                 }

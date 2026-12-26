@@ -88,6 +88,7 @@ mod server;
 mod server_calls;
 mod server_profiles;
 mod server_settings;
+mod settings;
 mod shortcuts;
 mod sign_in;
 mod signature;
@@ -264,6 +265,8 @@ struct Window {
     app_signature: RefCell<String>,
     /// Told as the accounts are read again, while Preferences shows them.
     accounts_changed: RefCell<Option<Rc<dyn Fn()>>>,
+    /// Open Settings dialog, if any (for reusing it and routing toasts).
+    settings_dialog: RefCell<Option<settings::WeakSettingsDialog>>,
     /// The same for the list of servers.
     servers_changed: RefCell<Option<Rc<dyn Fn()>>>,
     /// Shows the calendar accounts anew, while Preferences is open.
@@ -847,6 +850,7 @@ impl Window {
             threads: RefCell::default(),
             app_signature: RefCell::default(),
             accounts_changed: RefCell::default(),
+            settings_dialog: RefCell::default(),
             servers_changed: RefCell::default(),
             calendar_accounts_changed: RefCell::default(),
             contact_accounts_changed: RefCell::default(),

@@ -282,7 +282,11 @@ impl SignIn {
             self.next_turn();
             self.w.reload_chats().await;
             self.dialog.close();
-            self.w.show_chats_of(&str_of(&next, "attempt"));
+            if self.w.settings_open() {
+                self.w.say_in_front("Chat account connected");
+            } else {
+                self.w.show_chats_of(&str_of(&next, "attempt"));
+            }
             return;
         }
         self.attempt.replace(str_of(&next, "attempt"));
@@ -1182,64 +1186,19 @@ impl Window {
         dialog.present(Some(&self.window));
     }
 
-    /// The chat accounts on Preferences' page of accounts, for as long as it
-    /// is open.
-    pub fn keep_chat_accounts(self: &Rc<Self>, page: &adw::PreferencesPage) {
-        let shown: Rc<RefCell<Option<adw::PreferencesGroup>>> = Rc::default();
-        let drawn: Rc<RefCell<Vec<Value>>> = Rc::default();
-        let (w, page) = (Rc::downgrade(self), page.downgrade());
-        let fill: Rc<dyn Fn()> = Rc::new(move || {
-            let (Some(w), Some(page)) = (w.upgrade(), page.upgrade()) else {
-                return;
-            };
-            let now = drawn_from(&w.chats.accounts.borrow());
-            if shown.borrow().is_some() && *drawn.borrow() == now {
-                return;
-            }
-            drawn.replace(now);
-            if let Some(old) = shown.take() {
-                page.remove(&old);
-            }
-            let group = w.chat_accounts_group();
-            page.add(&group);
-            shown.replace(Some(group));
-        });
-        fill();
-        self.chats.settings.replace(Some(fill));
-    }
-
-    /// Preferences: the chat accounts, adding one, and signing out.
-    fn chat_accounts_group(self: &Rc<Self>) -> adw::PreferencesGroup {
-        let group = adw::PreferencesGroup::builder()
-            .title("Chat Accounts")
-            .build();
-        let accounts = self.chats.accounts.borrow().clone();
-        for account in &accounts {
-            group.add(&self.chat_account_row(account));
-        }
-        let services = self.chats.services.borrow().clone();
-        for service in services {
-            let add = adw::ButtonRow::builder()
-                .title(format!("Add {} Account…", service_name(&service)))
-                .start_icon_name("list-add-symbolic")
-                .build();
-            let w = Rc::downgrade(self);
-            add.connect_activated(move |row| {
-                if let Some(w) = w.upgrade() {
-                    close_preferences(row);
-                    w.add_chat_account(&service);
-                }
-            });
-            group.add(&add);
-        }
-        group
-    }
-
-    fn chat_account_row(self: &Rc<Self>, account: &Value) -> adw::ExpanderRow {
-        let (id, name) = (str_of(account, "id"), str_of(account, "name"));
-        let service = str_of(account, "service");
+    /// Settings page for a single chat account, shown in Settings' sidebar.
+    pub fn chat_account_page(self: &Rc<Self>, id: &str) -> Option<adw::PreferencesPage> {
+        let account = self
+            .chats
+            .accounts
+            .borrow()
+            .iter()
+            .find(|a| str_of(a, "id") == id)
+            .cloned()?;
+        let (id, name) = (str_of(&account, "id"), str_of(&account, "name"));
+        let service = str_of(&account, "service");
         let signed_out = account["signed_out"] == true;
-        let problem = str_of(account, "problem");
+        let problem = str_of(&account, "problem");
         let state = if signed_out {
             "Signed out on another device. Sign in again to go on where you left off.".to_string()
         } else if !problem.is_empty() {
@@ -1254,7 +1213,10 @@ impl Window {
                 _ => String::new(),
             }
         };
-        let row = adw::ExpanderRow::builder()
+
+        let page = adw::PreferencesPage::new();
+        let header = adw::PreferencesGroup::new();
+        let info = adw::ActionRow::builder()
             .use_markup(false)
             .title(&name)
             .subtitle(if state.is_empty() {
@@ -1263,22 +1225,10 @@ impl Window {
                 format!("{} · {state}", service_name(&service))
             })
             .build();
-        row.add_prefix(&self.chat_avatar(&name, &str_of(account, "avatar"), 32));
-        let step = |step: i32| -> Rc<dyn Fn()> {
-            let (w, id) = (Rc::downgrade(self), id.clone());
-            Rc::new(move || {
-                if let Some(w) = w.upgrade() {
-                    w.move_account(&id, step);
-                }
-            })
-        };
-        row.add_suffix(&ask::menu(
-            "view-more-symbolic",
-            "Account Order",
-            vec![("Move Up", step(-1)), ("Move Down", step(1))],
-        ));
+        info.add_prefix(&self.chat_avatar(&name, &str_of(&account, "avatar"), 40));
+        header.add(&info);
 
-        let act = |title: &str, run: Act| {
+        let add_button = |group: &adw::PreferencesGroup, title: &str, run: Act| {
             let button = adw::ButtonRow::builder().title(title).build();
             let w = Rc::downgrade(self);
             button.connect_activated(move |_| {
@@ -1286,28 +1236,33 @@ impl Window {
                     run(&w);
                 }
             });
-            row.add_row(&button);
+            group.add(&button);
             button
         };
         if signed_out && self.chats.services.borrow().contains(&service) {
             let service = service.clone();
-            act(
+            add_button(
+                &header,
                 "Sign In Again…",
-                Rc::new(move |w| w.add_chat_account(&service)),
+                Rc::new(move |w| {
+                    w.add_chat_account(&service);
+                }),
             );
         }
-        if !signed_out && (can_compare(account) || account["locked"] == true) {
-            let title = if can_compare(account) {
+        if !signed_out && (can_compare(&account) || account["locked"] == true) {
+            let title = if can_compare(&account) {
                 "Verify This Device…"
             } else {
                 "Unlock Older Messages…"
             };
             let id = id.clone();
-            act(title, Rc::new(move |w| w.verify_chat_account(&id)));
+            add_button(&header, title, Rc::new(move |w| w.verify_chat_account(&id)));
         }
+        page.add(&header);
 
+        let prefs_group = adw::PreferencesGroup::new();
         let (w, of) = (Rc::downgrade(self), id.clone());
-        row.add_row(&self.wallpaper_choice(
+        prefs_group.add(&self.wallpaper_choice(
             "Chat Background",
             &id,
             &account["wallpaper"],
@@ -1333,7 +1288,7 @@ impl Window {
                 .subtitle(hint)
                 .active(on)
                 .build();
-            row.add_row(&switch);
+            prefs_group.add(&switch);
             switch
         };
         let shown = switch(
@@ -1374,10 +1329,43 @@ impl Window {
                 });
             });
         }
+
+        let place = adw::ActionRow::builder()
+            .title("Place Among Accounts")
+            .build();
+        for (icon, tooltip, step) in [
+            ("go-up-symbolic", "Move Up", -1),
+            ("go-down-symbolic", "Move Down", 1),
+        ] {
+            let button = gtk::Button::builder()
+                .icon_name(icon)
+                .tooltip_text(tooltip)
+                .valign(gtk::Align::Center)
+                .css_classes(["flat"])
+                .build();
+            let (w, id) = (Rc::downgrade(self), id.clone());
+            button.connect_clicked(move |_| {
+                if let Some(w) = w.upgrade() {
+                    w.move_account(&id, step);
+                }
+            });
+            place.add_suffix(&button);
+        }
+        prefs_group.add(&place);
+        page.add(&prefs_group);
+
+        let end = adw::PreferencesGroup::new();
         let leaving = account.clone();
-        let out = act("Sign Out…", Rc::new(move |w| w.sign_out_of_chat(&leaving)));
+        let out = add_button(
+            &end,
+            "Sign Out…",
+            Rc::new(move |w| {
+                w.sign_out_of_chat(&leaving);
+            }),
+        );
         out.add_css_class("destructive-action");
-        row
+        page.add(&end);
+        Some(page)
     }
 
     fn sign_out_of_chat(self: &Rc<Self>, account: &Value) {
@@ -1429,28 +1417,6 @@ impl Window {
         if *chats.account.borrow() == id {
             chats.account.take();
         }
-    }
-}
-
-/// What the accounts' rows are drawn from, save the switches, which show
-/// themselves what they were set to.
-fn drawn_from(accounts: &[Value]) -> Vec<Value> {
-    let mut accounts = accounts.to_vec();
-    for account in accounts.iter_mut().filter_map(Value::as_object_mut) {
-        for key in ["muted", "paused", "unread", "wallpaper"] {
-            account.remove(key);
-        }
-    }
-    accounts
-}
-
-/// Close the preferences `row` is in, for a dialog that leads elsewhere.
-fn close_preferences(row: &impl IsA<gtk::Widget>) {
-    let dialog = row
-        .ancestor(adw::PreferencesDialog::static_type())
-        .and_downcast::<adw::PreferencesDialog>();
-    if let Some(dialog) = dialog {
-        dialog.close();
     }
 }
 

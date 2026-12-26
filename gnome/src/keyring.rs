@@ -4,6 +4,7 @@
 
 use super::keys::{owner, print_row, source_name, swap_rows, unusable};
 use super::lock::WHEN_POSSIBLE;
+use super::settings::SettingsDialog;
 use super::{Window, ask, str_of};
 use adw::prelude::*;
 use base64::Engine as _;
@@ -101,10 +102,7 @@ impl Window {
         }
     }
 
-    pub fn encryption_page(
-        self: &Rc<Self>,
-        dialog: &adw::PreferencesDialog,
-    ) -> adw::PreferencesPage {
+    pub fn encryption_page(self: &Rc<Self>, dialog: &SettingsDialog) -> adw::PreferencesPage {
         let page = adw::PreferencesPage::builder()
             .title("Encryption")
             .name("encryption")
@@ -207,7 +205,7 @@ impl Window {
         });
         self.watch_keys(&watch);
         let kept = RefCell::new(Some((this, watch)));
-        dialog.connect_closed(move |_| {
+        dialog.on_page_leave(move || {
             kept.take();
         });
         page

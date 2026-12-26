@@ -3,7 +3,8 @@
 //! server or with Google, as in Meron.
 
 use super::dav::CONTACTS;
-use super::{Window, ask, pictures, str_of};
+use super::settings::SettingsDialog;
+use super::{Window, ask, str_of};
 use adw::prelude::*;
 use gtk::glib;
 use serde_json::{Value, json};
@@ -20,7 +21,7 @@ struct Page {
 }
 
 impl Window {
-    pub fn contacts_page(self: &Rc<Self>, dialog: &adw::PreferencesDialog) -> adw::PreferencesPage {
+    pub fn contacts_page(self: &Rc<Self>, dialog: &SettingsDialog) -> adw::PreferencesPage {
         let page = adw::PreferencesPage::builder()
             .title("Contacts")
             .name("contacts")
@@ -39,7 +40,7 @@ impl Window {
             }
         })));
         let (kept, w) = (RefCell::new(Some(this)), Rc::downgrade(self));
-        dialog.connect_closed(move |_| {
+        dialog.on_page_leave(move || {
             kept.take();
             if let Some(w) = w.upgrade() {
                 w.contact_accounts_changed.take();
@@ -95,26 +96,6 @@ impl Page {
 
     fn local(self: &Rc<Self>, w: &Rc<Window>, account: Option<&Value>) -> adw::PreferencesGroup {
         let group = adw::PreferencesGroup::new();
-        let pictures = adw::SwitchRow::builder()
-            .title("Show Senders' Pictures")
-            .subtitle(
-                "Sends a hash of each sender's address to Gravatar and, failing that, their \
-                 domain to DuckDuckGo",
-            )
-            .active(w.show_pictures())
-            .build();
-        let weak = Rc::downgrade(w);
-        pictures.connect_active_notify(move |row| {
-            let (w, on) = (weak.upgrade(), row.is_active());
-            glib::spawn_future_local(async move {
-                if let Some(w) = w
-                    && w.set_pref(pictures::PREF, json!(on)).await
-                {
-                    w.set_show_pictures(on);
-                }
-            });
-        });
-        group.add(&pictures);
         if !w.core.offers("carddav.contacts") {
             return group;
         }
