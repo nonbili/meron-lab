@@ -8,8 +8,11 @@ use std::path::PathBuf;
 
 /// "light" or "dark"; anything else follows the system.
 pub const COLORS: &str = "color_scheme";
-/// Whether the app goes on without its window.
+/// Whether the app goes on without its window; unless chosen, only where a tray
+/// shows it (see `Window::keeps_running`).
 pub const BACKGROUND: &str = "run_in_background";
+/// Whether the tray icon is in the panel's color; yes, unless turned off.
+pub const MONOCHROME_TRAY: &str = "monochrome_tray_icon";
 /// Whether to look for new releases; yes, unless turned off.
 pub const UPDATE_CHECKS: &str = "auto_update_check";
 /// The release whose banner was dismissed.

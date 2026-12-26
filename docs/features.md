@@ -206,7 +206,7 @@ than the core, so other frontends can't use it as it is
 | View and export logs ⚙ | ✓ | ✓ | – |
 | Desktop notifications ⚙ | ✓ | ✓ | – |
 | Browser notifications for new mail and reminders ⚙ | ✓ | – | – |
-| Tray icon with unread count ⚙ | ✓ | – | – |
+| Tray icon with unread count ⚙ | ✓ | ✓ | – |
 | Keep running in the tray when closed ⚙ | ✓ | ✓ | – |
 | Choose the app icon ⚙ | ✓ | – | – |
 | Choose the title bar style ⚙ | ✓ | – | – |
@@ -256,4 +256,4 @@ belongs to a feature there, or under `infrastructure`.
 
 | | Desktop & Web | GNOME | Mobile |
 |---|:---:|:---:|:---:|
-| Features supported | 140 of 143 | 139 of 143 | 114 of 143 |
+| Features supported | 140 of 143 | 140 of 143 | 114 of 143 |

@@ -275,6 +275,11 @@ impl Profile {
         self.media.with_file_name(folder)
     }
 
+    /// Where the tray icon's files are, for the desktop to read.
+    pub fn tray_icons(&self) -> PathBuf {
+        self.media.with_file_name("gnome-tray-icons")
+    }
+
     /// Where an update of the app is kept until it is installed.
     pub fn updates(&self) -> PathBuf {
         self.media.with_file_name("gnome-updates")

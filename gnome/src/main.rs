@@ -93,6 +93,7 @@ mod task_lists;
 mod task_notice;
 mod thread_search;
 mod translation;
+mod tray;
 mod triage;
 mod update_install;
 mod updates;
@@ -273,6 +274,7 @@ struct Window {
     meronpan: meronpan::Meronpan,
     translations: translation::Translations,
     updates: updates::Updates,
+    tray: tray::Tray,
     /// Quitting for good, not only closing the window.
     quitting: Cell<bool>,
     /// The core can't work (see startup.rs), so there is nothing to go on with.
@@ -839,6 +841,7 @@ impl Window {
             meronpan: meronpan::Meronpan::new(),
             translations: translation::Translations::default(),
             updates,
+            tray: tray::Tray::default(),
             quitting: Cell::new(false),
             blocked: Cell::new(false),
             locks_when_possible: Cell::new(true),
@@ -917,6 +920,7 @@ impl Window {
         this.wire_outbox();
         this.add_actions();
         this.wire_updates();
+        this.wire_tray();
 
         let events = this.core.events.clone();
         let w = Rc::downgrade(&this);
@@ -1461,6 +1465,7 @@ impl Window {
                     .unwrap_or(0),
             }
         };
+        self.tray.set_unread(unread_in(None));
         self.mailboxes.remove_all();
         let inbox_icon = gtk::Image::from_icon_name("mail-unread-symbolic");
         inbox_icon.set_pixel_size(20);
@@ -2518,10 +2523,7 @@ impl Window {
     /// A window action without a target.
     /// Whether the app stays when its window is closed.
     fn goes_on(&self) -> bool {
-        self.here.get(here::BACKGROUND) == true
-            && !self.quitting.get()
-            && !self.leaving.get()
-            && !self.blocked.get()
+        self.keeps_running() && !self.quitting.get() && !self.leaving.get() && !self.blocked.get()
     }
 
     fn go_to_background(&self) {

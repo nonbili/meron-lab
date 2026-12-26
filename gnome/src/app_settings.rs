@@ -100,15 +100,18 @@ impl Window {
             },
         ));
         // feature: app.close-to-tray
-        // GNOME has no tray: an app without a window goes on, and is brought
-        // back by starting it again or from a notification.
+        // Also without a tray, as in GNOME: the app is brought back by starting
+        // it again or from a notification.
         let background = adw::SwitchRow::builder()
             .title("Run in the Background")
-            .subtitle(
+            .subtitle(if self.tray.is_hosted() {
+                "Go on getting mail and reminding you once the window is closed, in the tray. \
+                 Quit in the tray's menu stops it."
+            } else {
                 "Go on getting mail and reminding you once the window is closed. Quit in the \
-                 main menu stops it.",
-            )
-            .active(self.here.get(BACKGROUND) == true)
+                 main menu stops it."
+            })
+            .active(self.keeps_running())
             .build();
         let w = Rc::downgrade(self);
         background.connect_active_notify(move |row| {
@@ -117,6 +120,9 @@ impl Window {
             }
         });
         group.add(&background);
+        if let Some(monochrome) = self.monochrome_tray_row() {
+            group.add(&monochrome);
+        }
         if let Some(checks) = self.update_checks_row() {
             group.add(&checks);
         }

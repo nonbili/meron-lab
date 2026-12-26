@@ -80,7 +80,12 @@ MERON_PROFILE=meron-gnome ./meron-gnome-linux-amd64.AppImage
 
 It has nearly everything Meron's desktop app has; see the
 [full comparison](docs/features.md). Not there yet: languages other than
-English and a tray icon.
+English.
+
+The tray icon shows where the desktop has a tray. GNOME needs an extension for
+that, such as
+[AppIndicator](https://extensions.gnome.org/extension/615/appindicator-support/),
+which Ubuntu comes with.
 
 ## Feedback
 
