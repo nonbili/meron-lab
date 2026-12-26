@@ -1701,6 +1701,10 @@ impl Window {
                 || board.filter.get() != filter
                 || board.attachments_only.get() != attachments
             {
+                // Nothing if it is another list by now.
+                if let Some(more) = &more {
+                    column.pager.end(more);
+                }
                 return;
             }
             if let Some(more) = &more

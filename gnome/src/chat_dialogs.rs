@@ -9,7 +9,7 @@ use gtk::glib;
 use serde_json::{Value, json};
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 const POLL: Duration = Duration::from_secs(1);
 /// How long typing has to pause before members are looked for.
@@ -180,6 +180,31 @@ fn step_note(service: &str, step: &Value) -> String {
     }
 }
 
+fn resend_text(left: u64) -> String {
+    match left {
+        0 => "Send Another Code".to_string(),
+        left => format!("Send Another Code in {left} s"),
+    }
+}
+
+/// What a service's names for the failures people meet here mean.
+fn failure_text(error: &str) -> String {
+    let known = [
+        (
+            "CODE_EXPIRED",
+            "That code has expired. Ask for another one.",
+        ),
+        (
+            "SEND_CODE_UNAVAILABLE",
+            "There is no other way left to send you a code. Try again later.",
+        ),
+        ("FLOOD", "Too many tries. Wait a while, then try again."),
+        ("NUMBER_BANNED", "The service has banned this phone number."),
+    ];
+    let known = known.iter().find(|(name, _)| error.contains(name));
+    known.map_or(error, |(_, says)| says).to_string()
+}
+
 /// Signing in to a service, step by step. Closing the dialog gives it up.
 struct SignIn {
     w: Rc<Window>,
@@ -188,6 +213,8 @@ struct SignIn {
     body: gtk::Box,
     attempt: RefCell<String>,
     step: RefCell<Value>,
+    /// When the service would send another code.
+    resend_at: Cell<Option<Instant>>,
     error: RefCell<String>,
     /// Whether the error is more than a wrong answer.
     broken: Cell<bool>,
@@ -242,7 +269,7 @@ impl SignIn {
             match next {
                 Ok(next) => this.advance(next).await,
                 Err(err) => {
-                    this.error.replace(err);
+                    this.error.replace(failure_text(&err));
                     this.draw();
                 }
             }
@@ -262,6 +289,8 @@ impl SignIn {
         // Drawn anew, it would lose what is being typed.
         if *self.step.borrow() != next || !self.error.borrow().is_empty() || self.busy.get() {
             self.step.replace(next.clone());
+            let wait = next["resend_after"].as_u64().map(Duration::from_secs);
+            self.resend_at.set(wait.map(|wait| Instant::now() + wait));
             self.busy.set(false);
             self.draw();
         }
@@ -305,7 +334,7 @@ impl SignIn {
                     Box::pin(this.advance(next)).await;
                 }
                 Err(err) => {
-                    this.error.replace(err);
+                    this.error.replace(failure_text(&err));
                     this.broken.set(true);
                     this.draw();
                 }
@@ -321,6 +350,7 @@ impl SignIn {
         self.body.set_sensitive(false);
         let attempt = self.attempt.borrow().clone();
         let params = json!({ "input": input, "attempt": attempt, "value": value });
+        let resent = input == "resend";
         let this = self.clone();
         glib::spawn_future_local(async move {
             let next = this.ask(params).await;
@@ -330,7 +360,9 @@ impl SignIn {
             match next {
                 Ok(next) => {
                     let asked = field_of(&this.step.borrow());
-                    if next["kind"] == this.step.borrow()["kind"] && field_of(&next) == asked {
+                    let same =
+                        next["kind"] == this.step.borrow()["kind"] && field_of(&next) == asked;
+                    if same && !resent {
                         let unknown = "This way of signing in isn’t supported yet.";
                         let wrong = asked.map_or(unknown, |(_, wrong)| wrong);
                         this.error.replace(wrong.to_string());
@@ -338,7 +370,7 @@ impl SignIn {
                     this.advance(next).await;
                 }
                 Err(err) => {
-                    this.error.replace(err);
+                    this.error.replace(failure_text(&err));
                     this.broken.set(true);
                     this.busy.set(false);
                     this.draw();
@@ -347,8 +379,31 @@ impl SignIn {
         });
     }
 
+    /// A button to have another code sent, once the service would.
+    fn offer_another_code(self: &Rc<Self>, at: Instant) {
+        let button = self.other(&resend_text(0), |this| this.answer("resend", ""));
+        let button = button.downgrade();
+        let count = move || {
+            let Some(button) = button.upgrade() else {
+                return glib::ControlFlow::Break;
+            };
+            let left = at.saturating_duration_since(Instant::now());
+            let left = left.as_millis().div_ceil(1000) as u64;
+            button.set_label(&resend_text(left));
+            button.set_sensitive(left == 0);
+            if left == 0 {
+                glib::ControlFlow::Break
+            } else {
+                glib::ControlFlow::Continue
+            }
+        };
+        if count() == glib::ControlFlow::Continue {
+            glib::timeout_add_local(Duration::from_millis(250), count);
+        }
+    }
+
     /// A button for another way on.
-    fn other(self: &Rc<Self>, name: &str, run: impl Fn(&Rc<SignIn>) + 'static) {
+    fn other(self: &Rc<Self>, name: &str, run: impl Fn(&Rc<SignIn>) + 'static) -> gtk::Button {
         let button = pill(name, false);
         button.add_css_class("flat");
         let weak = Rc::downgrade(self);
@@ -358,6 +413,7 @@ impl SignIn {
             }
         });
         self.body.append(&button);
+        button
     }
 
     fn draw(self: &Rc<Self>) {
@@ -423,6 +479,9 @@ impl SignIn {
         }
         if !error.is_empty() {
             self.body.append(&note(&error, &["error"]));
+        }
+        if let Some(at) = self.resend_at.get().filter(|_| kind == "code") {
+            self.offer_another_code(at);
         }
         if step["browser"] == true {
             self.other("Sign In with the Browser", |this| {
@@ -705,6 +764,7 @@ impl Window {
             body,
             attempt: RefCell::default(),
             step: RefCell::default(),
+            resend_at: Cell::new(None),
             error: RefCell::default(),
             broken: Cell::new(false),
             busy: Cell::new(false),
@@ -1246,6 +1306,27 @@ impl Window {
             act(title, Rc::new(move |w| w.verify_chat_account(&id)));
         }
 
+        let (w, of) = (Rc::downgrade(self), id.clone());
+        row.add_row(&self.wallpaper_choice(
+            "Chat Background",
+            &id,
+            &account["wallpaper"],
+            move |wallpaper| {
+                let (w, id) = (w.upgrade(), of.clone());
+                // What is left out stays: having none is a choice of its own.
+                let chosen = match wallpaper {
+                    Value::Null => json!({ "kind": "preset", "presetId": "plain" }),
+                    wallpaper => wallpaper,
+                };
+                async move {
+                    match w {
+                        Some(w) => w.change_chat_account(&id, "wallpaper", chosen).await,
+                        None => false,
+                    }
+                }
+            },
+        ));
+
         let switch = |title: &str, hint: &str, on: bool| {
             let switch = adw::SwitchRow::builder()
                 .title(title)
@@ -1356,7 +1437,7 @@ impl Window {
 fn drawn_from(accounts: &[Value]) -> Vec<Value> {
     let mut accounts = accounts.to_vec();
     for account in accounts.iter_mut().filter_map(Value::as_object_mut) {
-        for key in ["muted", "paused", "unread"] {
+        for key in ["muted", "paused", "unread", "wallpaper"] {
             account.remove(key);
         }
     }

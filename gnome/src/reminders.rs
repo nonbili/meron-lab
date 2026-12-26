@@ -75,7 +75,6 @@ fn place_for(lists: &Value, picked: &str, tasks: &Value) -> (Option<String>, Str
 }
 
 impl Window {
-    // feature: tasks.remind
     /// Ask when to be reminded of a conversation. The reminder is its task,
     /// due then: one it has already is moved there rather than copied.
     pub fn ask_to_remind(self: &Rc<Self>, title: &str, account: &str, thread: &str) {

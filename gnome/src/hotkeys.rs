@@ -477,6 +477,20 @@ impl Window {
         button.is_some()
     }
 
+    /// Look through the chat open among the chats.
+    fn find_in_chat(self: &Rc<Self>) -> bool {
+        let open = self.chats.view.place.visible_child();
+        let button = open
+            .filter(|_| self.on_chats())
+            .and_then(|open| named(&open, FIND))
+            .and_downcast::<gtk::Button>()
+            .filter(|button| button.is_visible());
+        if let Some(button) = &button {
+            button.emit_clicked();
+        }
+        button.is_some()
+    }
+
     /// The actions the keys run, and the keys themselves.
     pub fn wire_hotkeys(self: &Rc<Self>) {
         self.action("search", |w| {
@@ -490,7 +504,7 @@ impl Window {
         });
         self.action("find", |w| {
             // Without a conversation to look in, the mail is searched.
-            if !w.press(FIND) {
+            if !w.press(FIND) && !w.find_in_chat() {
                 w.run_action("search");
             }
         });

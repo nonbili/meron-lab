@@ -4,6 +4,7 @@
 
 use super::chat_list::ListView;
 use super::chat_pane::Pane;
+use super::recorder::Voice;
 use super::{Window, ask, notifies_by_freedesktop, str_of};
 use crate::attachments::Attached;
 use adw::prelude::*;
@@ -296,6 +297,9 @@ pub struct Chats {
     avatars: Rc<RefCell<HashMap<String, gtk::gdk::Texture>>>,
     /// Counts the times something changed in any chat.
     pub changes: Cell<u64>,
+    /// The recordings among the files to send, by path: a file alone doesn't
+    /// tell a voice message from music.
+    pub voices: RefCell<HashMap<String, Voice>>,
     /// Told as the accounts are read again, while Preferences shows them.
     pub settings: RefCell<Option<Rc<dyn Fn()>>>,
 }
@@ -326,6 +330,7 @@ impl Chats {
             drawn_strip: RefCell::default(),
             avatars: Rc::default(),
             changes: Cell::new(0),
+            voices: RefCell::default(),
             settings: RefCell::default(),
         }
     }

@@ -28,6 +28,7 @@ mod chat_dialogs;
 mod chat_list;
 mod chat_media;
 mod chat_pane;
+mod chat_search;
 mod chat_sources;
 mod chat_text;
 mod chats;
@@ -58,6 +59,7 @@ mod logs;
 mod mail_actions;
 mod mailto;
 mod mcp;
+mod mcp_uploads;
 mod meronpan;
 mod message_window;
 mod more;
@@ -72,6 +74,7 @@ mod readable;
 mod reader;
 mod recipients;
 mod reconnect;
+mod recorder;
 mod recovery;
 mod refresh;
 mod reminders;
@@ -1703,6 +1706,17 @@ impl Window {
         self.clone().load_threads(Load::Fetch);
     }
 
+    /// An older page came to nothing: what was listed before shows again.
+    fn stop_looking_further(&self) {
+        // A folder never fetched still waits on its first sync.
+        if self.awaiting_sync.borrow().is_some() {
+            return;
+        }
+        let empty = self.threads.borrow().is_empty();
+        self.thread_stack
+            .set_visible_child_name(if empty { "empty" } else { "list" });
+    }
+
     fn load_threads(self: Rc<Self>, load: Load) {
         let mailbox = self.mailbox.borrow().clone();
         let (shown, account) = self.show_title();
@@ -1716,7 +1730,12 @@ impl Window {
         }
         let more = match load {
             Load::More => match self.pager.begin() {
-                Some(more) => Some(more),
+                Some(more) => {
+                    if self.threads.borrow().is_empty() {
+                        self.thread_stack.set_visible_child_name("loading");
+                    }
+                    Some(more)
+                }
                 None => return,
             },
             _ => None,
@@ -1800,6 +1819,10 @@ impl Window {
                 || self.list_attachments.get() != with_files
                 || self.show_title().0 != shown
             {
+                // Nothing if it is another list by now.
+                if let Some(more) = &more {
+                    self.pager.end(more);
+                }
                 return;
             }
             let paused = account.as_ref().is_some_and(|id| {
@@ -1811,6 +1834,9 @@ impl Window {
             if let Some(more) = &more
                 && !self.pager.follows(more)
             {
+                if self.pager.is_of(more) {
+                    self.stop_looking_further();
+                }
                 return;
             }
             // Shown with no fetch after it (as a search is cleared), a folder
@@ -1836,6 +1862,7 @@ impl Window {
             if seq < self.load_shown.get() && !live_search {
                 if let Some(more) = &more {
                     self.pager.end(more);
+                    self.stop_looking_further();
                 }
                 if load == Load::Fetch {
                     self.load_threads(Load::Quiet);
@@ -1847,9 +1874,7 @@ impl Window {
                 Ok(result) => result,
                 Err(err) if more.is_some() => {
                     // What was read stays.
-                    let empty = self.threads.borrow().is_empty();
-                    let shown = if empty { "empty" } else { "list" };
-                    self.thread_stack.set_visible_child_name(shown);
+                    self.stop_looking_further();
                     self.say(&format!("Couldn't load older messages: {err}"));
                     if let Some(more) = &more {
                         self.pager.failed(more);
@@ -2003,7 +2028,6 @@ impl Window {
                 let w = Rc::downgrade(&self);
                 further.connect_clicked(move |_| {
                     if let Some(w) = w.upgrade() {
-                        w.thread_stack.set_visible_child_name("loading");
                         w.load_threads(Load::More);
                     }
                 });
@@ -2688,6 +2712,7 @@ impl Window {
     /// Everything is saved, or given up: go.
     fn leave(self: &Rc<Self>) {
         self.leaving.set(true);
+        self.drop_uploads();
         if self.updates.ends_sign_in() {
             // The server may take a moment.
             self.window.set_visible(false);

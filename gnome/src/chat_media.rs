@@ -37,7 +37,7 @@ fn name_of(media: &Value, message: i64, file: &str) -> String {
     format!("{kind}-{message}{}", end.unwrap_or_default())
 }
 
-fn duration(ms: u64) -> String {
+pub fn duration(ms: u64) -> String {
     let seconds = (ms + 500) / 1000;
     format!("{}:{:02}", seconds / 60, seconds % 60)
 }
@@ -58,6 +58,24 @@ fn shown_size(media: &Value) -> (i32, i32) {
             (shown(width), shown(height))
         }
         _ => (200, 150),
+    }
+}
+
+/// Stop what plays in `widget`.
+pub fn pause_all(widget: &gtk::Widget) {
+    let playing = if let Some(controls) = widget.downcast_ref::<gtk::MediaControls>() {
+        controls.media_stream()
+    } else {
+        let video = widget.downcast_ref::<gtk::Video>();
+        video.and_then(|video| video.media_stream())
+    };
+    if let Some(playing) = playing {
+        return playing.pause();
+    }
+    let mut child = widget.first_child();
+    while let Some(widget) = child {
+        pause_all(&widget);
+        child = widget.next_sibling();
     }
 }
 

@@ -48,6 +48,7 @@ than the core, so other frontends can't use it as it is
 | Mark everything as read | ✓ | ✓ | ✓ |
 | Star messages | ✓ | ✓ | ✓ |
 | List of starred messages | ✓ | ✓ | ✓ |
+| Mute a conversation | ✓ | ✓ | ✓ |
 | Archive | ✓ | ✓ | ✓ |
 | Delete | ✓ | ✓ | ✓ |
 | Move and copy to folders | ✓ | ✓ | ✓ |
@@ -228,7 +229,6 @@ belongs to a feature there, or under `infrastructure`.
 | `gateway.streamOpened` | ✓ | ✓ | ✓ |
 | `mail.readAttachment` | – | – | ✓ |
 | `mail.search` | ✓ | – | ✓ |
-| `mail.setMuted` | ✓ | – | ✓ |
 | `mcp.prepareDelete` | – | ✓ | – |
 | `messages.exportUids` | – | ✓ | – |
 | `messages.saveRaw` | – | ✓ | – |
@@ -254,4 +254,4 @@ belongs to a feature there, or under `infrastructure`.
 
 | | Desktop & Web | GNOME | Mobile |
 |---|:---:|:---:|:---:|
-| Features supported | 141 of 144 | 141 of 144 | 114 of 144 |
+| Features supported | 142 of 145 | 142 of 145 | 115 of 145 |

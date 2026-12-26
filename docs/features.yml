@@ -559,9 +559,11 @@ infrastructure:
   - mail.synced
   - mcp.clientRegenerate
   - mcp.clientRevoke
+  - mcp.compose
   - mcp.delete
   - mcp.organize
   - mcp.setPort
+  - mcp.signatures
   - notification.consumePendingClicks
   - oauth.authorizeUrl
   - oauth.configure

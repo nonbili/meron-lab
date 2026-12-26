@@ -195,6 +195,11 @@ impl Pager {
         self.end(reading);
     }
 
+    /// Whether the page is of the list as it is now, and not of one before.
+    pub fn is_of(&self, reading: &Reading) -> bool {
+        self.round.get() == reading.round
+    }
+
     pub fn failed(self: &Rc<Self>, reading: &Reading) {
         if self.round.get() == reading.round {
             self.waits.set(true);

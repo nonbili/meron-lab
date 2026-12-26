@@ -8,6 +8,7 @@
 //! works with both. What this app has no tools for (managing accounts,
 //! settings and rules) is kept in the file as it is.
 
+use super::mcp_uploads::{self, Uploads};
 use super::{Target, Window, str_of};
 use base64::Engine;
 use gtk::prelude::*;
@@ -97,6 +98,8 @@ pub struct Assistants {
     pub operations: RefCell<Vec<Operation>>,
     /// Told as any of this changes, while Preferences shows it.
     pub changed: RefCell<Option<Rc<dyn Fn()>>>,
+    /// Files on their way into drafts.
+    uploads: Uploads,
     /// The question in front of the user, by its operation.
     pub asking: RefCell<Option<(String, adw::AlertDialog)>>,
 }
@@ -292,8 +295,15 @@ fn allows(client: &Value, account: &str) -> bool {
             .is_some_and(|accounts| accounts.iter().any(|one| one == account))
 }
 
+/// Reading what messages can be written with: for clients that may write any.
+const READ_SIGNATURES: &str = "read_signatures";
+
 fn permitted(client: &Value, permission: &str) -> bool {
-    permission == "read" || client[permission] == true
+    match permission {
+        "read" => true,
+        READ_SIGNATURES => client["drafts"] == true || client["send"] == true,
+        _ => client[permission] == true,
+    }
 }
 
 /// The account a conversation is in, from its id: "account#folder#key", or
@@ -449,6 +459,35 @@ const CC: (&str, &str, &str) = ("cc", "string", "");
 const BCC: (&str, &str, &str) = ("bcc", "string", "");
 const SUBJECT: (&str, &str, &str) = ("subject", "string", "");
 const BODY: (&str, &str, &str) = ("body!", "string", "Plain text body");
+const EITHER_BODY: (&str, &str, &str) = (
+    "body",
+    "string",
+    "Plain text body. Give either body or html.",
+);
+const HTML: (&str, &str, &str) = (
+    "html",
+    "string",
+    "Formatted body, instead of body: paragraphs, headings, lists, links, quotes, bold, italic, \
+     underline, strikethrough and code. Images, tables and styles aren't supported. The plain \
+     text version is made from it.",
+);
+const FROM: (&str, &str, &str) = (
+    "from",
+    "string",
+    "Address to send from: the account's own or one of its aliases, from send_as in \
+     list_accounts. Omit for the account's own.",
+);
+const SIGNATURE: (&str, &str, &str) = (
+    "signature",
+    "string",
+    "Signature to end the message with: default for the one the account starts new messages \
+     with, or an id from list_signatures. Omit for none. Don't also write it in the body.",
+);
+const ATTACHMENTS: (&str, &str, &str) = (
+    "attachments",
+    "strings",
+    "Files to attach: the upload_id of each, from create_upload, once its file was sent",
+);
 const IN_REPLY_TO: (&str, &str, &str) = (
     "in_reply_to",
     "string",
@@ -465,7 +504,8 @@ const TOOLS: &[Tool] = &[
         "list_accounts",
         "read",
         false,
-        "List accounts this client is allowed to read. Does not expose credentials or server \
+        "List accounts this client is allowed to read. For clients that may write mail, send_as \
+         lists the addresses each account can send from. Does not expose credentials or server \
          settings.",
         &[],
     ),
@@ -588,13 +628,54 @@ const TOOLS: &[Tool] = &[
         &[("operation_id!", "string", "")],
     ),
     (
+        "list_signatures",
+        READ_SIGNATURES,
+        false,
+        "List the signatures messages from one approved account can end with: each has an id to \
+         pass as signature to create_draft, update_draft or send_message, its name, how it \
+         starts, and whether new messages start with it (default). The id app is the app-wide \
+         signature.",
+        &[ACCOUNT],
+    ),
+    (
+        "create_upload",
+        "drafts",
+        false,
+        "Get a one-time URL to send a file to, so it can be attached to a draft. Send the file's \
+         bytes as the body of a PUT request, for example with curl --fail-with-body -T \
+         report.pdf <upload_url>; no Authorization header is needed. Then pass the upload_id in \
+         attachments of create_draft or update_draft. Up to 50 MB a file and 64 MB a draft. An \
+         upload is used up by the draft it is saved in, and expires after an hour.",
+        &[
+            ACCOUNT,
+            (
+                "filename!",
+                "string",
+                "Name the attachment has in the message, with its extension, such as report.pdf",
+            ),
+        ],
+    ),
+    (
         "create_draft",
         "drafts",
         false,
-        "Create a NEW plain text draft for review in Meron. Never sends or overwrites existing \
-         drafts. Retrying creates another draft. Attachments and arbitrary sender overrides are \
-         not supported.",
-        &[ACCOUNT, TO, CC, BCC, SUBJECT, BODY, IN_REPLY_TO, REFERENCES],
+        "Create a NEW draft, plain text or formatted, for review in Meron. Never sends or \
+         overwrites existing drafts. Retrying creates another draft. To attach files, send each \
+         to a create_upload URL first.",
+        &[
+            ACCOUNT,
+            FROM,
+            TO,
+            CC,
+            BCC,
+            SUBJECT,
+            EITHER_BODY,
+            HTML,
+            SIGNATURE,
+            ATTACHMENTS,
+            IN_REPLY_TO,
+            REFERENCES,
+        ],
     ),
     (
         "update_draft",
@@ -602,8 +683,10 @@ const TOOLS: &[Tool] = &[
         false,
         "Replace an existing draft in an approved account: one create_draft returned, or one the \
          user started in Meron, whose message_id read_thread reports for a message in Drafts. The \
-         whole draft is overwritten, so send every field again, not only the changed ones — \
-         anything omitted is cleared. Never sends.",
+         text and headers are overwritten, so send every field again, not only the changed ones — \
+         anything omitted is cleared, the signature too, and without from it goes from the \
+         account's own address. The files attached to it are kept, and those in attachments \
+         added; images in the old text go with it. Never sends.",
         &[
             ACCOUNT,
             (
@@ -611,13 +694,40 @@ const TOOLS: &[Tool] = &[
                 "string",
                 "The draft_id create_draft returned for this draft",
             ),
+            FROM,
             TO,
             CC,
             BCC,
             SUBJECT,
-            BODY,
+            EITHER_BODY,
+            HTML,
+            SIGNATURE,
+            ATTACHMENTS,
+            (
+                "keep_attachments",
+                "boolean",
+                "Set to false to drop the files the draft has. Omit to keep them.",
+            ),
             IN_REPLY_TO,
             REFERENCES,
+        ],
+    ),
+    (
+        "create_folder",
+        "organize",
+        true,
+        "Create a folder in a mail account, to move messages into with organize_messages. On \
+         Gmail this creates a label. Returns the new folder, whose id is the target_folder_id \
+         for a move. Fails if the folder exists. Check list_folders first; renaming and deleting \
+         folders is done in Meron.",
+        &[
+            ACCOUNT,
+            (
+                "name!",
+                "string",
+                "Name of the folder. For one inside another, its parent's id, the server's \
+                 separator and its own name, as the ids in list_folders have it.",
+            ),
         ],
     ),
     (
@@ -671,14 +781,16 @@ const TOOLS: &[Tool] = &[
         false,
         "Send a plain text email, reply or forward. Usually returns pending_approval for review \
          inside Meron; poll operation_status until completed. Sending is separate from draft \
-         permission. Reuse request_id unchanged for retries. No attachments or sender override.",
+         permission. Reuse request_id unchanged for retries. No attachments.",
         &[
             ACCOUNT,
+            FROM,
             TO,
             CC,
             BCC,
             SUBJECT,
             BODY,
+            SIGNATURE,
             IN_REPLY_TO,
             REFERENCES,
             REQUEST,
@@ -741,7 +853,7 @@ fn listed(client: &Value) -> Value {
                 "name": name,
                 "description": description,
                 "annotations": {
-                    "readOnlyHint": *permission == "read",
+                    "readOnlyHint": matches!(*permission, "read" | READ_SIGNATURES),
                     "destructiveHint": destructive,
                 },
                 "inputSchema": {
@@ -808,6 +920,57 @@ fn searched(account: &str, remote: bool) -> Value {
     } else {
         "local_cache"
     })
+}
+
+/// The upload a file is sent to, or why it isn't taken. Its URL is all the
+/// sender has to know.
+fn admit_file(
+    assistants: &Assistants,
+    path: &str,
+    query: bool,
+    method: &str,
+    headers: &soup::MessageHeaders,
+) -> Result<String, mcp_uploads::Refusal> {
+    let host = headers.list("Host").unwrap_or_default();
+    if host != assistants.host().as_str() || headers.list("Origin").is_some() {
+        return Err((403, "Not from here".into()));
+    }
+    let id = path.strip_prefix(mcp_uploads::PREFIX).unwrap_or_default();
+    // Its client may have lost access since.
+    let known = assistants.enabled()
+        && !query
+        && assistants.uploads.client_of(id).is_some_and(|hash| {
+            let mut clients = assistants.clients().into_iter();
+            clients.any(|client| client["token_hash"] == hash.as_str() && client["drafts"] == true)
+        });
+    if !known {
+        return Err((404, "Unknown or expired upload URL".into()));
+    }
+    if !matches!(method, "PUT" | "POST") {
+        return Err((405, "Send the file with PUT".into()));
+    }
+    let kind = headers.one("Content-Type").unwrap_or_default();
+    if kind.to_lowercase().starts_with("multipart/") {
+        let said = "Send the file's bytes as the request body, not as a form: curl -T <file> \
+                    <upload_url>";
+        return Err((415, said.into()));
+    }
+    if headers.encoding() != soup::Encoding::ContentLength {
+        return Err((411, "Send the file with its Content-Length".into()));
+    }
+    Ok(id.to_string())
+}
+
+/// Answer a request that sends a file.
+fn tell_sender(msg: &soup::ServerMessage, status: u32, kind: &str, text: &str) {
+    if let Some(headers) = msg.response_headers() {
+        headers.replace("Cache-Control", "no-store");
+        if status == 405 {
+            headers.replace("Allow", "PUT, POST");
+        }
+    }
+    msg.set_response(Some(kind), soup::MemoryUse::Copy, text.as_bytes());
+    msg.set_status(status, None);
 }
 
 /// Who a request comes from, or the status it is refused with.
@@ -893,6 +1056,82 @@ impl Window {
         }
     }
 
+    /// Let go of the files clients sent that no draft has.
+    pub fn drop_uploads(&self) {
+        self.assistants.uploads.clear();
+    }
+
+    /// A file is about to come: hold room for it, or refuse it before it does.
+    fn await_file(
+        self: &Rc<Self>,
+        msg: &soup::ServerMessage,
+        path: &str,
+        query: bool,
+        headers: &soup::MessageHeaders,
+    ) {
+        let method = msg.method().unwrap_or_default();
+        let held = admit_file(&self.assistants, path, query, &method, headers).and_then(|id| {
+            let held = self.assistants.uploads.begin(&id, headers.content_length());
+            held.map(|()| id)
+        });
+        let id = match held {
+            Ok(id) => id,
+            Err((status, why)) => {
+                if let Some(body) = msg.request_body() {
+                    body.set_accumulate(false);
+                }
+                return tell_sender(msg, status, "text/plain", &format!("{why}\n"));
+            }
+        };
+        // Broken off, or done with: after a file came this does nothing.
+        let w = Rc::downgrade(self);
+        let end = Rc::new(move || {
+            if let Some(w) = w.upgrade() {
+                w.assistants.uploads.give_up(&id);
+            }
+        });
+        let ended = end.clone();
+        msg.connect_disconnected(move |_| ended());
+        msg.connect_finished(move |_| end());
+    }
+
+    /// The whole of a file came.
+    fn take_file(self: &Rc<Self>, server: &soup::Server, msg: &soup::ServerMessage, id: &str) {
+        let body = msg.request_body().and_then(|body| body.flatten());
+        let gone = Rc::new(Cell::new(false));
+        let left = gone.clone();
+        msg.connect_disconnected(move |_| left.set(true));
+        server.pause_message(msg);
+        let (w, server, msg, id) = (self.clone(), server.clone(), msg.clone(), id.to_string());
+        glib::spawn_future_local(async move {
+            let size = body.as_ref().map_or(0, |body| body.len());
+            let kept =
+                gio::spawn_blocking(move || mcp_uploads::keep(body.as_deref().unwrap_or_default()));
+            let kept = kept.await;
+            // Given up already: another try may be on its way by now.
+            if gone.get() {
+                if let Ok(Ok(path)) = kept {
+                    let _ = std::fs::remove_file(path);
+                }
+                return;
+            }
+            let came = match kept {
+                Ok(Ok(path)) => w.assistants.uploads.came(&id, path),
+                _ => Err((500, "The file could not be kept; send it again".into())),
+            };
+            match came {
+                Ok(()) => {
+                    let said = json!({ "ok": true, "upload_id": id, "size": size });
+                    tell_sender(&msg, 200, "application/json", &format!("{said}\n"));
+                }
+                Err((status, why)) => {
+                    tell_sender(&msg, status, "text/plain", &format!("{why}\n"));
+                }
+            }
+            server.unpause_message(&msg);
+        });
+    }
+
     fn listen(self: &Rc<Self>) -> Result<(), String> {
         if self.assistants.running() {
             return Ok(());
@@ -904,6 +1143,9 @@ impl Window {
             let (Some(w), Some(headers)) = (w.upgrade(), msg.request_headers()) else {
                 return refuse(msg, 500);
             };
+            if path.starts_with(mcp_uploads::PREFIX) {
+                return w.await_file(msg, path, !query.is_empty(), &headers);
+            }
             if let Err(status) = admit(&w.assistants, path, !query.is_empty(), &headers) {
                 refuse(msg, status);
             } else if msg.method().as_deref() != Some("POST") {
@@ -919,6 +1161,9 @@ impl Window {
             let (Some(w), Some(headers)) = (w.upgrade(), msg.request_headers()) else {
                 return refuse(msg, 500);
             };
+            if let Some(id) = path.strip_prefix(mcp_uploads::PREFIX) {
+                return w.take_file(server, msg, id);
+            }
             let client = match admit(&w.assistants, path, !query.is_empty(), &headers) {
                 Ok(client) => client,
                 Err(status) => return refuse(msg, status),
@@ -1247,7 +1492,7 @@ impl Window {
                     .map(|account| {
                         let mail = is_mail(&str_of(account, "id"));
                         let can = |key: &str| mail && client[key] == true;
-                        json!({
+                        let mut listed = json!({
                             "id": account["id"],
                             "name": account["display_name"],
                             "email": account["email"],
@@ -1256,7 +1501,11 @@ impl Window {
                             "can_organize": can("organize"),
                             "can_send": can("send"),
                             "can_delete_permanently": can("delete"),
-                        })
+                        });
+                        if can("drafts") || can("send") {
+                            listed["send_as"] = json!(mcp_uploads::send_as(account));
+                        }
+                        listed
                     })
                     .collect();
                 Ok(json!({ "accounts": accounts }))
@@ -1295,7 +1544,42 @@ impl Window {
                 });
                 Ok(found.ok_or("Operation not found")?.answer())
             }
+            "list_signatures" => {
+                if !is_mail(&account) {
+                    return Err("A mail account is required".into());
+                }
+                let params = json!({ "account": account });
+                self.core.call("mcp.signatures", params).await
+            }
+            "create_upload" => {
+                if !is_mail(&account) {
+                    return Err("A mail account is required".into());
+                }
+                let uploads = &self.assistants.uploads;
+                let id = uploads.create(&str_of(client, "token_hash"), &arg(args, "filename")?)?;
+                let url = format!(
+                    "http://{}{}{id}",
+                    self.assistants.host(),
+                    mcp_uploads::PREFIX
+                );
+                Ok(json!({
+                    "upload_id": id, "upload_url": url, "method": "PUT",
+                    "max_bytes": mcp_uploads::LARGEST,
+                }))
+            }
             "create_draft" | "update_draft" => {
+                if args["html"].is_null() == args["body"].is_null() {
+                    return Err(
+                        "Give either body or html; the plain text version is made from \
+                                html"
+                            .into(),
+                    );
+                }
+                let keep = match &args["keep_attachments"] {
+                    Value::Null => name == "update_draft",
+                    Value::Bool(keep) => *keep,
+                    _ => return Err("keep_attachments must be true or false".into()),
+                };
                 let mut mail = mail_args(args)?;
                 let id = if name == "create_draft" {
                     new_message_id()
@@ -1306,9 +1590,41 @@ impl Window {
                     return Err("draft_id must be a Message-ID such as <id@example.com>".into());
                 }
                 mail["draft_id"] = json!(id);
-                self.core.call("mail.saveDraft", mail).await?;
+                self.write_as_asked(&mut mail, args, true).await?;
+                if keep {
+                    mail["keep_attachments"] = json!(true);
+                }
+                let (uploads, sent) = (&self.assistants.uploads, mcp_uploads::named(args)?);
+                let mut files = uploads.take(&str_of(client, "token_hash"), &sent)?;
+                // The signature's images go after them.
+                files.extend(
+                    mail["attachments"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .cloned(),
+                );
+                if !files.is_empty() {
+                    mail["attachments"] = json!(files);
+                }
+                let saved = self.core.call("mail.saveDraft", mail).await;
+                uploads.release(&sent, saved.is_ok());
+                saved?;
                 self.clone().mail_changed();
                 Ok(json!({ "ok": true, "draft_id": id, "account_id": account }))
+            }
+            "create_folder" => {
+                if !is_mail(&account) {
+                    return Err("A mail account is required".into());
+                }
+                let name = arg(args, "name")?.trim().to_string();
+                if name.is_empty() || name.len() > 1024 || name.contains(char::is_control) {
+                    return Err("A valid folder name is required".into());
+                }
+                let params = json!({ "account_id": account, "name": name });
+                let made = self.core.call("mail.folderCreate", params).await;
+                self.clone().mail_changed();
+                made
             }
             "organize_messages" => {
                 let (account, folder, uids) = selection(args)?;
@@ -1360,11 +1676,20 @@ impl Window {
                 done
             }
             "send_message" => {
+                if !arg(args, "html")?.is_empty() {
+                    return Err(
+                        "send_message sends plain text; put formatted text in a draft".into(),
+                    );
+                }
                 let mut mail = mail_args(args)?;
                 if str_of(&mail, "to").trim().is_empty() {
                     return Err("At least one To recipient is required".into());
                 }
                 self.request(client, "send_message", "send", args, async {
+                    // What is approved is what is sent, the signature too.
+                    // Only text is shown for approval, so only text goes: not
+                    // the looks and pictures of a signature.
+                    self.write_as_asked(&mut mail, args, false).await?;
                     let parent = str_of(&mail, "in_reply_to");
                     // The core encrypts an answer to encrypted mail whatever
                     // was asked; shown so the user knows.
@@ -1406,6 +1731,49 @@ impl Window {
             }
             _ => Err("Unknown tool".into()),
         }
+    }
+
+    /// Put into `mail` what `args` say it is written as: the address it is
+    /// from, its text and its signature, `formatted` or in words alone.
+    async fn write_as_asked(
+        &self,
+        mail: &mut Value,
+        args: &Value,
+        formatted: bool,
+    ) -> Result<(), String> {
+        let account = str_of(mail, "account_id");
+        let from = arg(args, "from")?;
+        if !from.trim().is_empty() {
+            let accounts = self.all_accounts().await?;
+            let own = accounts.iter().find(|one| str_of(one, "id") == account);
+            let from = own
+                .and_then(|own| mcp_uploads::sender(own, &from))
+                .ok_or("from must be one of the account's send_as addresses from list_accounts")?;
+            mail["from"] = json!(from);
+        }
+        let (html, signature) = (arg(args, "html")?, arg(args, "signature")?);
+        if html.is_empty() && signature.is_empty() {
+            return Ok(());
+        }
+        let params = json!({
+            "account": account, "body": mail["body"], "html": html, "signature": signature,
+        });
+        let written = self.core.call("mcp.compose", params).await?;
+        mail["body"] = written["text"].clone();
+        if !formatted {
+            return Ok(());
+        }
+        for key in ["html", "attachments"] {
+            let empty = match &written[key] {
+                Value::String(text) => text.is_empty(),
+                Value::Array(files) => files.is_empty(),
+                _ => true,
+            };
+            if !empty {
+                mail[key] = written[key].clone();
+            }
+        }
+        Ok(())
     }
 
     async fn all_accounts(&self) -> Result<Vec<Value>, String> {
@@ -1742,6 +2110,31 @@ mod tests {
     }
 
     #[test]
+    fn a_file_is_taken_at_its_url_alone() {
+        let assistants = assistants();
+        assistants.config.borrow_mut()["clients"][0]["drafts"] = json!(true);
+        let hash = sha256(b"secret");
+        let id = assistants.uploads.create(&hash, "a.txt").unwrap();
+        let url = format!("{}{id}", mcp_uploads::PREFIX);
+        let host = ("Host", "127.0.0.1:43827");
+        let try_with = |path: &str, method: &str, list: &[(&str, &str)]| {
+            let headers = headers(list);
+            headers.set_content_length(3);
+            admit_file(&assistants, path, false, method, &headers).map_err(|(status, _)| status)
+        };
+        assert_eq!(try_with(&url, "PUT", &[host]), Ok(id.clone()));
+        assert_eq!(try_with(&url, "GET", &[host]), Err(405));
+        assert_eq!(
+            try_with(&url, "PUT", &[host, ("Origin", "http://x")]),
+            Err(403)
+        );
+        assert_eq!(try_with("/mcp/uploads/other", "PUT", &[host]), Err(404));
+        // Its client may no longer write drafts.
+        assistants.config.borrow_mut()["clients"][0]["drafts"] = json!(false);
+        assert_eq!(try_with(&url, "PUT", &[host]), Err(404));
+    }
+
+    #[test]
     fn a_client_without_a_credential_never_matches() {
         let assistants = Assistants::default();
         assistants
@@ -1764,6 +2157,10 @@ mod tests {
         assert!(!names(&json!({})).contains(&"send_message".to_string()));
         assert!(names(&client()).contains(&"send_message".to_string()));
         assert!(!names(&client()).contains(&"empty_trash".to_string()));
+        // Signatures are for those that write.
+        assert!(names(&client()).contains(&"list_signatures".to_string()));
+        assert!(!names(&json!({ "organize": true })).contains(&"list_signatures".to_string()));
+        assert!(names(&json!({ "organize": true })).contains(&"create_folder".to_string()));
         let listed = listed(&client());
         let search = &listed[3]["inputSchema"];
         assert_eq!(search["required"], json!([]));

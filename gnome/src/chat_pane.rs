@@ -4,6 +4,7 @@
 
 use super::chat_compose::Composer;
 use super::chat_media::MediaView;
+use super::chat_search::ChatSearch;
 use super::chats::{self, ChatKey, Unsent};
 use super::{Target, Window, ask, label, str_of};
 use adw::prelude::*;
@@ -84,6 +85,11 @@ pub struct Pane {
     state: gtk::Label,
     /// The picture and name the avatar was drawn from.
     drawn_avatar: RefCell<Option<(String, String)>>,
+    find: gtk::Button,
+    search: Rc<ChatSearch>,
+    /// Behind the messages, and what it was made from.
+    behind: adw::Bin,
+    drawn_behind: RefCell<Value>,
     menu: gtk::Box,
     /// The choices in the menu: unchanged, it stays, and so does its popover.
     drawn_menu: RefCell<Vec<String>>,
@@ -171,6 +177,17 @@ impl Pane {
         head.add_css_class("chat-head");
         head.append(&avatar);
         head.append(&names);
+        let find = gtk::Button::builder()
+            .icon_name("system-search-symbolic")
+            .tooltip_text("Search in This Chat")
+            .css_classes(["flat", "circular"])
+            .valign(gtk::Align::Center)
+            .visible(false)
+            .sensitive(false)
+            .build();
+        // Its key finds it by this.
+        find.set_widget_name(crate::hotkeys::FIND);
+        head.append(&find);
         head.append(&menu);
         let error = label("", &["error", "caption", "chat-notice"]);
         error.set_wrap(true);
@@ -191,12 +208,12 @@ impl Pane {
             .child(&column)
             .build();
         let foot = gtk::Box::new(gtk::Orientation::Vertical, 0);
-        root.append(&head);
-        root.append(&error);
-        root.append(&scroll);
-        root.append(&foot);
+        let behind = adw::Bin::new();
+        let messages = gtk::Overlay::builder().child(&behind).vexpand(true).build();
+        messages.add_overlay(&scroll);
+        messages.set_measure_overlay(&scroll, true);
 
-        let pane = Rc::new(Pane {
+        let pane = Rc::new_cyclic(|this: &Weak<Pane>| Pane {
             w: Rc::downgrade(w),
             chat: RefCell::new(w.chats.chat(&key).unwrap_or_default()),
             key,
@@ -221,9 +238,13 @@ impl Pane {
             title,
             state,
             drawn_avatar: RefCell::default(),
+            find: find.clone(),
+            search: ChatSearch::new(this.clone()),
+            behind,
+            drawn_behind: RefCell::default(),
             menu,
             drawn_menu: RefCell::default(),
-            error,
+            error: error.clone(),
             scroll: scroll.clone(),
             column,
             spinner,
@@ -232,9 +253,20 @@ impl Pane {
             height: Cell::new((0.0, 0.0)),
             settling: Cell::new(false),
             unseen: RefCell::default(),
-            foot,
+            foot: foot.clone(),
             drawn_foot: RefCell::default(),
             composer: RefCell::default(),
+        });
+        root.append(&head);
+        root.append(pane.search.widget());
+        root.append(&error);
+        root.append(&messages);
+        root.append(&foot);
+        let search = Rc::downgrade(&pane.search);
+        find.connect_clicked(move |_| {
+            if let Some(search) = search.upgrade() {
+                search.open();
+            }
         });
         w.chats.follow(&pane);
         pane.show_chat();
@@ -422,6 +454,7 @@ impl Pane {
         self.show_chat();
         self.draw();
         self.mark_read();
+        self.search.changed();
         Ok(())
     }
 
@@ -851,8 +884,32 @@ impl Pane {
         }
         self.title.set_label(&title);
         self.show_state();
+        self.show_background(&w);
+        let searchable =
+            self.thread.is_empty() && chat["invited"] != true && chat["request"] != true;
+        self.find.set_visible(searchable);
+        // Its key presses it unseen.
+        self.find.set_sensitive(searchable);
+        if !searchable {
+            self.search.close();
+        }
         self.show_menu(&w, &chat, &title);
         self.show_foot(&w, &chat);
+    }
+
+    /// The account's background, still behind the scrolling messages.
+    pub fn show_background(&self, w: &Rc<Window>) {
+        let account = w.chats.account(&self.key.0).unwrap_or_default();
+        let chosen = &account["wallpaper"];
+        if *self.drawn_behind.borrow() == *chosen {
+            return;
+        }
+        let picture = w.background(chosen);
+        // One on a server may still be on its way: looked for again then.
+        if picture.is_some() || chosen["kind"] != "custom" {
+            self.drawn_behind.replace(chosen.clone());
+        }
+        self.behind.set_child(picture.as_ref());
     }
 
     fn show_menu(self: &Rc<Self>, w: &Rc<Window>, chat: &Value, title: &str) {
@@ -1229,10 +1286,10 @@ impl Window {
         self: &Rc<Self>,
         account: &str,
         change: &str,
-        on: bool,
+        to: impl Into<Value>,
     ) -> bool {
         let mut params = json!({ "account_id": account });
-        params[change] = json!(on);
+        params[change] = to.into();
         let done = self.chat_command("chat.setAccount", params).await;
         self.load_chats();
         done

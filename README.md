@@ -37,6 +37,11 @@ Ubuntu 24.04 is too old.
 | Fedora | `libadwaita` `webkitgtk6.0` |
 | Arch | `libadwaita` `webkitgtk-6.0` |
 
+Recording voice messages in chats also needs GStreamer's tools and its base
+and good plugins: `gstreamer1.0-tools` `gstreamer1.0-plugins-good` on Debian
+and Ubuntu, `gstreamer1-plugins-good` on Fedora, `gst-plugins-good` on Arch.
+Without them there is no button to record.
+
 **AppImage**: make it executable and run it.
 
 ```sh

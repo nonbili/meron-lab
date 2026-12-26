@@ -497,6 +497,9 @@ impl Window {
                 if self.on_board() {
                     self.show_board_look();
                 }
+                for pane in self.chats.open_panes() {
+                    pane.show_background(self);
+                }
             }
             "reminder.due" => self.remind(detail),
             // What came while the stream was down is only known by looking.

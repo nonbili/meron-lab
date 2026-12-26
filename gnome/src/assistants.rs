@@ -675,7 +675,7 @@ fn asked_for(sending: bool, preview: &Value) -> gtk::ScrolledWindow {
         .spacing(8)
         .build();
     if sending {
-        for (key, title) in [("to", "To"), ("cc", "Cc"), ("bcc", "Bcc")] {
+        for (key, title) in [("from", "From"), ("to", "To"), ("cc", "Cc"), ("bcc", "Bcc")] {
             let who = str_of(preview, key);
             if !who.trim().is_empty() {
                 lines.append(&wrapped(&format!("{title}: {who}"), &[]));

@@ -626,6 +626,13 @@ button.event-chip.more-chip {
   padding: 8px 14px;
   border-bottom: 1px solid var(--border-color);
 }
+.chat-search {
+  padding: 4px 10px;
+  border-bottom: 1px solid var(--border-color);
+}
+.chat-recording {
+  padding: 4px 6px 4px 12px;
+}
 .chat-messages {
   padding: 8px 18px 14px;
 }

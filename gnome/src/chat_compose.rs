@@ -2,14 +2,17 @@
 //! for looks, as in `**bold**`, names suggested after an `@`, and files.
 
 use super::chat_bubble::sender_of;
+use super::chat_media::{duration, pause_all};
 use super::chat_pane::{Pane, id_of};
 use super::chats::{self, Unsent, masked_text, message_text};
+use super::recorder::{self, Recording, Voice};
 use super::{Window, ask, label, str_of};
 use crate::attachments::{Attached, Attachments};
 use adw::prelude::*;
 use gtk::{gdk, gio, glib};
 use serde_json::{Value, json};
 use std::cell::{Cell, RefCell};
+use std::collections::HashMap;
 use std::rc::{Rc, Weak};
 use std::time::{Duration, Instant};
 
@@ -173,7 +176,14 @@ fn mention_params(all: &[(String, String)]) -> Value {
 }
 
 /// A file as `chat.send` takes it, a picture with its size.
-fn file_param(file: &Attached) -> Value {
+fn file_param(file: &Attached, voices: &HashMap<String, Voice>) -> Value {
+    if let Some(voice) = voices.get(&file.path) {
+        return json!({
+            "path": file.path, "name": file.name, "mime": voice.mime,
+            "voice": true, "duration_ms": voice.duration_ms,
+        });
+    }
+
     let size = file.mime.starts_with("image/").then(|| {
         let info = gtk::gdk_pixbuf::Pixbuf::file_info(&file.path);
         info.map(|(_, width, height)| (width, height))
@@ -204,6 +214,13 @@ pub struct Composer {
     hint: gtk::Label,
     attach: gtk::Button,
     looks: gtk::Box,
+    record: gtk::Button,
+    /// Whether there is what it takes to record.
+    can_record: Cell<bool>,
+    /// Takes the place of `line` while a voice message is recorded.
+    strip: gtk::Box,
+    line: gtk::Box,
+    recording: RefCell<Option<Rc<Recording>>>,
     send: gtk::Button,
     files: Attachments,
     /// The message being changed, and whom the names put in meanwhile mean.
@@ -273,8 +290,14 @@ impl Composer {
         let line = gtk::Box::new(gtk::Orientation::Horizontal, 4);
         line.append(&attach);
         line.append(&looks);
+        let record = button("audio-input-microphone-symbolic", "Record a Voice Message");
+        record.set_visible(false);
         line.append(&scroll);
+        line.append(&record);
         line.append(&send);
+        let strip = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+        strip.add_css_class("chat-recording");
+        strip.set_visible(false);
 
         let key = pane.draft_key();
         let unsent = w.chats.unsent.borrow().get(&key).cloned();
@@ -288,6 +311,7 @@ impl Composer {
         card.append(&about);
         card.append(files.widget());
         card.append(&line);
+        card.append(&strip);
         let root = gtk::Box::new(gtk::Orientation::Vertical, 0);
         root.add_css_class("chat-composer");
         root.append(&card);
@@ -322,6 +346,11 @@ impl Composer {
             hint,
             attach: attach.clone(),
             looks,
+            record: record.clone(),
+            can_record: Cell::new(false),
+            strip,
+            line,
+            recording: RefCell::default(),
             send: send.clone(),
             files: files.clone(),
             editing: RefCell::default(),
@@ -380,6 +409,19 @@ impl Composer {
         buffer.connect_cursor_position_notify(move |_| moved());
         let clicked = run(Composer::submit);
         send.connect_clicked(move |_| clicked());
+        let start = run(Composer::start_recording);
+        record.connect_clicked(move |_| start());
+        // Out of sight, the microphone doesn't stay on.
+        let hidden = run(|this| this.end_recording(false));
+        this.strip.connect_unmap(move |_| hidden());
+        let weak_this = Rc::downgrade(&this);
+        glib::spawn_future_local(async move {
+            let can = recorder::is_available().await;
+            if let Some(this) = weak_this.upgrade().filter(|_| can) {
+                this.can_record.set(true);
+                this.about_changed();
+            }
+        });
         let weak_this = Rc::downgrade(&this);
         files.connect_changed(move || {
             if let Some(this) = weak_this.upgrade() {
@@ -494,7 +536,8 @@ impl Composer {
     }
 
     /// The chat is closed: what is written stays, and nobody is typing.
-    pub fn leave(&self) {
+    pub fn leave(self: &Rc<Self>) {
+        self.end_recording(false);
         // Files still being looked at, or a picture being pasted, are kept too.
         if self.files.is_pending() {
             let (files, before) = (self.files.clone(), self.files.files());
@@ -537,6 +580,12 @@ impl Composer {
         let editing = self.editing.borrow().is_some();
         let takes_files = chat["can_send_files"] == true && !editing;
         self.attach.set_visible(takes_files);
+        self.record
+            .set_visible(takes_files && self.can_record.get());
+        // There is nothing to send it with any more.
+        if chat["can_send_files"] != true {
+            self.end_recording(false);
+        }
         self.files.set_locked(!takes_files || self.is_busy());
         self.files
             .widget()
@@ -597,11 +646,13 @@ impl Composer {
         let has_files = !editing && !self.files.is_empty();
         (!self.all_text().trim().is_empty() || has_files)
             && !self.is_busy()
+            && self.recording.borrow().is_none()
             && (editing || !self.files.is_pending())
     }
 
     fn show_ready(&self) {
         self.send.set_sensitive(self.is_ready());
+        self.record.set_sensitive(!self.is_busy());
         self.text.set_editable(!self.is_busy());
         let editing = self.editing.borrow().is_some();
         self.send.set_icon_name(if editing {
@@ -635,7 +686,7 @@ impl Composer {
     }
 
     pub fn edit(self: &Rc<Self>, message: &Value) {
-        if self.is_busy() {
+        if self.is_busy() || self.recording.borrow().is_some() {
             return;
         }
         self.stop_typing();
@@ -1089,12 +1140,16 @@ impl Composer {
                 }
                 None => match this.files.checked().await {
                     Ok(files) => {
+                        let files: Vec<Value> = {
+                            let voices = w.chats.voices.borrow();
+                            files.iter().map(|file| file_param(file, &voices)).collect()
+                        };
                         let mentions = still_named(&unsent.mentions, &text);
                         let mut params = json!({
                             "account_id": account, "chat_id": chat, "text": text,
                             "markup": true, "mentions": mention_params(&mentions),
                             "reply_to": id_of(&unsent.reply_to),
-                            "files": files.iter().map(file_param).collect::<Vec<_>>(),
+                            "files": files,
                         });
                         if !thread.is_empty() {
                             params["thread"] = json!(thread);
@@ -1112,6 +1167,9 @@ impl Composer {
                 w.chats.unsendable.set(w.chats.unsendable.get() + 1);
             }
             if done && editing.is_none() {
+                for file in &unsent.files {
+                    w.chats.forget_voice(&file.path);
+                }
                 w.chats
                     .unsent
                     .borrow_mut()
@@ -1137,6 +1195,194 @@ impl Composer {
         });
     }
 
+    // --- Voice messages ----------------------------------------------------
+
+    fn start_recording(self: &Rc<Self>) {
+        let Some(w) = self.w.upgrade() else { return };
+        if self.is_busy() || self.recording.borrow().is_some() {
+            return;
+        }
+        // Or it would be heard in the message.
+        for pane in w.chats.open_panes() {
+            if let Some(root) = pane.root.upgrade() {
+                pause_all(root.upcast_ref());
+            }
+        }
+        let weak = Rc::downgrade(self);
+        let folder = w.core.profile.draft_files("");
+        let begun = Recording::start(&folder, move || {
+            if let Some(this) = weak.upgrade() {
+                this.end_recording(false);
+            }
+        });
+        let recording = match begun {
+            Ok(recording) => recording,
+            Err(err) => return w.say(&err),
+        };
+        self.stop_naming();
+        self.recording.replace(Some(recording));
+        self.draw_strip();
+        self.show_ready();
+    }
+
+    fn draw_strip(self: &Rc<Self>) {
+        while let Some(old) = self.strip.first_child() {
+            self.strip.remove(&old);
+        }
+        let dot = gtk::Image::from_icon_name("media-record-symbolic");
+        dot.add_css_class("error");
+        let time = label("0:00", &["numeric"]);
+        time.set_hexpand(true);
+        let button = |icon: &str, tooltip: &str| {
+            gtk::Button::builder()
+                .icon_name(icon)
+                .tooltip_text(tooltip)
+                .css_classes(["circular"])
+                .build()
+        };
+        let discard = button("user-trash-symbolic", "Discard Recording (Esc)");
+        discard.add_css_class("flat");
+        let send = button("mail-send-symbolic", "Send Voice Message (Enter)");
+        send.add_css_class("suggested-action");
+        for (button, sends) in [(&discard, false), (&send, true)] {
+            let weak = Rc::downgrade(self);
+            button.connect_clicked(move |_| {
+                if let Some(this) = weak.upgrade() {
+                    if sends {
+                        this.end_recording(true);
+                    } else {
+                        this.drop_recording();
+                    }
+                }
+            });
+        }
+        let keys = gtk::EventControllerKey::new();
+        let weak = Rc::downgrade(self);
+        keys.connect_key_pressed(move |_, key, _, _| {
+            if key != gdk::Key::Escape {
+                return glib::Propagation::Proceed;
+            }
+            if let Some(this) = weak.upgrade() {
+                this.drop_recording();
+            }
+            glib::Propagation::Stop
+        });
+        let line = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+        line.set_hexpand(true);
+        line.append(&dot);
+        line.append(&time);
+        line.append(&discard);
+        line.append(&send);
+        line.add_controller(keys);
+        self.strip.append(&line);
+        self.show_strip(true);
+        send.grab_focus();
+        let (weak, time) = (Rc::downgrade(self), time.downgrade());
+        glib::timeout_add_local(Duration::from_millis(250), move || {
+            let (Some(this), Some(time)) = (weak.upgrade(), time.upgrade()) else {
+                return glib::ControlFlow::Break;
+            };
+            let Some(so_far) = this.recording.borrow().as_ref().map(|one| one.so_far()) else {
+                return glib::ControlFlow::Break;
+            };
+            time.set_label(&duration(1000 * so_far.as_secs()));
+            glib::ControlFlow::Continue
+        });
+    }
+
+    fn show_strip(&self, recording: bool) {
+        self.strip.set_visible(recording);
+        self.line.set_visible(!recording);
+    }
+
+    /// Taken, so that it is dealt with once.
+    fn take_recording(&self) -> Option<Rc<Recording>> {
+        let recording = self.recording.take()?;
+        let focused = self.strip.focus_child().is_some();
+        self.show_strip(false);
+        self.show_ready();
+        if focused {
+            self.text.grab_focus();
+        }
+        Some(recording)
+    }
+
+    fn drop_recording(&self) {
+        if let Some(recording) = self.take_recording() {
+            recording.cancel();
+        }
+    }
+
+    /// Send what was said, as a message of its own. One that isn't sent waits
+    /// among the files, as when the chat is left meanwhile.
+    fn end_recording(self: &Rc<Self>, send: bool) {
+        let Some(recording) = self.take_recording() else {
+            return;
+        };
+        let (Some(w), Some((account, chat, thread))) = (self.w.upgrade(), draft_of(&self.key))
+        else {
+            return recording.cancel();
+        };
+        let key = self.key();
+        let reply = id_of(&self.unsent().reply_to);
+        let mut params = json!({
+            "account_id": account, "chat_id": chat, "text": "", "markup": true,
+            "mentions": [], "reply_to": reply,
+        });
+        if !thread.is_empty() {
+            params["thread"] = json!(thread);
+        }
+        if send {
+            w.chats.sending.borrow_mut().insert(key.clone());
+            self.about_changed();
+        }
+        glib::spawn_future_local(async move {
+            let voice = recording.stop().await;
+            let sent = match &voice {
+                Ok(voice) if send => {
+                    let file = w.chats.keep_voice(voice);
+                    params["files"] = json!([file_param(&file, &w.chats.voices.borrow())]);
+                    w.chat_command("chat.send", params).await
+                }
+                _ => false,
+            };
+            if send {
+                w.chats.sending.borrow_mut().remove(&key);
+            }
+            // What it answered is answered.
+            if sent
+                && let Some(unsent) = w.chats.unsent.borrow_mut().get_mut(&key)
+                && id_of(&unsent.reply_to) == reply
+            {
+                unsent.reply_to = Value::Null;
+            }
+            // Before a file is put back: they take none while sending.
+            let panes = w.chats.open_panes();
+            for pane in panes.iter().filter(|pane| pane.draft_key() == key) {
+                let composer = pane.composer.borrow().clone();
+                if let Some(composer) = composer {
+                    composer.about_changed();
+                }
+                if sent {
+                    pane.go_to_end();
+                }
+            }
+            match voice {
+                Ok(voice) if sent => {
+                    w.chats.forget_voice(&voice.path.to_string_lossy());
+                    // The core forgets a draft with each message: the text
+                    // still being written is saved again.
+                    w.save_chat_draft(key);
+                }
+                Ok(voice) => {
+                    let file = w.chats.keep_voice(&voice);
+                    w.keep_chat_files(&key, vec![file]);
+                }
+                Err(err) => w.say(&err),
+            }
+        });
+    }
+
     /// What was written went out, or `done` says it didn't.
     fn sent(self: &Rc<Self>, done: bool, edited: Option<&Value>) {
         if done && edited.is_some() {
@@ -1149,6 +1395,28 @@ impl Composer {
             self.files.clear();
         }
         self.about_changed();
+    }
+}
+
+impl chats::Chats {
+    /// A recording as a file to send.
+    fn keep_voice(&self, voice: &Voice) -> Attached {
+        let path = voice.path.to_string_lossy().to_string();
+        let name = voice.path.file_name().unwrap_or_default();
+        self.voices.borrow_mut().insert(path.clone(), voice.clone());
+        Attached {
+            path,
+            name: name.to_string_lossy().to_string(),
+            mime: voice.mime.to_string(),
+            size: std::fs::metadata(&voice.path).map_or(0, |file| file.len()),
+        }
+    }
+
+    /// The core has a copy of its own.
+    fn forget_voice(&self, path: &str) {
+        if let Some(voice) = self.voices.borrow_mut().remove(path) {
+            recorder::remove(&voice.path);
+        }
     }
 }
 

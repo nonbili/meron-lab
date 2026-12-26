@@ -659,6 +659,7 @@ dependencies = [
  "glib-unix",
  "gtk4",
  "libadwaita",
+ "libc",
  "qrcode",
  "serde_json",
  "soup3",
