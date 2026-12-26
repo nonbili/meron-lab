@@ -1,6 +1,6 @@
 name: GNOME release
 
-# A tag like gnome/v0.6.0 drafts a release; run by hand, it only builds.
+# A tag like gnome/v0.6.0 publishes a release; run by hand, it only builds.
 on:
   push:
     tags:
@@ -94,14 +94,15 @@ jobs:
       - uses: actions/download-artifact@v8
         with:
           name: meron-gnome
-      - name: Draft the release
+      - name: Publish the release
         env:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ github.ref_name }}
         run: |
+          # Installed copies look for latest.json in the latest release.
           version=${TAG#gnome/v}
           sed "s/{VER}/$version/g" metadata/changelogs/template.txt >note.txt
           echo >>note.txt
           cat "metadata/changelogs/v$version.txt" >>note.txt
-          gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --verify-tag --draft \
+          gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --verify-tag --latest \
             --title "Meron GNOME $version" --notes-file note.txt --generate-notes meron-gnome-linux-* latest.json
