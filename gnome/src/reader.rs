@@ -939,6 +939,11 @@ impl Window {
         let (w, of, name) = (self.clone(), ids.clone(), subject.to_string());
         window.connect_clicked(move |_| w.open_in_window(&of, &name, starred, place));
         tools.push(("openInNewWindow", window));
+        // Local folders get no new mail to be told of.
+        if ids.account != "local" && self.core.offers("mail.setMuted") {
+            let muted = messages.iter().any(|message| message["muted"] == true);
+            tools.push(("mute", self.mute_button(thread_id, muted)));
+        }
 
         let actions = gtk::Box::new(gtk::Orientation::Horizontal, 2);
         actions.add_css_class(crate::palette::OFFERED);
@@ -1113,6 +1118,17 @@ impl Window {
                 ),
             ));
         }
+        if self.prefs.tasks() {
+            let (run, title) = (run.clone(), subject.to_string());
+            let thread = thread_id.to_string();
+            others.push((
+                "alarm-symbolic",
+                (
+                    "Remind Me…",
+                    Rc::new(move || run(&|w, ids| w.ask_to_remind(&title, &ids.account, &thread))),
+                ),
+            ));
+        }
         for (icon, (text, run)) in others {
             let menu = more.downgrade();
             item(icon, text).connect_clicked(move |_| {
@@ -1162,6 +1178,40 @@ impl Window {
         header.append(&avatar);
         header.append(&names);
         (header, actions, more_pill)
+    }
+
+    /// Mutes a conversation, or lets its new mail be told of again. Its
+    /// tooltip says which, as it also names it in the menu.
+    fn mute_button(self: &Rc<Self>, thread_id: &str, muted: bool) -> gtk::Button {
+        let look = |button: &gtk::Button, muted: bool| {
+            button.set_icon_name(if muted {
+                "preferences-system-notifications-symbolic"
+            } else {
+                "notifications-disabled-symbolic"
+            });
+            button.set_tooltip_text(Some(if muted { "Unmute" } else { "Mute" }));
+        };
+        let button = round_button("notifications-disabled-symbolic", "Mute");
+        look(&button, muted);
+        let (w, id) = (Rc::downgrade(self), thread_id.to_string());
+        let is_muted = Rc::new(Cell::new(muted));
+        button.connect_clicked(move |button| {
+            let Some(w) = w.upgrade() else { return };
+            let (id, button, is_muted) = (id.clone(), button.downgrade(), is_muted.clone());
+            glib::spawn_future_local(async move {
+                let muted = !is_muted.get();
+                let params = json!({ "thread_id": id, "muted": muted });
+                if let Err(err) = w.core.call("mail.setMuted", params).await {
+                    return w.say(&err);
+                }
+                is_muted.set(muted);
+                if let Some(button) = button.upgrade() {
+                    look(&button, muted);
+                }
+                w.reload_quiet();
+            });
+        });
+        button
     }
 
     /// Meron's quick reply: write below the conversation and send, with the

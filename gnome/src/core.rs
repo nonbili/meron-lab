@@ -11,11 +11,15 @@
 //!
 //! Calls are async so the GTK main loop never waits on the core: a reader
 //! thread hands each response to the call that is awaiting it.
+//!
+//! A core that ends by itself can be started again (see `restart`): calls go
+//! to the new one from then on.
 
 use super::server::Server;
 use super::server_calls::is_local;
 use super::server_profiles::ServerProfiles;
 use serde_json::{Value, json};
+use std::cell::RefCell;
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Component, Path, PathBuf};
@@ -36,11 +40,16 @@ pub struct Core {
     pub server: Option<Server>,
     /// What the core, or the server, announces on its own, as (event, detail).
     pub events: async_channel::Receiver<(String, Value)>,
-    /// Weak: the channel ends with the core.
-    announcing: async_channel::WeakSender<(String, Value)>,
+    announcing: async_channel::Sender<(String, Value)>,
+    bin: PathBuf,
+    running: RefCell<Rc<Running>>,
+    next_id: AtomicU64,
+}
+
+/// One run of the core's process.
+struct Running {
     child: Mutex<Child>,
     stdin: Mutex<ChildStdin>,
-    next_id: AtomicU64,
     pending: Pending,
     /// Closed once the core is up, or won't be: until then it takes only what
     /// `answered_early` names, and refuses or holds the rest.
@@ -89,78 +98,25 @@ impl Core {
         let server = ServerProfiles::new(profile.folder())
             .active()
             .map(|server| Server::new(server, profile.folder(), &profile.media));
-        let mut child = Command::new(bin)
-            .env("MERON_CORE_DB", &profile.db)
-            .env("MERON_MEDIA_DIR", &profile.media)
-            .env("MERON_SECURE_MEDIA_DIR", &profile.secure_media)
-            // How another Meron app names this one while it has the mail open.
-            .env("MERON_APP_NAME", crate::APP_NAME)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()?;
-        if let Some(said) = child.stderr.take() {
-            crate::logs::keep(said, profile.log());
-        }
-        let stdin = child.stdin.take().expect("piped stdin");
-        let stdout = child.stdout.take().expect("piped stdout");
-        let pending: Pending = Arc::default();
-
-        let reader_pending = pending.clone();
-        let (announce, events) = async_channel::unbounded();
-        let (announcing, elsewhere) = (announce.downgrade(), server.is_some());
-        let (up, starting) = async_channel::bounded::<()>(1);
-        std::thread::spawn(move || {
-            for line in BufReader::new(stdout).lines() {
-                let Ok(line) = line else { break };
-                let Ok(message) = serde_json::from_str::<Value>(&line) else {
-                    continue;
-                };
-                let Some(id) = message.get("id").and_then(Value::as_u64) else {
-                    if let Some(event) = message.get("event").and_then(Value::as_str) {
-                        if matches!(event, "ready" | "core.fatal") {
-                            up.close();
-                        }
-                        if elsewhere && !is_of_the_app(event) {
-                            continue;
-                        }
-                        let detail = message.get("detail").cloned().unwrap_or(Value::Null);
-                        let _ = announce.send_blocking((event.to_string(), detail));
-                    }
-                    continue;
-                };
-                let Some(reply) = reader_pending.lock().unwrap().remove(&id) else {
-                    continue;
-                };
-                let outcome = match message.get("error") {
-                    Some(error) => Err(error
-                        .get("message")
-                        .and_then(Value::as_str)
-                        .unwrap_or("core error")
-                        .to_string()),
-                    None => Ok(message.get("result").cloned().unwrap_or(Value::Null)),
-                };
-                let _ = reply.send_blocking(outcome);
-            }
-            // The core is gone: fail whatever is still waiting, and say so.
-            up.close();
-            for (_, reply) in reader_pending.lock().unwrap().drain() {
-                let _ = reply.send_blocking(Err("the core stopped".into()));
-            }
-            let _ = announce.send_blocking((STOPPED.to_string(), Value::Null));
-        });
-
+        let (announcing, events) = async_channel::unbounded();
+        let running = Running::start(bin, &profile, server.is_some(), announcing.clone())?;
         Ok(Rc::new(Core {
             profile,
             server,
             events,
             announcing,
-            child: Mutex::new(child),
-            stdin: Mutex::new(stdin),
+            bin: bin.to_path_buf(),
+            running: RefCell::new(Rc::new(running)),
             next_id: AtomicU64::new(1),
-            pending,
-            starting,
         }))
+    }
+
+    /// Start the core again, after `STOPPED` was announced.
+    pub fn restart(&self) -> std::io::Result<()> {
+        let elsewhere = self.server.is_some();
+        let running = Running::start(&self.bin, &self.profile, elsewhere, self.announcing.clone())?;
+        self.running.replace(Rc::new(running));
+        Ok(())
     }
 
     pub async fn call(&self, method: &str, params: Value) -> Result<Value, String> {
@@ -179,9 +135,7 @@ impl Core {
 
     /// Tell the app of something as the core does.
     pub fn announce(&self, event: &str, detail: Value) {
-        if let Some(announcing) = self.announcing.upgrade() {
-            let _ = announcing.try_send((event.to_string(), detail));
-        }
+        let _ = self.announcing.try_send((event.to_string(), detail));
     }
 
     /// Where the file of an attachment key is. One of a server's is there
@@ -220,31 +174,111 @@ impl Core {
 
     /// Ask this computer's core, whatever is open.
     pub async fn call_here(&self, method: &str, params: Value) -> Result<Value, String> {
+        let running = self.running.borrow().clone();
         if !answered_early(method) {
             // Nothing is ever sent: this ends as the channel is closed.
-            let _ = self.starting.recv().await;
+            let _ = running.starting.recv().await;
         }
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let (reply, response) = async_channel::bounded(1);
-        self.pending.lock().unwrap().insert(id, reply);
+        running.pending.lock().unwrap().insert(id, reply);
         let line = json!({ "id": id, "method": method, "params": params }).to_string();
         {
-            let mut stdin = self.stdin.lock().unwrap();
+            let mut stdin = running.stdin.lock().unwrap();
             if let Err(err) = writeln!(stdin, "{line}").and_then(|_| stdin.flush()) {
-                self.pending.lock().unwrap().remove(&id);
-                return Err(err.to_string());
+                running.pending.lock().unwrap().remove(&id);
+                eprintln!("meron-gnome: {method}: {err}");
+                return Err("the mail engine stopped".into());
             }
         }
         response
             .recv()
             .await
-            .map_err(|_| "the core stopped".to_string())?
+            .map_err(|_| "the mail engine stopped".to_string())?
     }
 }
 
-impl Drop for Core {
+impl Running {
+    /// `elsewhere` when the mail shown isn't this core's.
+    fn start(
+        bin: &Path,
+        profile: &Profile,
+        elsewhere: bool,
+        announce: async_channel::Sender<(String, Value)>,
+    ) -> std::io::Result<Running> {
+        let mut child = Command::new(bin)
+            .env("MERON_CORE_DB", &profile.db)
+            .env("MERON_MEDIA_DIR", &profile.media)
+            .env("MERON_SECURE_MEDIA_DIR", &profile.secure_media)
+            // How another Meron app names this one while it has the mail open.
+            .env("MERON_APP_NAME", crate::APP_NAME)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()?;
+        if let Some(said) = child.stderr.take() {
+            crate::logs::keep(said, profile.log());
+        }
+        let stdin = child.stdin.take().expect("piped stdin");
+        let stdout = child.stdout.take().expect("piped stdout");
+        let pending: Pending = Arc::default();
+
+        let reader_pending = pending.clone();
+        let (up, starting) = async_channel::bounded::<()>(1);
+        std::thread::spawn(move || {
+            for line in BufReader::new(stdout).lines() {
+                let Ok(line) = line else { break };
+                let Ok(message) = serde_json::from_str::<Value>(&line) else {
+                    continue;
+                };
+                let Some(id) = message.get("id").and_then(Value::as_u64) else {
+                    if let Some(event) = message.get("event").and_then(Value::as_str) {
+                        if matches!(event, "ready" | "core.fatal") {
+                            up.close();
+                        }
+                        if elsewhere && !is_of_the_app(event) {
+                            continue;
+                        }
+                        let detail = message.get("detail").cloned().unwrap_or(Value::Null);
+                        let _ = announce.send_blocking((event.to_string(), detail));
+                    }
+                    continue;
+                };
+                let Some(reply) = reader_pending.lock().unwrap().remove(&id) else {
+                    continue;
+                };
+                let outcome = match message.get("error") {
+                    Some(error) => Err(error
+                        .get("message")
+                        .and_then(Value::as_str)
+                        .unwrap_or("core error")
+                        .to_string()),
+                    None => Ok(message.get("result").cloned().unwrap_or(Value::Null)),
+                };
+                let _ = reply.send_blocking(outcome);
+            }
+            // The core is gone: fail whatever is still waiting, and say so.
+            up.close();
+            for (_, reply) in reader_pending.lock().unwrap().drain() {
+                let _ = reply.send_blocking(Err("the mail engine stopped".into()));
+            }
+            let _ = announce.send_blocking((STOPPED.to_string(), Value::Null));
+        });
+
+        Ok(Running {
+            child: Mutex::new(child),
+            stdin: Mutex::new(stdin),
+            pending,
+            starting,
+        })
+    }
+}
+
+impl Drop for Running {
     fn drop(&mut self) {
-        let _ = self.child.lock().unwrap().kill();
+        let mut child = self.child.lock().unwrap();
+        let _ = child.kill();
+        let _ = child.wait();
     }
 }
 
@@ -494,10 +528,30 @@ echo '{"id":2,"result":"listed"}'
             .unwrap();
         assert_eq!(listed, Ok(json!("listed")));
         let mut told = Vec::new();
-        while let Ok((event, _)) = core.events.recv_blocking() {
-            told.push(event);
+        while told.last().is_none_or(|event| event != STOPPED) {
+            told.push(core.events.recv_blocking().unwrap().0);
         }
         assert_eq!(told, ["core.newerSchema", "ready", STOPPED]);
+        // Gone, it answers no more, until it is started again.
+        let calling = core.clone();
+        let call = || {
+            let core = calling.clone();
+            context
+                .with_thread_default(|| {
+                    context.block_on(async move { core.call("store.openNewer", json!({})).await })
+                })
+                .unwrap()
+        };
+        assert!(call().is_err());
+        std::fs::write(
+            &bin,
+            script
+                .replace(r#""id":1"#, r#""id":4"#)
+                .replace("opened", "again"),
+        )
+        .unwrap();
+        core.restart().unwrap();
+        assert_eq!(call(), Ok(json!("again")));
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

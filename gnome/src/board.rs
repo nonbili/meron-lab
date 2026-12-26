@@ -4,7 +4,10 @@
 
 use super::boards::{Card, ColumnSpec, Dropped, columns, dropped, one_line};
 use super::chat_sources::Source;
-use super::{FOLDER_FILTER_FROM, FOLDERS, Target, Window, ask, folders, is_feeds, label, str_of};
+use super::more::Pager;
+use super::{
+    FOLDER_FILTER_FROM, FOLDERS, Load, Target, Window, ask, folders, is_feeds, label, str_of,
+};
 use adw::prelude::*;
 use gtk::{gio, glib};
 use serde_json::{Value, json};
@@ -19,6 +22,9 @@ struct Column {
     title: gtk::Label,
     list: gtk::ListBox,
     count: gtk::Label,
+    pager: Rc<Pager>,
+    /// The search, filter and "Has Attachment" it was last read with.
+    asked: RefCell<Option<(String, Filter, bool)>>,
     threads: RefCell<Vec<Value>>,
     minimized: Cell<bool>,
     /// Loads started, and the latest one shown, so a slow load doesn't put
@@ -88,7 +94,7 @@ fn reading(
     attachments: bool,
 ) -> (&'static str, Value) {
     let mut params = json!({
-        "limit": 50,
+        "limit": super::more::PAGE,
         "query": query,
         "filter": filter,
         "attachments": attachments,
@@ -277,6 +283,11 @@ impl Board {
             self.placed.set(true);
         }
         self.reader_slot.set_visible(show);
+    }
+
+    /// The core watches none of the folders any more.
+    pub fn forget_watches(&self) {
+        self.watched.take();
     }
 
     pub fn shows_reader(&self) -> bool {
@@ -1136,13 +1147,14 @@ impl Window {
             .vexpand(true)
             .child(&list)
             .build();
+        let pager = Pager::new(list_scroll);
         let widget = gtk::Box::new(gtk::Orientation::Vertical, 0);
         widget.add_css_class("kanban-column");
         // As wide as the user set it, not as there is room.
         widget.set_hexpand(false);
         widget.set_size_request(self.board.column_width.get(), -1);
         widget.append(&head);
-        widget.append(&list_scroll);
+        widget.append(&pager.widget);
 
         let column = Rc::new(Column {
             spec,
@@ -1151,6 +1163,8 @@ impl Window {
             title: title.clone(),
             list,
             count,
+            pager,
+            asked: RefCell::default(),
             threads: RefCell::default(),
             minimized: Cell::new(false),
             loads_started: Cell::new(0),
@@ -1163,6 +1177,12 @@ impl Window {
 
         // The column holds its widgets, so what they do holds it weakly: one
         // taken off the board would stay in memory.
+        let (w, c) = (Rc::downgrade(self), Rc::downgrade(&column));
+        column.pager.connect(move || {
+            if let (Some(w), Some(c)) = (w.upgrade(), c.upgrade()) {
+                w.load_column(c, Load::More);
+            }
+        });
         let (w, c) = (Rc::downgrade(self), Rc::downgrade(&column));
         column.list.connect_row_activated(move |_, row| {
             let (Some(w), Some(c)) = (w.upgrade(), c.upgrade()) else {
@@ -1189,7 +1209,7 @@ impl Window {
         let parts: Vec<glib::WeakRef<gtk::Widget>> = [
             title.upcast_ref::<gtk::Widget>(),
             menu.upcast_ref(),
-            list_scroll.upcast_ref(),
+            column.pager.widget.upcast_ref(),
         ]
         .map(|part| part.downgrade())
         .into();
@@ -1344,8 +1364,8 @@ impl Window {
     }
 
     /// Let the column's cards be dragged to another.
-    fn carry_cards(self: &Rc<Self>, column: &Rc<Column>) {
-        for (at, thread) in column.threads.borrow().iter().enumerate() {
+    fn carry_cards(self: &Rc<Self>, column: &Rc<Column>, first: usize) {
+        for (at, thread) in column.threads.borrow().iter().enumerate().skip(first) {
             let (Some(row), Some(card)) = (column.list.row_at_index(at as i32), Card::of(thread))
             else {
                 continue;
@@ -1562,7 +1582,7 @@ impl Window {
     pub(super) fn load_board(self: Rc<Self>) {
         let columns = self.board.columns.borrow().clone();
         for column in columns {
-            self.clone().load_column(column, false);
+            self.clone().load_column(column, Load::Quiet);
         }
     }
 
@@ -1570,7 +1590,7 @@ impl Window {
     pub(super) fn fetch_board(self: Rc<Self>) {
         let columns = self.board.columns.borrow().clone();
         for column in columns {
-            self.clone().load_column(column, true);
+            self.clone().load_column(column, Load::Fetch);
         }
     }
 
@@ -1625,7 +1645,7 @@ impl Window {
         }
     }
 
-    fn load_column(self: Rc<Self>, column: Rc<Column>, fetch: bool) {
+    fn load_column(self: Rc<Self>, column: Rc<Column>, load: Load) {
         if column.spec.of_chats() {
             return self.load_chat_column(&column);
         }
@@ -1643,14 +1663,38 @@ impl Window {
             if searched { &typed } else { "" },
         );
         let filter = self.board.filter.get();
+        // Another search or filter makes it another list.
+        let asked = Some((query.clone(), filter, attachments));
+        if *column.asked.borrow() != asked {
+            column.asked.replace(asked);
+            column.pager.restart();
+        }
+        let more = match load {
+            Load::More => match column.pager.begin() {
+                Some(more) => Some(more),
+                None => return,
+            },
+            _ => None,
+        };
+        let limit = column.pager.limit();
         let seq = column.loads_started.get() + 1;
         column.loads_started.set(seq);
         glib::spawn_future_local(async move {
             let (method, mut params) = reading(&column.spec, &query, filter.name(), attachments);
-            params["refresh"] = json!(fetch);
+            params["refresh"] = json!(load == Load::Fetch);
+            match &more {
+                Some(more) => params["before_cursor"] = json!(more.cursor),
+                // Redrawn, it goes as far as it did.
+                None => params["limit"] = json!(limit),
+            }
             let result = match self.core.call(method, params).await {
                 Ok(result) => result,
-                Err(err) => return self.say(&err),
+                Err(err) => {
+                    if let Some(more) = &more {
+                        column.pager.failed(more);
+                    }
+                    return self.say(&err);
+                }
             };
             let board = &self.board;
             if board.search.text() != typed
@@ -1659,16 +1703,30 @@ impl Window {
             {
                 return;
             }
+            if let Some(more) = &more
+                && !column.pager.follows(more)
+            {
+                return;
+            }
             // Never fetched, it isn't empty yet: what comes in is told.
-            if result["folder_synced"] == false && !fetch && !column.fetched.replace(true) {
-                self.clone().load_column(column.clone(), true);
+            if result["folder_synced"] == false
+                && load != Load::Fetch
+                && !column.fetched.replace(true)
+            {
+                self.clone().load_column(column.clone(), Load::Fetch);
             }
             if seq < column.load_shown.get() {
+                if let Some(more) = &more {
+                    column.pager.end(more);
+                }
                 return;
             }
             // Drawn again, the column would drop the card being dragged.
             if board.carried.borrow().is_some() {
                 board.redraw.set(true);
+                if let Some(more) = &more {
+                    column.pager.end(more);
+                }
                 return;
             }
             column.load_shown.set(seq);
@@ -1678,6 +1736,21 @@ impl Window {
                 "threads"
             }];
             let threads = page.as_array().cloned().unwrap_or_default();
+            let shown = column.threads.borrow().clone();
+            let next = str_of(&result, "next_cursor");
+            let threads = match &more {
+                Some(more) => {
+                    let threads = super::more::joined(shown.clone(), threads);
+                    let count = threads.len() - shown.len();
+                    let partly = super::more::is_partial(&result);
+                    column.pager.grew(more, next, count, partly);
+                    threads
+                }
+                None => {
+                    column.pager.reread(next);
+                    threads
+                }
+            };
             // The folder's own count, where the column shows all of it.
             let counted = result["folder_unread"]
                 .as_u64()
@@ -1688,14 +1761,13 @@ impl Window {
             });
             column.count.set_label(&unread.to_string());
             column.count.set_visible(unread > 0);
-            let shown = column.threads.borrow().clone();
-            self.clone().fill_list(&column.list, &shown, &threads);
+            let kept = self.clone().fill_list(&column.list, &shown, &threads);
             // Emptied, a list lets go of what it says when empty.
             column
                 .list
                 .set_placeholder(Some(&nothing_here("No Messages")));
             *column.threads.borrow_mut() = threads;
-            self.carry_cards(&column);
+            self.carry_cards(&column, kept);
         });
     }
 }

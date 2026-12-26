@@ -77,16 +77,23 @@ impl Act {
     }
 }
 
+/// Whether the service still takes a change of a message, by when it stops
+/// taking them, if it ever does.
+fn in_time(message: &Value, until: &str) -> bool {
+    let now = glib::real_time() / 1000;
+    message[until].as_i64().is_none_or(|until| now < until)
+}
+
 fn acts(can: impl Fn(&str) -> bool, paused: bool, in_thread: bool, message: &Value) -> Vec<Act> {
     let sent = message["state"] == "ok";
     let outgoing = message["outgoing"] == true;
     let has_text = !message_text(message).is_empty();
     let has_thread = !str_of(message, "thread").is_empty() && !in_thread;
-    let deletes = can(if outgoing {
-        "can_delete"
+    let deletes = if outgoing {
+        can("can_delete") && in_time(message, "delete_until")
     } else {
-        "can_delete_others"
-    });
+        can("can_delete_others")
+    };
     [
         (Act::Reply, can("can_send") && can("can_reply") && sent),
         (Act::Thread, has_thread && can("can_send") && sent),
@@ -94,7 +101,12 @@ fn acts(can: impl Fn(&str) -> bool, paused: bool, in_thread: bool, message: &Val
         (Act::Copy, has_text),
         (
             Act::Edit,
-            can("can_edit") && outgoing && message["forwarded"] != true && sent && has_text,
+            can("can_edit")
+                && in_time(message, "edit_until")
+                && outgoing
+                && message["forwarded"] != true
+                && sent
+                && has_text,
         ),
         (Act::DeleteForMe, sent && can("can_delete_for_me")),
         (Act::DeleteForEveryone, sent && deletes),
@@ -736,6 +748,26 @@ mod tests {
             acts(|_| true, false, false, &failed),
             [Act::Copy, Act::Discard]
         );
+    }
+
+    #[test]
+    fn what_the_service_no_longer_takes_is_not_offered() {
+        let until = |ms: i64| {
+            let mut own = message();
+            own["edit_until"] = json!(glib::real_time() / 1000 + ms);
+            own["delete_until"] = own["edit_until"].clone();
+            acts(|_| true, false, false, &own)
+        };
+        let early = until(60_000);
+        assert!(early.contains(&Act::Edit) && early.contains(&Act::DeleteForEveryone));
+        let late = until(-1);
+        assert!(!late.contains(&Act::Edit) && !late.contains(&Act::DeleteForEveryone));
+        assert!(late.contains(&Act::DeleteForMe) && late.contains(&Act::Reply));
+        // What an admin may do to others' messages has no such end.
+        let mut theirs = message();
+        theirs["outgoing"] = json!(false);
+        theirs["delete_until"] = json!(1);
+        assert!(acts(|_| true, false, false, &theirs).contains(&Act::DeleteForEveryone));
     }
 
     #[test]

@@ -537,10 +537,9 @@ impl Window {
     /// The starred conversations and posts, as a page of threads: the latest,
     /// or the latest of `account`. The core gives every account's together, so
     /// for one it is read on until enough of them are its own. `params` has
-    /// the search and the list's filter.
+    /// how many, where to start, the search and the list's filter.
     pub async fn starred(&self, mut params: Value, account: Option<&str>) -> Result<Value, String> {
-        const PAGE: usize = 200;
-        params["limit"] = json!(PAGE);
+        let wanted = params["limit"].as_u64().unwrap_or_default() as usize;
         let mut threads: Vec<Value> = Vec::new();
         loop {
             let page = self.core.call("mail.starredItems", params.clone()).await?;
@@ -551,9 +550,11 @@ impl Window {
                     .cloned(),
             );
             let next = str_of(&page, "next_cursor");
-            if threads.len() >= PAGE || next.is_empty() || params["before_cursor"] == next.as_str()
+            if threads.len() >= wanted
+                || next.is_empty()
+                || params["before_cursor"] == next.as_str()
             {
-                return Ok(json!({ "threads": threads }));
+                return Ok(json!({ "threads": threads, "next_cursor": next }));
             }
             params["before_cursor"] = json!(next);
         }

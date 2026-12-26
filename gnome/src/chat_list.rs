@@ -228,7 +228,7 @@ fn count_badge(count: u64, quiet: bool) -> gtk::Label {
     badge
 }
 
-fn small_icon(name: &str, says: &str) -> gtk::Image {
+pub fn small_icon(name: &str, says: &str) -> gtk::Image {
     let icon = gtk::Image::from_icon_name(name);
     icon.set_pixel_size(12);
     icon.set_tooltip_text(Some(says));

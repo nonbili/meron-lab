@@ -88,6 +88,8 @@ impl Default for Picks {
 enum Deed {
     Read(bool),
     Star(bool),
+    /// Whether its new mail stays quiet.
+    Mute(bool),
     Archive,
     Delete,
     Place(Destination),
@@ -124,6 +126,7 @@ impl Deed {
                 "mail.markStarred",
                 json!({ "thread_id": id, "starred": starred }),
             ),
+            Deed::Mute(muted) => ("mail.setMuted", json!({ "thread_id": id, "muted": muted })),
             Deed::Archive => ("mail.archive", json!({ "thread_id": id })),
             Deed::Delete => ("mail.delete", json!({ "thread_id": id })),
             Deed::Place(to) if to.copy => ("mail.copy", to.params(&id)),
@@ -133,7 +136,7 @@ impl Deed {
 
     fn takes_away(&self) -> bool {
         match self {
-            Deed::Read(_) | Deed::Star(_) => false,
+            Deed::Read(_) | Deed::Star(_) | Deed::Mute(_) => false,
             Deed::Archive | Deed::Delete => true,
             Deed::Place(to) => !to.copy,
         }
@@ -144,6 +147,13 @@ impl Deed {
         match self {
             Deed::Read(_) => true,
             Deed::Star(_) => thread["all_feeds"] != true,
+            // Local folders get no new mail, and a feed is muted with its
+            // account.
+            Deed::Mute(_) => {
+                !is_feed_thread(thread)
+                    && MailThread::parse(&str_of(thread, "thread_id"))
+                        .is_some_and(|ids| ids.account != "local")
+            }
             Deed::Archive => Place::in_list(thread).is_some_and(|place| place.archivable),
             Deed::Delete => Place::in_list(thread).is_some(),
             // Where it is already there is nothing to do.
@@ -162,6 +172,8 @@ impl Deed {
             Deed::Read(false) => format!("{many} marked as unread"),
             Deed::Star(true) => format!("{many} starred"),
             Deed::Star(false) => format!("{many} unstarred"),
+            Deed::Mute(true) => format!("{many} muted"),
+            Deed::Mute(false) => format!("{many} unmuted"),
             Deed::Archive => format!("{many} archived"),
             Deed::Delete => format!("{many} deleted"),
             Deed::Place(to) if to.copy => format!("{many} copied to {}", to.path),
@@ -807,6 +819,13 @@ impl Window {
         let mut marks = vec![read, star];
         if self.prefs.tasks() {
             marks.push(("Add to Tasks", run(|w, t| w.file_task(t))));
+            marks.push((
+                "Remind Me…",
+                run(|w, t| {
+                    let (account, id) = (str_of(t, "account_id"), str_of(t, "thread_id"));
+                    w.ask_to_remind(&task_title(t), &account, &id);
+                }),
+            ));
         }
         if !local {
             marks.push((
@@ -818,6 +837,13 @@ impl Window {
                     }
                 }),
             ));
+        }
+        if Deed::Mute(true).suits(thread) && self.core.offers("mail.setMuted") {
+            marks.push(if thread["muted"] == true {
+                ("Unmute", run(|w, t| w.do_to(t, None, Deed::Mute(false))))
+            } else {
+                ("Mute", run(|w, t| w.do_to(t, None, Deed::Mute(true))))
+            });
         }
         let mut open = vec![
             (
@@ -938,10 +964,7 @@ impl Window {
     fn file_task(self: &Rc<Self>, thread: &Value) {
         let (w, thread) = (self.clone(), thread.clone());
         glib::spawn_future_local(async move {
-            let title = match str_of(&thread, "subject") {
-                subject if subject.is_empty() => thread_name(&thread),
-                subject => subject,
-            };
+            let title = task_title(&thread);
             let (account, id) = (str_of(&thread, "account_id"), str_of(&thread, "thread_id"));
             w.add_to_tasks(&title, &account, &id).await;
         });
@@ -1085,6 +1108,14 @@ impl Window {
     }
 }
 
+/// What a task made from a conversation is called.
+fn task_title(thread: &Value) -> String {
+    match str_of(thread, "subject") {
+        subject if subject.is_empty() => thread_name(thread),
+        subject => subject,
+    }
+}
+
 fn is_unread(thread: &Value) -> bool {
     thread["unread_count"].as_u64().unwrap_or(0) > 0
 }
@@ -1185,6 +1216,14 @@ mod tests {
         assert_eq!(way_back(&ids, &moved), None);
         let gone = json!({ "deleted": 1, "permanent": true });
         assert_eq!(way_back(&ids, &gone), None);
+    }
+
+    #[test]
+    fn only_mail_from_a_server_is_muted() {
+        let suits = |id: &str| Deed::Mute(true).suits(&json!({ "thread_id": id }));
+        assert!(suits("ada@example.org#INBOX#t.YWJj"));
+        assert!(!suits("local#Kept#t.YWJj"));
+        assert!(!suits("rss-1#rss#all"));
     }
 
     #[test]

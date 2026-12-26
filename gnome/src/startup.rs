@@ -179,8 +179,11 @@ impl Startup {
         );
     }
 
-    /// The core is gone. What is being written stays in reach, to be copied.
-    pub fn stopped(self: &Rc<Self>) {
+    /// The core is gone, and stays so unless started `again`. What is being
+    /// written stays in reach, to be copied.
+    pub fn stopped(self: &Rc<Self>, again: impl Fn() + 'static) {
+        let retry = button("_Try Again", true);
+        retry.connect_clicked(move |_| again());
         let back = button("_Look at the Window", false);
         let this = Rc::downgrade(self);
         back.connect_clicked(move |_| {
@@ -191,9 +194,9 @@ impl Startup {
         self.show(
             "dialog-error-symbolic",
             "Meron stopped working",
-            "Nothing more can be loaded, sent or saved until Meron is started again. \
+            "Its mail engine keeps stopping, so nothing more can be loaded, sent or saved. \
              If you were writing something, copy it before you quit.",
-            &[&back, &closing("_Quit")],
+            &[&closing("_Quit"), &back, &retry],
         );
     }
 }

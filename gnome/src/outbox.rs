@@ -8,7 +8,7 @@ use adw::prelude::*;
 use chrono::{Datelike, Local, NaiveDateTime};
 use gtk::glib;
 use serde_json::{Value, json};
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
 const TIMING: &str = "Meron sends at the scheduled time if it’s running and online. Otherwise, it sends the next time it’s running and online.";
@@ -55,7 +55,7 @@ impl Default for Outbox {
 
 /// The quick times to send at: tomorrow morning and afternoon, and Monday
 /// morning unless tomorrow already is Monday.
-fn presets(now: NaiveDateTime) -> Vec<(&'static str, NaiveDateTime)> {
+pub fn presets(now: NaiveDateTime) -> Vec<(&'static str, NaiveDateTime)> {
     let today = now.date();
     let mut presets = vec![
         ("Tomorrow Morning", on_day(today, 1, 8)),
@@ -138,17 +138,53 @@ async fn pick_time(
     action: &str,
     from: Option<i64>,
 ) -> Option<i64> {
+    ask_time(
+        parent,
+        (title, TIMING),
+        ("Send At", action),
+        Vec::new(),
+        from,
+    )
+    .await
+}
+
+/// Ask for a moment still to come, with `quick` ones to pick at once. `row`
+/// names the day and time, and the button that takes them. None when canceled.
+pub async fn ask_time(
+    parent: &impl IsA<gtk::Widget>,
+    (title, says): (&str, &str),
+    (row, action): (&str, &str),
+    quick: Vec<(&str, NaiveDateTime)>,
+    from: Option<i64>,
+) -> Option<i64> {
     let now = Local::now();
     let start = from
         .filter(|at| *at > now.timestamp())
         .map_or_else(|| next_slot(now.naive_local()), local_of);
-    let when = When::new("Send At", start);
+    let when = When::new(row, start);
     let rows = gtk::ListBox::builder()
         .selection_mode(gtk::SelectionMode::None)
         .css_classes(["boxed-list"])
         .build();
+    let ask = adw::AlertDialog::new(Some(title), Some(says));
+    let at_once = Rc::new(Cell::new(None));
+    for (name, at) in quick {
+        let line = adw::ActionRow::builder()
+            .title(name)
+            .activatable(true)
+            .build();
+        let hint = at.format("%a, %-d %b, %H:%M").to_string();
+        line.add_suffix(&label(&hint, &["dim-label"]));
+        let (asking, at_once) = (ask.downgrade(), at_once.clone());
+        line.connect_activated(move |_| {
+            at_once.set(unix_of(at));
+            if let Some(ask) = asking.upgrade() {
+                ask.close();
+            }
+        });
+        rows.append(&line);
+    }
     rows.append(when.row());
-    let ask = adw::AlertDialog::new(Some(title), Some(TIMING));
     ask.set_extra_child(Some(&rows));
     ask.add_responses(&[("cancel", "_Cancel"), ("done", action)]);
     ask.set_response_appearance("done", adw::ResponseAppearance::Suggested);
@@ -167,7 +203,9 @@ async fn pick_time(
     let done = ask.choose_future(Some(parent)).await == "done";
     // It keeps the row it hears from.
     when.connect_changed(|| {});
-    when.get().and_then(unix_of).filter(|_| done)
+    at_once
+        .get()
+        .or_else(|| when.get().and_then(unix_of).filter(|_| done))
 }
 
 /// The menu beside Send: `then` hears the moment picked.

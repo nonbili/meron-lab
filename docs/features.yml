@@ -104,6 +104,9 @@ sections:
       - id: mail.starred
         title: List of starred messages
         commands: [mail.starredItems]
+      - id: mail.mute
+        title: Mute a conversation
+        commands: [mail.setMuted]
       - id: mail.archive
         title: Archive
         commands: ["mail.archive | messages.archive"]

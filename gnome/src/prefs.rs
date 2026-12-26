@@ -73,7 +73,7 @@ const KEYS: [&str; 29] = [
 
 /// What can stand at the top of a conversation, by Meron's names, in the
 /// order those that don't are listed.
-const TOOLS: [(&str, &str); 8] = [
+const TOOLS: [(&str, &str); 9] = [
     ("archive", "Archive"),
     ("spam", "Mark as Spam"),
     ("delete", "Delete"),
@@ -82,6 +82,7 @@ const TOOLS: [(&str, &str); 8] = [
     ("print", "Print"),
     ("saveEml", "Save as File"),
     ("openInNewWindow", "Open in New Window"),
+    ("mute", "Mute"),
 ];
 const USUAL_TOOLS: [&str; 4] = ["archive", "delete", "tasks", "star"];
 

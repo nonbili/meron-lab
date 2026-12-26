@@ -60,6 +60,7 @@ mod mailto;
 mod mcp;
 mod meronpan;
 mod message_window;
+mod more;
 mod outbox;
 mod palette;
 mod panels;
@@ -71,6 +72,7 @@ mod readable;
 mod reader;
 mod recipients;
 mod reconnect;
+mod recovery;
 mod refresh;
 mod reminders;
 mod remote;
@@ -245,6 +247,7 @@ enum Mailbox {
 
 struct Window {
     core: Rc<Core>,
+    recovery: recovery::Recovery,
     /// The windows open beside this one.
     beside: message_window::Beside,
     outbox: outbox::Outbox,
@@ -330,6 +333,10 @@ struct Window {
     search: gtk::SearchEntry,
     thread_stack: gtk::Stack,
     thread_list: gtk::ListBox,
+    /// What reads the list on at its end, and the mail in it so far, without
+    /// the chats shown among it.
+    pager: Rc<more::Pager>,
+    listed: RefCell<Vec<Value>>,
     thread_empty: adw::StatusPage,
     inner: adw::NavigationSplitView,
     tabs: adw::TabView,
@@ -556,7 +563,8 @@ impl Window {
         let thread_stack = gtk::Stack::new();
         thread_stack.add_css_class("thread-pane");
         thread_stack.add_named(&loading, Some("loading"));
-        thread_stack.add_named(&scrolled(&thread_list), Some("list"));
+        let pager = more::Pager::new(scrolled(&thread_list));
+        thread_stack.add_named(&pager.widget, Some("list"));
         thread_stack.add_named(&thread_empty, Some("empty"));
         // The heading doubles as the folder switcher, as in Meron: "Unified
         // inbox ▾" opens the folders, unified or of the selected account.
@@ -821,6 +829,7 @@ impl Window {
         );
         let this = Rc::new(Window {
             core,
+            recovery: recovery::Recovery::default(),
             window: window.clone(),
             toasts,
             beside: Default::default(),
@@ -877,6 +886,8 @@ impl Window {
             search,
             thread_stack,
             thread_list,
+            pager,
+            listed: RefCell::default(),
             thread_empty,
             inner,
             tabs,
@@ -938,14 +949,15 @@ impl Window {
                             "core.inUse" => startup.in_use(&detail),
                             "core.newerSchema" => startup.newer(&detail),
                             "core.fatal" => startup.fatal(&detail),
-                            _ => startup.stopped(),
+                            _ => {}
                         }
                         if let Some(w) = w.upgrade() {
                             w.blocked.set(true);
                             w.stop_assistants();
-                            // Closed, the app may be running with no window.
-                            if event == core::STOPPED {
-                                w.window.present();
+                            match event.as_str() {
+                                "core.fatal" => w.recovery.gave_up(),
+                                core::STOPPED => w.core_stopped(&startup),
+                                _ => {}
                             }
                         }
                     }
@@ -967,6 +979,9 @@ impl Window {
                             w.blocked.set(false);
                             w.start_assistants();
                             w.load_chats();
+                            if w.recovery.over() {
+                                w.core_recovered();
+                            }
                         }
                     }
                     "mail.newMessages" => {
@@ -1148,6 +1163,12 @@ impl Window {
         });
         this.wire_picks();
         this.wire_triage(&this.thread_list);
+        let w = Rc::downgrade(&this);
+        this.pager.connect(move || {
+            if let Some(w) = w.upgrade() {
+                w.load_threads(Load::More);
+            }
+        });
         let w = this.clone();
         on_double_click(&this.thread_list, move |index| {
             let thread = w.threads.borrow().get(index).cloned();
@@ -1691,7 +1712,21 @@ impl Window {
         let with_files = self.list_attachments.get();
         if load == Load::Show {
             self.thread_stack.set_visible_child_name("loading");
+            self.pager.restart();
         }
+        let more = match load {
+            Load::More => match self.pager.begin() {
+                Some(more) => Some(more),
+                None => return,
+            },
+            _ => None,
+        };
+        // Redrawn, the list goes as far as it did.
+        let limit = if more.is_some() {
+            more::PAGE
+        } else {
+            self.pager.limit()
+        };
         let seq = self.loads_started.get() + 1;
         self.loads_started.set(seq);
         if load == Load::Fetch {
@@ -1704,23 +1739,30 @@ impl Window {
         }
         let badges = self.badge_seq();
         glib::spawn_future_local(async move {
-            let params = json!({
-                "limit": 50,
+            let from_there = |mut params: Value| {
+                if let Some(more) = &more {
+                    params["before_cursor"] = json!(more.cursor);
+                }
+                params
+            };
+            let params = from_there(json!({
+                "limit": limit,
                 "refresh": load == Load::Fetch,
                 "query": query,
                 "scope": if all_folders { "all" } else { "folder" },
                 "filter": filter.name(),
                 "attachments": with_files,
-            });
+            }));
             // An account's folder is read from the account itself, the unified
             // view from every account's at once.
             let result = match account.as_ref() {
                 _ if shown == Shown::Starred => {
-                    let asked = json!({
+                    let asked = from_there(json!({
+                        "limit": limit,
                         "query": query,
                         "filter": filter.name(),
                         "attachments": with_files,
-                    });
+                    }));
                     self.starred(asked, account.as_deref()).await
                 }
                 Some(id) => self.clone().load_account(id, &shown, load, params).await,
@@ -1738,7 +1780,9 @@ impl Window {
                     // They hold even if the user has moved on meanwhile: a
                     // redraw as mail comes in leaves them to this load, and
                     // nothing else would count again.
+                    // A later page counts only the accounts it is from.
                     if let Ok(result) = &result
+                        && more.is_none()
                         && query.is_empty()
                         && shown.is_inbox()
                         && mailbox == Mailbox::Unified
@@ -1764,6 +1808,11 @@ impl Window {
                     .iter()
                     .any(|account| str_of(account, "id") == *id && account["paused"] == true)
             });
+            if let Some(more) = &more
+                && !self.pager.follows(more)
+            {
+                return;
+            }
             // Shown with no fetch after it (as a search is cleared), a folder
             // never fetched would wait on a sync nobody started. Only a Show
             // starts one, so redraws while a sync runs don't start more; and
@@ -1785,6 +1834,9 @@ impl Window {
             // mail the later load may have read the store too early for.
             let live_search = load == Load::Fetch && !query.is_empty();
             if seq < self.load_shown.get() && !live_search {
+                if let Some(more) = &more {
+                    self.pager.end(more);
+                }
                 if load == Load::Fetch {
                     self.load_threads(Load::Quiet);
                 }
@@ -1793,6 +1845,17 @@ impl Window {
             self.load_shown.set(seq.max(self.load_shown.get()));
             let result = match result {
                 Ok(result) => result,
+                Err(err) if more.is_some() => {
+                    // What was read stays.
+                    let empty = self.threads.borrow().is_empty();
+                    let shown = if empty { "empty" } else { "list" };
+                    self.thread_stack.set_visible_child_name(shown);
+                    self.say(&format!("Couldn't load older messages: {err}"));
+                    if let Some(more) = &more {
+                        self.pager.failed(more);
+                    }
+                    return;
+                }
                 Err(err) => {
                     self.thread_empty.set_title("Could Not Load Messages");
                     self.thread_empty.set_description(Some(&err));
@@ -1816,6 +1879,23 @@ impl Window {
                     filter.passes(thread) && (!with_files || thread["has_attachments"] == true)
                 })
                 .collect();
+            let next = str_of(&result, "next_cursor");
+            let threads = match &more {
+                Some(more) => {
+                    let listed = self.listed.borrow().clone();
+                    let before = listed.len();
+                    let threads = more::joined(listed, threads);
+                    let count = threads.len() - before;
+                    let partly = more::is_partial(&result);
+                    self.pager.grew(more, next, count, partly);
+                    threads
+                }
+                None => {
+                    self.pager.reread(next);
+                    threads
+                }
+            };
+            self.listed.replace(threads.clone());
             let threads = match &mailbox {
                 Mailbox::View { id, .. } if !with_files => {
                     let chats = self.chats_of(&self.view_chats(id));
@@ -1913,6 +1993,22 @@ impl Window {
             self.thread_empty.set_title(&title);
             self.thread_empty.set_description(description);
             self.thread_empty.set_child(None::<&gtk::Widget>);
+            // What the filter lets through may be further down.
+            if self.pager.has_more() {
+                let further = gtk::Button::builder()
+                    .label("Look Further Back")
+                    .halign(gtk::Align::Center)
+                    .css_classes(["pill"])
+                    .build();
+                let w = Rc::downgrade(&self);
+                further.connect_clicked(move |_| {
+                    if let Some(w) = w.upgrade() {
+                        w.thread_stack.set_visible_child_name("loading");
+                        w.load_threads(Load::More);
+                    }
+                });
+                self.thread_empty.set_child(Some(&further));
+            }
             // Without accounts, the first thing to do is add one.
             if self.accounts.borrow().is_empty() && query.is_empty() {
                 self.thread_empty
@@ -2225,15 +2321,22 @@ impl Window {
     /// Put `threads` in `list` in place of `shown`, what it held. The open
     /// thread stays selected, and the row the keyboard was on keeps focus, so
     /// a refresh as mail comes in doesn't throw the user off.
-    fn fill_list(self: Rc<Self>, list: &gtk::ListBox, shown: &[Value], threads: &[Value]) {
+    fn fill_list(self: Rc<Self>, list: &gtk::ListBox, shown: &[Value], threads: &[Value]) -> usize {
         let focused = list
             .focus_child()
             .and_downcast::<gtk::ListBoxRow>()
             .and_then(|row| shown.get(row.index() as usize))
             .map(|thread| str_of(thread, "thread_id"));
-        list.remove_all();
+        // Read on, it keeps the rows it has.
+        let kept = if !shown.is_empty() && threads.len() > shown.len() && threads.starts_with(shown)
+        {
+            shown.len()
+        } else {
+            list.remove_all();
+            0
+        };
         let open = self.open_thread_id.borrow().clone();
-        for thread in threads {
+        for thread in &threads[kept..] {
             let id = str_of(thread, "thread_id");
             let row = self.clone().thread_row(thread);
             list.append(&row);
@@ -2245,6 +2348,7 @@ impl Window {
             }
         }
         self.follow_picks(list, threads);
+        kept
     }
 
     fn thread_row(self: Rc<Self>, thread: &Value) -> gtk::ListBoxRow {
@@ -2279,6 +2383,12 @@ impl Window {
             let star = gtk::Image::from_icon_name("starred-symbolic");
             star.add_css_class("star");
             subject_line.append(&star);
+        }
+        if thread["muted"] == true {
+            subject_line.append(&chat_list::small_icon(
+                "notifications-disabled-symbolic",
+                "Muted",
+            ));
         }
         // The second line is the subject, as in Meron. A feed thread's subject
         // is the feed's name, so it shows its latest post's title instead.
@@ -3201,6 +3311,8 @@ enum Load {
     Fetch,
     /// Redraw from what is stored, without a spinner.
     Quiet,
+    /// Read on at the end of the list.
+    More,
 }
 
 fn placeholder() -> adw::StatusPage {
