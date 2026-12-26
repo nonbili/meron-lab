@@ -94,6 +94,8 @@ mod task_notice;
 mod thread_search;
 mod translation;
 mod triage;
+mod update_install;
+mod updates;
 mod views;
 mod whats_new;
 mod when;
@@ -270,6 +272,7 @@ struct Window {
     assistants: mcp::Assistants,
     meronpan: meronpan::Meronpan,
     translations: translation::Translations,
+    updates: updates::Updates,
     /// Quitting for good, not only closing the window.
     quitting: Cell<bool>,
     /// The core can't work (see startup.rs), so there is nothing to go on with.
@@ -734,6 +737,9 @@ impl Window {
         views.add_named(&chats.view.root, Some("chats"));
         views.add_named(&panels.full, Some("calendar"));
 
+        let updates =
+            updates::Updates::new(&[&mail_view, &board.root, &chats.view.root, &panels.full]);
+
         // The bar for conversations picked together goes below the views.
         let picks = triage::Picks::default();
         let under_views = gtk::Box::new(gtk::Orientation::Vertical, 0);
@@ -832,6 +838,7 @@ impl Window {
             assistants: mcp::Assistants::default(),
             meronpan: meronpan::Meronpan::new(),
             translations: translation::Translations::default(),
+            updates,
             quitting: Cell::new(false),
             blocked: Cell::new(false),
             locks_when_possible: Cell::new(true),
@@ -909,6 +916,7 @@ impl Window {
         this.wire_panels();
         this.wire_outbox();
         this.add_actions();
+        this.wire_updates();
 
         let events = this.core.events.clone();
         let w = Rc::downgrade(&this);
@@ -2532,6 +2540,7 @@ impl Window {
     /// Everything is saved, or given up: go.
     fn leave(&self) {
         self.leaving.set(true);
+        self.updates.leave();
         self.end_beside();
         self.window.destroy();
     }
@@ -2677,7 +2686,22 @@ impl Window {
 
         let w = self.clone();
         let about = gio::SimpleAction::new("about", None);
-        about.connect_activate(move |_, _| about_dialog().present(Some(&w.window)));
+        about.connect_activate(move |_, _| {
+            let about = about_dialog();
+            if w.updates.shown() {
+                about.add_link("_Updates", updates::UPDATES_LINK);
+            }
+            let there = w.clone();
+            about.connect_activate_link(move |about, uri| {
+                let ours = uri == updates::UPDATES_LINK;
+                if ours {
+                    about.close();
+                    there.show_updates();
+                }
+                ours
+            });
+            about.present(Some(&w.window));
+        });
         self.window.add_action(&about);
 
         // A panel closed by other means (a click beside it while it slides
@@ -3369,6 +3393,10 @@ fn main_menu() -> gio::Menu {
     app.append(Some("Preferences"), Some("win.preferences"));
     app.append(Some("Keyboard Shortcuts"), Some("win.shortcuts"));
     app.append(Some("What's New"), Some("win.whats-new"));
+    // Left out where the app has no say in its updates (see wire_updates).
+    let updates = gio::MenuItem::new(Some("Check for Updates"), Some("win.updates"));
+    updates.set_attribute_value("hidden-when", Some(&"action-missing".to_variant()));
+    app.append_item(&updates);
     app.append(Some("About Meron"), Some("win.about"));
     app.append(Some("Quit"), Some("win.quit"));
     let menu = gio::Menu::new();

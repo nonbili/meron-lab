@@ -10,6 +10,10 @@ use std::path::PathBuf;
 pub const COLORS: &str = "color_scheme";
 /// Whether the app goes on without its window.
 pub const BACKGROUND: &str = "run_in_background";
+/// Whether to look for new releases; yes, unless turned off.
+pub const UPDATE_CHECKS: &str = "auto_update_check";
+/// The release whose banner was dismissed.
+pub const DISMISSED_UPDATE: &str = "dismissed_update_version";
 
 pub struct Here {
     path: PathBuf,

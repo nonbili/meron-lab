@@ -60,7 +60,14 @@ To check staged Rust formatting and whitespace before committing, run
 ## Package
 
 `gnome/package.sh` packs the release builds as a tarball and an AppImage in
-`gnome/dist/`, for x86_64. Neither holds libraries.
+`gnome/dist/`, for x86_64. Neither holds libraries. Beside them goes
+`latest.json`, by which installed copies learn of the release and check what
+they download. Only these two packages update themselves. To try that, point
+`MERON_UPDATE_MANIFEST_URL` at a manifest of your own.
+
+A distribution's package made from `install.sh` leaves updates alone. Set
+`MERON_DISABLE_SELF_UPDATE=1` to have either package say that updates are
+handled elsewhere.
 
 ## Release
 
@@ -73,7 +80,8 @@ the patch version is its own. `package.sh` refuses any other. To release:
    app knows, so CI refuses others.
 2. Set the version in `gnome/Cargo.toml`, and run `cargo check` for the lock file.
 3. Push a tag such as `gnome/v0.6.0`. CI builds it on Debian 13 and drafts a
-   release, to be looked over and published by hand.
+   release, to be looked over and published by hand. Keep it marked as the
+   latest release: installed copies look for `latest.json` there.
 
 ## Feature comparison
 

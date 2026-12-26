@@ -275,6 +275,11 @@ impl Profile {
         self.media.with_file_name(folder)
     }
 
+    /// Where an update of the app is kept until it is installed.
+    pub fn updates(&self) -> PathBuf {
+        self.media.with_file_name("gnome-updates")
+    }
+
     /// What can be fetched again: received attachments and pictures, and the
     /// copies opened in other apps.
     pub fn caches(&self) -> [PathBuf; 2] {

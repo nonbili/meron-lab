@@ -420,6 +420,12 @@ button.event-chip.more-chip {
   box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--accent-bg-color) 40%, transparent);
 }
 
+/* Tells of a new release, below the header bar. */
+.update-banner {
+  padding: 3px 6px;
+  background-color: color-mix(in srgb, var(--accent-bg-color) 16%, transparent);
+}
+
 /* A mail conversation, as in Meron: chat bubbles, the other side on the
    left and yours on the right, and the quick reply below. */
 .conversation-head {

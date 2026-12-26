@@ -597,7 +597,7 @@ impl Window {
             }
             if !go {
                 w.saving.set(false);
-                w.quitting.set(false);
+                w.stay();
                 return;
             }
             // Sent, a message is no draft any more, which is saved too.
@@ -668,7 +668,7 @@ impl Window {
                 w.leave();
                 return;
             }
-            w.quitting.set(false);
+            w.stay();
             w.beside.set_sensitive(true);
             if let Some(held) = held {
                 held.set_sensitive(true);

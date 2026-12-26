@@ -557,6 +557,17 @@ impl Window {
             )
             .typed_for(),
         );
+        if self.updates.shown() {
+            all.push(
+                action(
+                    "Check for Updates",
+                    "software-update-available-symbolic",
+                    "upgrade new version release",
+                    "win.updates",
+                )
+                .typed_for(),
+            );
+        }
         all.push(action("About Meron", "help-about-symbolic", "version", "win.about").typed_for());
         all.push(
             action(

@@ -117,6 +117,9 @@ impl Window {
             }
         });
         group.add(&background);
+        if let Some(checks) = self.update_checks_row() {
+            group.add(&checks);
+        }
         group
     }
 

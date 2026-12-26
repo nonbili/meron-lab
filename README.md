@@ -51,7 +51,9 @@ mkdir -p ~/.local
 tar -xzf meron-gnome-linux-amd64.tar.gz -C ~/.local --strip-components=1
 ```
 
-Neither updates itself: download the new version when there is one.
+Either tells you of a new version, and installs it once you ask it to. "Check
+for Updates" in the main menu looks for one at once, and Preferences has a
+switch for looking in the background. Tools that update AppImages work too.
 
 ## Using it with Meron
 
@@ -78,7 +80,7 @@ MERON_PROFILE=meron-gnome ./meron-gnome-linux-amd64.AppImage
 
 It has nearly everything Meron's desktop app has; see the
 [full comparison](docs/features.md). Not there yet: languages other than
-English, a tray icon, and updating from within the app.
+English and a tray icon.
 
 ## Feedback
 

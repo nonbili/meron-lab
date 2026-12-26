@@ -1,6 +1,8 @@
 #!/usr/bin/env bash
 # Packs release builds of the app and of Meron's core, both built already, as
-# dist/meron-gnome-linux-<arch>.tar.gz and .AppImage.
+# dist/meron-gnome-linux-<arch>.tar.gz and .AppImage, with what updates them:
+# latest.json for the app itself (see src/updates.rs), a .zsync for AppImage
+# tools.
 #
 # Neither holds libraries: they use the system's GTK, libadwaita and WebKitGTK.
 # A bundled WebKitGTK looks for its helper processes where the distribution it
@@ -44,6 +46,9 @@ tree=$work/$name
 ./install.sh "$PWD/$tree"
 strip --strip-unneeded "$tree/bin/meron-gnome" "$tree/libexec/meron-core"
 install -Dm644 ../LICENSE "$tree/share/licenses/meron-gnome/LICENSE"
+# Tells the app that it may replace this copy; the AppImage goes without.
+mark=share/meron-gnome/tarball
+install -Dm644 /dev/null "$tree/$mark"
 tar -C "$work" --owner=0 --group=0 -czf "dist/$name.tar.gz" "$name"
 
 github=https://github.com/AppImage
@@ -56,12 +61,36 @@ chmod +x dist/tools/appimagetool
 dir=$work/AppDir
 mkdir "$dir"
 cp -a "$tree" "$dir/usr"
+rm -r "$dir/usr/${mark%/*}"
 ln -s usr/bin/meron-gnome "$dir/AppRun"
 ln -s "usr/share/applications/$id.desktop" "$dir/$id.desktop"
 ln -s "usr/share/icons/hicolor/512x512/apps/$id.png" "$dir/$id.png"
 ln -s "$id.png" "$dir/.DirIcon"
 # Extracts itself where FUSE is missing, as in containers.
 ARCH=x86_64 VERSION=$version APPIMAGE_EXTRACT_AND_RUN=1 dist/tools/appimagetool \
-    --runtime-file dist/tools/runtime "$dir" "dist/$name.AppImage"
+    --runtime-file dist/tools/runtime \
+    --updateinformation "gh-releases-zsync|nonbili|meron-lab|latest|$name.AppImage.zsync" \
+    "$dir" "dist/$name.AppImage"
+# It is left in the working directory.
+mv "$name.AppImage.zsync" dist/
+
+# asset FILE, for the manifest
+asset() {
+    printf '{"url": "%s/%s", "sha256": "%s", "size": %s}' \
+        "https://github.com/nonbili/meron-lab/releases/download/gnome/v$version" "$1" \
+        "$(sha256sum "dist/$1" | cut -d' ' -f1)" "$(stat -c %s "dist/$1")"
+}
+cat >dist/latest.json <<END
+{
+  "version": "$version",
+  "pubDate": "$(date -u +%Y-%m-%dT%H:%M:%SZ)",
+  "platforms": {
+    "linux-$arch": {
+      "appimage": $(asset "$name.AppImage"),
+      "tarball": $(asset "$name.tar.gz")
+    }
+  }
+}
+END
 
 (cd dist && sha256sum "$name.tar.gz" "$name.AppImage" >"$name.sha256" && cat "$name.sha256")

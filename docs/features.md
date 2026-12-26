@@ -202,7 +202,7 @@ than the core, so other frontends can't use it as it is
 | Back up and restore everything | ✓ | ✓ | ✓ |
 | Storage use and clearing the cache | ✓ | ✓ | ✓ |
 | What's new | ✓ | ✓ | ✓ |
-| Update the app from within ⚙ | ✓ | – | – |
+| Update the app from within ⚙ | ✓ | ✓ | – |
 | View and export logs ⚙ | ✓ | ✓ | – |
 | Desktop notifications ⚙ | ✓ | ✓ | – |
 | Browser notifications for new mail and reminders ⚙ | ✓ | – | – |
@@ -224,8 +224,10 @@ belongs to a feature there, or under `infrastructure`.
 | `app.holdQuit` | ✓ | – | – |
 | `calendar.get` | ✓ | – | ✓ |
 | `eml.read` | – | ✓ | – |
+| `gateway.streamOpened` | ✓ | – | ✓ |
 | `mail.readAttachment` | – | – | ✓ |
 | `mail.search` | ✓ | – | ✓ |
+| `mail.setMuted` | ✓ | – | ✓ |
 | `mcp.prepareDelete` | – | ✓ | – |
 | `messages.exportUids` | – | ✓ | – |
 | `messages.saveRaw` | – | ✓ | – |
@@ -254,4 +256,4 @@ belongs to a feature there, or under `infrastructure`.
 
 | | Desktop & Web | GNOME | Mobile |
 |---|:---:|:---:|:---:|
-| Features supported | 140 of 143 | 138 of 143 | 114 of 143 |
+| Features supported | 140 of 143 | 139 of 143 | 114 of 143 |
