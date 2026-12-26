@@ -2386,7 +2386,7 @@ impl Window {
         // "has_starred_items" (any of its posts).
         let starred = thread["starred"].as_bool().unwrap_or(false)
             || thread["has_starred_items"].as_bool().unwrap_or(false);
-        let bold: &[&str] = if unread > 0 { &["unread"] } else { &[] };
+        let bold: &[&str] = if unread > 0 { &["unread"] } else { &["read"] };
 
         let avatar = adw::Avatar::new(44, Some(&sender), true);
         if !is_feed_thread(thread) {

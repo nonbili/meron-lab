@@ -94,8 +94,12 @@ const CSS: &str = r#"
   background: alpha(currentColor, 0.08);
 }
 
+/* Read rows are toned down and unread ones semibold, as in Meron. */
 .unread {
-  font-weight: bold;
+  font-weight: 600;
+}
+.read {
+  opacity: 0.85;
 }
 .star {
   color: #e5a50a;

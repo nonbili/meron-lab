@@ -705,7 +705,7 @@ impl Window {
         let icon = gtk::Image::from_icon_name("contact-new-symbolic");
         icon.set_size_request(40, 40);
         let names: Vec<String> = waiting.iter().map(|chat| self.chats.title(chat)).collect();
-        let title = label("Requests", if count > 0 { &["unread"] } else { &[] });
+        let title = label("Requests", if count > 0 { &["unread"] } else { &["read"] });
         let below = gtk::Box::new(gtk::Orientation::Horizontal, 6);
         let who = label(&names.join(", "), &["dim-label"]);
         who.set_hexpand(true);
@@ -736,7 +736,10 @@ impl Window {
         };
 
         let above = gtk::Box::new(gtk::Orientation::Horizontal, 6);
-        above.append(&label(&name, if unread > 0 { &["unread"] } else { &[] }));
+        above.append(&label(
+            &name,
+            if unread > 0 { &["unread"] } else { &["read"] },
+        ));
         if chat["muted"] == true {
             above.append(&small_icon("notifications-disabled-symbolic", "Muted"));
         } else if chat["mentions_only"] == true {
