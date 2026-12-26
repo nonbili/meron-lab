@@ -90,7 +90,9 @@ the patch version is its own. `package.sh` refuses any other. To release:
    database, which a newer core would upgrade past what the released desktop
    app knows, so CI refuses others.
 2. Set the version in `gnome/Cargo.toml`, and run `cargo check` for the lock file.
-3. Push a tag such as `gnome/v0.6.0`. CI builds it on Debian 13 and drafts a
+3. Write what is new in `metadata/changelogs/vX.Y.Z.txt`, which starts the
+   release's notes. CI refuses a tag without it.
+4. Push a tag such as `gnome/v0.6.0`. CI builds it on Debian 13 and drafts a
    release, to be looked over and published by hand. Keep it marked as the
    latest release: installed copies look for `latest.json` there.
 

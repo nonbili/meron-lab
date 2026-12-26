@@ -1,6 +1,6 @@
 [package]
 name = "meron-gnome"
-version = "0.6.0"
+version = "0.7.0"
 edition = "2024"
 description = "Native GNOME frontend for Meron (GTK 4 + libadwaita)"
 publish = false

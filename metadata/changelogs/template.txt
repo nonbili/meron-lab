@@ -1,0 +1,8 @@
+| Linux (x86_64) | |
+| - | - |
+| AppImage | [Download](https://github.com/nonbili/meron-lab/releases/download/gnome/v{VER}/meron-gnome-linux-amd64.AppImage) |
+| Tarball | [Download](https://github.com/nonbili/meron-lab/releases/download/gnome/v{VER}/meron-gnome-linux-amd64.tar.gz) |
+
+Needs libadwaita 1.7 or newer, GTK 4 and WebKitGTK 6.0: Debian 13, Fedora 42, Ubuntu 25.04 or later. [How to install](https://github.com/nonbili/meron-lab/blob/gnome/v{VER}/README.md#install)
+
+## Changelogs

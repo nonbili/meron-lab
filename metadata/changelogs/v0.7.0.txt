@@ -1,0 +1,12 @@
+The first release of Meron GNOME: Meron as a native GNOME app, built with GTK 4 and libadwaita on the engine of Meron 0.7.0. It opens the accounts and mail you have in Meron from its AppImage or tarball.
+
+- Unified inbox, chat view and kanban boards, with tags, smart folders and rules for arriving mail.
+- Rich-text writing, drafts, mail sent later, reminders, and muted conversations.
+- Telegram, Signal and Matrix chats next to your mail, with attachments, voice messages and search.
+- Calendars, tasks and contacts, with CalDAV, CardDAV and Google, and RSS/Atom feeds.
+- End-to-end OpenPGP encryption, and sync of settings between devices.
+- Mail on a Meron server instead of this computer, if you run one.
+- Optional access for AI assistants over MCP, allowed per account.
+- Updates from within the app, for the AppImage and the tarball.
+
+Not there yet: languages other than English.

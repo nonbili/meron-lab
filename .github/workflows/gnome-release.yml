@@ -50,6 +50,10 @@ jobs:
             echo "::error::$TAG doesn't match version $version in Cargo.toml"
             exit 1
           fi
+          if [[ ! -s ../metadata/changelogs/v$version.txt ]]; then
+            echo "::error::metadata/changelogs/v$version.txt is missing or empty"
+            exit 1
+          fi
       # The app shares its mail database with the desktop app. A core newer
       # than any released would upgrade it past what the desktop app knows.
       - name: Check that the pinned Meron is released
@@ -86,6 +90,7 @@ jobs:
     permissions:
       contents: write
     steps:
+      - uses: actions/checkout@v7
       - uses: actions/download-artifact@v8
         with:
           name: meron-gnome
@@ -94,5 +99,9 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ github.ref_name }}
         run: |
+          version=${TAG#gnome/v}
+          sed "s/{VER}/$version/g" metadata/changelogs/template.txt >note.txt
+          echo >>note.txt
+          cat "metadata/changelogs/v$version.txt" >>note.txt
           gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --verify-tag --draft \
-            --title "Meron GNOME ${TAG#gnome/v}" --generate-notes meron-gnome-linux-* latest.json
+            --title "Meron GNOME $version" --notes-file note.txt --generate-notes meron-gnome-linux-* latest.json
