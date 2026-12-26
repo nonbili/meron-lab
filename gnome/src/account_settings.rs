@@ -121,11 +121,13 @@ impl Window {
                             }
                         })
                     };
-                    row.add_suffix(&crate::ask::menu(
-                        "view-more-symbolic",
-                        "Account Order",
-                        vec![("Move Up", step(-1)), ("Move Down", step(1))],
-                    ));
+                    if w.core.offers("account.reorder") {
+                        row.add_suffix(&crate::ask::menu(
+                            "view-more-symbolic",
+                            "Account Order",
+                            vec![("Move Up", step(-1)), ("Move Down", step(1))],
+                        ));
+                    }
                     row.add_suffix(&gtk::Image::from_icon_name("go-next-symbolic"));
                     let (w, id) = (Rc::downgrade(&w), str_of(account, "id"));
                     let dialog = dialog.downgrade();
@@ -150,7 +152,7 @@ impl Window {
                     }
                 });
                 group.add(&add);
-                if !w.has_local_folders() {
+                if !w.has_local_folders() && w.core.offers("account.addLocal") {
                     let local = adw::ButtonRow::builder()
                         .title("Add Local Folders")
                         .start_icon_name("folder-new-symbolic")
@@ -176,8 +178,13 @@ impl Window {
         dialog.add(&self.rules_page(&dialog));
         dialog.add(&self.calendars_page(&dialog));
         dialog.add(&self.contacts_page(&dialog));
-        dialog.add(&self.encryption_page(&dialog));
-        dialog.add(&self.sync_page(&dialog));
+        if self.core.offers("pgp.account.state") {
+            dialog.add(&self.encryption_page(&dialog));
+        }
+        if self.core.offers("sync.status") {
+            dialog.add(&self.sync_page(&dialog));
+        }
+        dialog.add(&self.servers_page(&dialog));
         if !shown_page.is_empty() {
             dialog.set_visible_page_name(shown_page);
         }
@@ -252,14 +259,18 @@ impl Window {
                 "account.setSenderName",
             ));
         }
-        about.add(&self.picture_row(&account));
+        if self.core.offers("account.setAvatar") {
+            about.add(&self.picture_row(&account));
+        }
         about.add(&self.color_row(&account));
         page.add(&about);
 
         if mail {
             page.add(&self.signature_group(&account));
             page.add(&self.alias_group(id));
-            page.add(&self.encryption_group(&account));
+            if self.core.offers("pgp.account.state") {
+                page.add(&self.encryption_group(&account));
+            }
         }
 
         let how = adw::PreferencesGroup::new();
@@ -280,14 +291,16 @@ impl Window {
                 "account.setMuted",
                 true,
             ));
-            how.add(&self.switch_row(
-                &account,
-                "Check for New Messages",
-                "Turned off, nothing is fetched on its own",
-                "paused",
-                "account.setPaused",
-                true,
-            ));
+            if self.core.offers("account.setPaused") {
+                how.add(&self.switch_row(
+                    &account,
+                    "Check for New Messages",
+                    "Turned off, nothing is fetched on its own",
+                    "paused",
+                    "account.setPaused",
+                    true,
+                ));
+            }
         }
         if !feeds {
             how.add(&self.switch_row(
@@ -311,8 +324,12 @@ impl Window {
             page.add(servers);
         }
         if mail {
-            page.add(&self.account_proxy_group(&account));
-            page.add(&self.certificate_group(&account));
+            if self.core.offers("account.setProxy") {
+                page.add(&self.account_proxy_group(&account));
+            }
+            if self.core.offers("account.setCertPin") {
+                page.add(&self.certificate_group(&account));
+            }
         }
         if feeds {
             page.add(&self.feeds_group(&account));
@@ -606,9 +623,11 @@ impl Window {
             .collect();
         let mut choices = vec!["This Account"];
         choices.extend(others.iter().map(|(_, email)| email.as_str()));
-        choices.push("Its Own Server");
-        let own = choices.len() - 1;
         let saved = alias["smtp"].clone();
+        let own = choices.len();
+        if saved.is_object() || self.core.offers("account.setAliasSmtp") {
+            choices.push("Its Own Server");
+        }
         let picked = if saved.is_object() {
             own
         } else {
@@ -888,6 +907,8 @@ impl Window {
             "Every folder and message in them will be deleted from this computer for good. This can't be undone."
         } else if is_feeds(&account) {
             "Its feeds and their articles will be deleted from this computer."
+        } else if self.server().is_some() {
+            "Its mail will be deleted from the Meron server, for all your devices. What is on the mail server stays there."
         } else {
             "Its mail will be deleted from this computer. What is on the server stays there."
         };
@@ -920,7 +941,10 @@ impl Window {
             {
                 return w.say_in_front(&format!("Couldn't remove {name}: {err}"));
             }
-            if let Err(err) = w.ungrant_account(&id) {
+            // One on a server is none of those assistants here may use.
+            if w.server().is_none()
+                && let Err(err) = w.ungrant_account(&id)
+            {
                 return w.say_in_front(&format!("Couldn't remove {name}: {err}"));
             }
             match w

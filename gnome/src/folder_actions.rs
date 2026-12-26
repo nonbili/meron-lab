@@ -323,7 +323,11 @@ impl Window {
         )];
         // feature: mail.folder-notify
         // The inbox always tells of new mail; local folders get none.
-        if role == "folder" && !feeds && account != "local" {
+        if role == "folder"
+            && !feeds
+            && account != "local"
+            && self.core.offers("mail.folderSetNotify")
+        {
             let on = folder["notify"] == true;
             items.push((
                 if on {
@@ -344,7 +348,7 @@ impl Window {
                 })),
             ));
         }
-        if !feeds {
+        if !feeds && self.core.offers("messages.exportUids") {
             items.push((
                 "Export Messages…",
                 run(Rc::new(|w, account, folder| {

@@ -79,6 +79,10 @@ mod rich;
 mod rules;
 mod seals;
 mod search;
+mod server;
+mod server_calls;
+mod server_profiles;
+mod server_settings;
 mod shortcuts;
 mod sign_in;
 mod signature;
@@ -109,7 +113,6 @@ use gtk::{gio, glib};
 use serde_json::{Value, json};
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
-use std::sync::Arc;
 use webkit::prelude::*;
 use window_state::WindowState;
 
@@ -241,7 +244,7 @@ enum Mailbox {
 }
 
 struct Window {
-    core: Arc<Core>,
+    core: Rc<Core>,
     /// The windows open beside this one.
     beside: message_window::Beside,
     outbox: outbox::Outbox,
@@ -255,6 +258,8 @@ struct Window {
     app_signature: RefCell<String>,
     /// Told as the accounts are read again, while Preferences shows them.
     accounts_changed: RefCell<Option<Rc<dyn Fn()>>>,
+    /// The same for the list of servers.
+    servers_changed: RefCell<Option<Rc<dyn Fn()>>>,
     /// Shows the calendar accounts anew, while Preferences is open.
     calendar_accounts_changed: RefCell<Option<Rc<dyn Fn()>>>,
     contact_accounts_changed: RefCell<Option<Rc<dyn Fn()>>>,
@@ -485,7 +490,7 @@ enum Target {
 }
 
 impl Window {
-    fn build(app: &adw::Application, core: Arc<Core>) -> Rc<Window> {
+    fn build(app: &adw::Application, core: Rc<Core>) -> Rc<Window> {
         // Left: a slim strip of icons, as in Meron. Compose on top, then one
         // icon per mailbox (names in tooltips), the calendar at the bottom.
         let compose = gtk::Button::from_icon_name("document-edit-symbolic");
@@ -722,7 +727,7 @@ impl Window {
         board.header.pack_end(&tools(&menu, false));
         let chats = chats::Chats::new();
         chats.view.header.pack_end(&tools(&menu, false));
-        let panels = panels::Panels::new();
+        let panels = panels::Panels::new(core.offers("carddav.createContact"));
         panels.full_header.pack_end(&tools(&menu, false));
         panels.full_header.pack_end(&panels.full_actions);
         // Sized by the view on screen only, so a hidden board doesn't keep a
@@ -830,6 +835,7 @@ impl Window {
             threads: RefCell::default(),
             app_signature: RefCell::default(),
             accounts_changed: RefCell::default(),
+            servers_changed: RefCell::default(),
             calendar_accounts_changed: RefCell::default(),
             contact_accounts_changed: RefCell::default(),
             pictures: pictures::Pictures::default(),
@@ -951,8 +957,13 @@ impl Window {
                         }
                     }
                     "ready" => {
-                        startup.show_app();
                         if let Some(w) = w.upgrade() {
+                            // Signed out of the server meanwhile, which the
+                            // page in front tells.
+                            if w.server().is_some_and(server::Server::is_closed) {
+                                continue;
+                            }
+                            startup.show_app();
                             w.blocked.set(false);
                             w.start_assistants();
                             w.load_chats();
@@ -1046,7 +1057,16 @@ impl Window {
                             w.sync_failed(&detail);
                         }
                     }
-                    _ => {}
+                    server::CLOSED => {
+                        if let Some(w) = w.upgrade() {
+                            w.server_closed(&startup, &detail);
+                        }
+                    }
+                    _ => {
+                        if let Some(w) = w.upgrade() {
+                            w.server_event(&event, &detail);
+                        }
+                    }
                 }
             }
         });
@@ -1259,7 +1279,12 @@ impl Window {
         this.render_mailboxes(&Value::Null);
         window.present();
         this.clone().load_accounts();
-        this.start_reminders();
+        if this.server().is_some() {
+            // It says which are due.
+            this.follow_server();
+        } else {
+            this.start_reminders();
+        }
         this
     }
 
@@ -1901,7 +1926,18 @@ impl Window {
                     .halign(gtk::Align::Center)
                     .css_classes(["pill", "suggested-action"])
                     .build();
-                self.thread_empty.set_child(Some(&add));
+                let choices = gtk::Box::new(gtk::Orientation::Vertical, 12);
+                choices.append(&add);
+                if self.server().is_none() {
+                    let server = gtk::Button::builder()
+                        .label("Sign In to a Meron Server…")
+                        .action_name("win.servers")
+                        .halign(gtk::Align::Center)
+                        .css_classes(["pill"])
+                        .build();
+                    choices.append(&server);
+                }
+                self.thread_empty.set_child(Some(&choices));
             }
             self.thread_stack
                 .set_visible_child_name(if !threads.is_empty() {
@@ -2540,8 +2576,21 @@ impl Window {
     }
 
     /// Everything is saved, or given up: go.
-    fn leave(&self) {
+    fn leave(self: &Rc<Self>) {
         self.leaving.set(true);
+        if self.updates.ends_sign_in() {
+            // The server may take a moment.
+            self.window.set_visible(false);
+            let w = self.clone();
+            glib::spawn_future_local(async move {
+                w.finish_servers().await;
+                w.leave();
+            });
+            return;
+        }
+        if let Some(server) = self.updates.next_server() {
+            self.choose_server(&server);
+        }
         self.updates.leave();
         self.end_beside();
         self.window.destroy();
@@ -2602,6 +2651,7 @@ impl Window {
         new_contact.connect_activate(move |_, _| {
             w.edit_contact(None, contacts::Start::default(), Rc::new(|| {}));
         });
+        new_contact.set_enabled(self.core.offers("carddav.createContact"));
         self.window.add_action(&new_contact);
 
         let w = self.clone();
@@ -2680,6 +2730,7 @@ impl Window {
         preferences.connect_activate(move |_, _| w.preferences_on(""));
         self.window.add_action(&preferences);
 
+        self.action("servers", |w| w.preferences_on("servers"));
         self.action("quit", |w| w.quit());
         self.action("whats-new", |w| w.whats_new());
         self.action("shortcuts", |w| w.show_shortcuts());
@@ -3393,6 +3444,7 @@ fn main_menu() -> gio::Menu {
     let app = gio::Menu::new();
     app.append(Some("Command Palette"), Some("win.palette"));
     app.append(Some("Preferences"), Some("win.preferences"));
+    app.append(Some("Meron Servers"), Some("win.servers"));
     app.append(Some("Keyboard Shortcuts"), Some("win.shortcuts"));
     app.append(Some("What's New"), Some("win.whats-new"));
     // Left out where the app has no say in its updates (see wire_updates).

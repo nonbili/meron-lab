@@ -8,7 +8,6 @@ use gtk::glib;
 use serde_json::{Value, json};
 use std::path::Path;
 use std::rc::Rc;
-use std::sync::Arc;
 
 pub struct Startup {
     /// The app, or the page over it.
@@ -16,7 +15,7 @@ pub struct Startup {
     /// For what the page has to say, the app's own being hidden.
     pub notices: adw::ToastOverlay,
     page: adw::StatusPage,
-    core: Arc<Core>,
+    core: Rc<Core>,
 }
 
 /// A page with `choices` below what it says.
@@ -33,7 +32,7 @@ fn fill(page: &adw::StatusPage, icon: &str, title: &str, body: &str, choices: &[
     page.set_child(Some(&row));
 }
 
-fn button(label: &str, suggested: bool) -> gtk::Button {
+pub fn button(label: &str, suggested: bool) -> gtk::Button {
     let button = gtk::Button::builder()
         .label(label)
         .use_underline(true)
@@ -57,7 +56,7 @@ fn closing(label: &str) -> gtk::Button {
 }
 
 impl Startup {
-    pub fn new(app: &impl IsA<gtk::Widget>, core: Arc<Core>) -> Rc<Startup> {
+    pub fn new(app: &impl IsA<gtk::Widget>, core: Rc<Core>) -> Rc<Startup> {
         let page = adw::StatusPage::new();
         // The window's own header bars are hidden with the app.
         let framed = adw::ToolbarView::new();
@@ -82,7 +81,7 @@ impl Startup {
         self.screens.set_visible_child_name("app");
     }
 
-    fn show(&self, icon: &str, title: &str, body: &str, choices: &[&gtk::Button]) {
+    pub fn show(&self, icon: &str, title: &str, body: &str, choices: &[&gtk::Button]) {
         fill(&self.page, icon, title, body, choices);
         self.screens.set_visible_child_name("page");
     }

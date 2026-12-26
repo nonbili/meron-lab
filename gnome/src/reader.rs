@@ -20,7 +20,6 @@ use gtk::{gdk, gio, glib};
 use serde_json::{Value, json};
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
-use std::sync::Arc;
 use webkit::prelude::*;
 
 /// Where a mail's HTML is loaded from, so the `/media/<key>` addresses the
@@ -577,7 +576,10 @@ impl Window {
                     }
                 }),
                 save: Rc::new(move |key: &str, name: &str| saver.save_attachment(key, name)),
-                file: Rc::new(move |key: &str| keeper.core.profile.media_file(key)),
+                file: Rc::new(move |key: &str| {
+                    let (core, key) = (keeper.core.clone(), key.to_string());
+                    Box::pin(async move { core.fetch_media(&key).await.ok() })
+                }),
                 tell: Rc::new(move |text: &str| teller.toasts.add_toast(adw::Toast::new(text))),
                 contact: {
                     let w = self.clone();
@@ -930,7 +932,9 @@ impl Window {
         let save = round_button("document-save-symbolic", "Save as File…");
         let (w, all) = (self.clone(), as_shown);
         save.connect_clicked(move |_| w.save_messages(&all()));
-        tools.push(("saveEml", save));
+        if self.core.offers("messages.saveRaw") {
+            tools.push(("saveEml", save));
+        }
         let window = round_button("window-new-symbolic", "Open in New Window");
         let (w, of, name) = (self.clone(), ids.clone(), subject.to_string());
         window.connect_clicked(move |_| w.open_in_window(&of, &name, starred, place));
@@ -1879,7 +1883,7 @@ impl Window {
         let mut wanted = Vec::new();
         for file in draft["attachments"].as_array().into_iter().flatten() {
             let key = str_of(file, "key");
-            let Some(source) = self.core.profile.media_file(&key) else {
+            let Ok(source) = self.core.fetch_media(&key).await else {
                 self.say("A file of this draft isn't on this computer, so it can't be edited here");
                 return false;
             };
@@ -1985,11 +1989,10 @@ impl Window {
     /// Save an attachment where the user picks, copied from the file the core
     /// keeps for it.
     pub fn save_attachment(self: &Rc<Self>, key: &str, filename: &str) {
-        let Some(source) = self.core.profile.media_file(key) else {
-            self.toasts
-                .add_toast(adw::Toast::new("This attachment isn't available"));
-            return;
-        };
+        if self.core.media_file(key).is_none() {
+            return self.say("This attachment isn't available");
+        }
+        let key = key.to_string();
         let dialog = gtk::FileDialog::builder()
             .initial_name(filename)
             .modal(true)
@@ -2002,6 +2005,10 @@ impl Window {
                 // Nothing chosen: the dialog was canceled.
                 let Ok(target) = chosen else { return };
                 glib::spawn_future_local(async move {
+                    let source = match w.core.fetch_media(&key).await {
+                        Ok(source) => source,
+                        Err(err) => return w.say(&err),
+                    };
                     let (copy, _progress) = gio::File::for_path(&source).copy_future(
                         &target,
                         gio::FileCopyFlags::OVERWRITE,
@@ -2324,7 +2331,7 @@ impl Window {
 
 /// Serve the attachment files to the web views showing mail, at
 /// meron-media://mail/media/<key>. Set up once, the first time it's needed.
-pub fn serve_media(core: &Arc<Core>) {
+pub fn serve_media(core: &Rc<Core>) {
     thread_local!(static SERVING: Cell<bool> = const { Cell::new(false) });
     if SERVING.replace(true) {
         return;
@@ -2338,23 +2345,28 @@ pub fn serve_media(core: &Arc<Core>) {
             .path()
             .map(|path| path.to_string())
             .unwrap_or_default();
-        let file = path
-            .strip_prefix("/media/")
-            .and_then(|key| core.profile.media_file(key));
-        match file.and_then(|file| std::fs::read(file).ok()) {
-            Some(data) => {
-                let (kind, _) = gio::content_type_guess(Some(path.as_str()), Some(data.as_slice()));
-                let mime = gio::content_type_get_mime_type(&kind);
-                let length = data.len() as i64;
-                let stream = gio::MemoryInputStream::from_bytes(&glib::Bytes::from_owned(data));
-                request.finish(&stream, length, mime.as_deref());
+        let (core, request) = (core.clone(), request.clone());
+        glib::spawn_future_local(async move {
+            let file = match path.strip_prefix("/media/") {
+                Some(key) => core.fetch_media(key).await.ok(),
+                None => None,
+            };
+            match file.and_then(|file| std::fs::read(file).ok()) {
+                Some(data) => {
+                    let (kind, _) =
+                        gio::content_type_guess(Some(path.as_str()), Some(data.as_slice()));
+                    let mime = gio::content_type_get_mime_type(&kind);
+                    let length = data.len() as i64;
+                    let stream = gio::MemoryInputStream::from_bytes(&glib::Bytes::from_owned(data));
+                    request.finish(&stream, length, mime.as_deref());
+                }
+                None => {
+                    let mut missing =
+                        glib::Error::new(gio::IOErrorEnum::NotFound, "No such attachment");
+                    request.finish_error(&mut missing);
+                }
             }
-            None => {
-                let mut missing =
-                    glib::Error::new(gio::IOErrorEnum::NotFound, "No such attachment");
-                request.finish_error(&mut missing);
-            }
-        }
+        });
     });
 }
 

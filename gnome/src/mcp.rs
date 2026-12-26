@@ -862,7 +862,9 @@ impl Window {
     /// Read who may use the server, and start it if it is on. Called once
     /// this app has the accounts to itself.
     pub fn start_assistants(self: &Rc<Self>) {
-        if self.assistants.running() {
+        // Theirs are the accounts of this computer; a server has its own way
+        // for assistants.
+        if self.assistants.running() || self.server().is_some() {
             return;
         }
         let read = match std::fs::read_to_string(self.assistants_file()) {

@@ -177,7 +177,8 @@ impl Window {
         if let Some(translate) = self.translate_choice(message) {
             items.push(("Translate", translate));
         }
-        if crate::message_window::raw_of(message).is_some() {
+        if crate::message_window::raw_of(message).is_some() && self.core.offers("messages.saveRaw")
+        {
             items.push(("View Source", run(Window::view_source)));
             items.push(("Save as File…", run(Window::save_message)));
         }

@@ -280,16 +280,15 @@ impl Window {
             };
             (text, Rc::new(run))
         };
-        let more = ask::menu(
-            "view-more-symbolic",
-            "More Actions",
-            vec![
-                choice("Select All", |w| w.pick_all()),
-                choice("Mark as Unread", |w| w.do_to_picks(Deed::Read(false))),
-                choice("Unstar", |w| w.do_to_picks(Deed::Star(false))),
-                choice("Save as Files…", |w| w.save_picks()),
-            ],
-        );
+        let mut choices = vec![
+            choice("Select All", |w| w.pick_all()),
+            choice("Mark as Unread", |w| w.do_to_picks(Deed::Read(false))),
+            choice("Unstar", |w| w.do_to_picks(Deed::Star(false))),
+        ];
+        if self.core.offers("messages.saveRaw") {
+            choices.push(choice("Save as Files…", |w| w.save_picks()));
+        }
+        let more = ask::menu("view-more-symbolic", "More Actions", choices);
         picks.more.append(&more);
     }
 
@@ -836,7 +835,10 @@ impl Window {
             open.insert(0, tab);
         }
         let role = str_of(thread, "folder_role");
-        let mut places = vec![("Save as File…", run(|w, t| w.save_threads(vec![t.clone()])))];
+        let mut places = Vec::new();
+        if self.core.offers("messages.saveRaw") {
+            places.push(("Save as File…", run(|w, t| w.save_threads(vec![t.clone()]))));
+        }
         if place.archivable {
             places.push(("Archive", run(|w, t| w.do_to(t, None, Deed::Archive))));
         }

@@ -6,7 +6,9 @@ use crate::compose::{address_name, bare_address, split_addresses};
 use adw::prelude::*;
 use gtk::{gio, glib};
 use serde_json::Value;
+use std::cell::RefCell;
 use std::path::PathBuf;
+use std::pin::Pin;
 use std::rc::Rc;
 
 /// Someone in the conversation, by the name and address they were seen with.
@@ -80,7 +82,7 @@ fn text(value: &Value, key: &str) -> String {
 
 type Save = Rc<dyn Fn(&str, &str)>;
 type ToPerson = Rc<dyn Fn(&str, &str)>;
-type FileAt = Rc<dyn Fn(&str) -> Option<PathBuf>>;
+type FileAt = Rc<dyn Fn(&str) -> Pin<Box<dyn Future<Output = Option<PathBuf>>>>>;
 
 /// What the panel does outside itself.
 pub struct Actions {
@@ -88,7 +90,7 @@ pub struct Actions {
     pub show: Rc<dyn Fn(&str)>,
     /// Saves the file under `key` as `name`.
     pub save: Save,
-    /// Where the file under `key` is, if it is on this computer.
+    /// Where the file under `key` is, once it is on this computer.
     pub file: FileAt,
     /// Says something briefly.
     pub tell: Rc<dyn Fn(&str)>,
@@ -359,6 +361,8 @@ fn picture(id: &str, file: &Value, actions: &Actions) -> gtk::Widget {
     let key = text(file, "key");
     let name = text(file, "filename");
     let path = (actions.file)(&key);
+    let launching: Rc<RefCell<Option<std::path::PathBuf>>> = Rc::default();
+    let found = launching.clone();
     let tile = gtk::Overlay::new();
     // A placeholder until the thumbnail is read, off the main thread, so a
     // conversation of large photos does not hold up the panel.
@@ -375,46 +379,46 @@ fn picture(id: &str, file: &Value, actions: &Actions) -> gtk::Widget {
         .build();
     open.add_css_class("flat");
     open.add_css_class("details-picture");
-    if let Some(path) = path {
-        let launching = path.clone();
-        open.connect_clicked(move |button| {
-            let window = button.root().and_downcast::<gtk::Window>();
-            gtk::FileLauncher::new(Some(&gio::File::for_path(&launching))).launch(
-                window.as_ref(),
-                gio::Cancellable::NONE,
-                |_| {},
-            );
-        });
-        let (stack, button) = (shown.downgrade(), open.downgrade());
-        glib::spawn_future_local(async move {
-            // Twice the tile, for scaled displays.
-            let loaded = gio::spawn_blocking(move || thumbnail(&path, 160));
-            let loaded = loaded.await.ok().flatten();
-            let (Some(stack), Some(button)) = (stack.upgrade(), button.upgrade()) else {
-                return;
-            };
-            let child: gtk::Widget = match loaded {
-                Some(texture) => {
-                    button.set_sensitive(true);
-                    gtk::Picture::builder()
-                        .paintable(&texture)
-                        .content_fit(gtk::ContentFit::Cover)
-                        .can_shrink(true)
-                        .build()
-                        .upcast()
-                }
-                None => gtk::Image::from_icon_name("image-missing-symbolic").upcast(),
-            };
-            stack.add_named(&child, Some("shown"));
-            stack.set_visible_child(&child);
-        });
-    } else {
-        shown.add_named(
-            &gtk::Image::from_icon_name("image-missing-symbolic"),
-            Some("shown"),
+    open.connect_clicked(move |button| {
+        let Some(path) = launching.borrow().clone() else {
+            return;
+        };
+        let window = button.root().and_downcast::<gtk::Window>();
+        gtk::FileLauncher::new(Some(&gio::File::for_path(path))).launch(
+            window.as_ref(),
+            gio::Cancellable::NONE,
+            |_| {},
         );
-        shown.set_visible_child_name("shown");
-    }
+    });
+    let (stack, button) = (shown.downgrade(), open.downgrade());
+    glib::spawn_future_local(async move {
+        let loaded = match path.await {
+            Some(path) => {
+                found.replace(Some(path.clone()));
+                // Twice the tile, for scaled displays.
+                let loaded = gio::spawn_blocking(move || thumbnail(&path, 160));
+                loaded.await.ok().flatten()
+            }
+            None => None,
+        };
+        let (Some(stack), Some(button)) = (stack.upgrade(), button.upgrade()) else {
+            return;
+        };
+        let child: gtk::Widget = match loaded {
+            Some(texture) => {
+                button.set_sensitive(true);
+                gtk::Picture::builder()
+                    .paintable(&texture)
+                    .content_fit(gtk::ContentFit::Cover)
+                    .can_shrink(true)
+                    .build()
+                    .upcast()
+            }
+            None => gtk::Image::from_icon_name("image-missing-symbolic").upcast(),
+        };
+        stack.add_named(&child, Some("shown"));
+        stack.set_visible_child(&child);
+    });
     tile.set_child(Some(&open));
     let back = show_button(id, actions);
     back.set_halign(gtk::Align::End);

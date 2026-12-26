@@ -175,7 +175,7 @@ impl Window {
             });
             list.append(&check);
         };
-        add(String::new(), "On This Computer", "");
+        add(String::new(), self.kept_here(), "");
         for calendar in self.panels.calendars.borrow().iter() {
             add(
                 str_of(calendar, "id"),
@@ -210,8 +210,12 @@ impl Window {
         if !self.panels.calendars.borrow().is_empty() {
             item("Sync Now", |w| w.sync_calendars());
         }
-        item("Import…", |w| w.import_calendar());
-        item("Export…", |w| w.export_some_calendar());
+        if self.core.offers("calendar.importIcs") {
+            item("Import…", |w| w.import_calendar());
+        }
+        if self.core.offers("calendar.exportIcs") {
+            item("Export…", |w| w.export_some_calendar());
+        }
         item("Calendar Accounts…", |w| w.preferences_on("calendars"));
         menu
     }

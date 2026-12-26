@@ -440,10 +440,14 @@ impl Window {
         if key.is_empty() {
             avatar.set_custom_image(None::<&gtk::gdk::Texture>);
         }
-        if let Some(file) = self.core.profile.media_file(key) {
+        if self.core.media_file(key).is_some() {
+            let core = self.core.clone();
             let (known, shown) = (self.chats.avatars.clone(), avatar.downgrade());
             let key = key.to_string();
             glib::spawn_future_local(async move {
+                let Some(file) = core.fetch_picture(&key).await else {
+                    return;
+                };
                 let read = gio::spawn_blocking(move || crate::details::thumbnail(&file, AVATAR));
                 let Some(picture) = read.await.ok().flatten() else {
                     return;

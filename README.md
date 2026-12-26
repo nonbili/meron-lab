@@ -77,10 +77,19 @@ MERON_PROFILE=meron-gnome ./meron-gnome-linux-amd64.AppImage
 - End-to-end OpenPGP encryption
 - Sync of settings between devices
 - Optional access for AI assistants over MCP, allowed per account
+- Mail kept on a [Meron server](https://github.com/nonbili/meron/tree/main/server)
+  instead of this computer: sign in under "Meron Servers" in the main menu
 
 It has nearly everything Meron's desktop app has; see the
 [full comparison](docs/features.md). Not there yet: languages other than
 English.
+
+With a server open, the app offers what the server does. Feeds, encryption,
+sync between devices, CalDAV and CardDAV accounts, local folders and access for
+AI assistants work only with this computer's mail. Accounts that sign in in the
+browser, such as Google's, are added on the server's web page. The app shows
+one of the two at a time: with a server open, this computer's own accounts raise
+no notifications.
 
 The tray icon shows where the desktop has a tray. GNOME needs an extension for
 that, such as

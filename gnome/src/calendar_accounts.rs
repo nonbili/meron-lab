@@ -152,14 +152,14 @@ impl Page {
             let list = |value: &Value| value.as_array().cloned().unwrap_or_default();
             let accounts = list(&accounts["accounts"]);
             let tasks = list(&tasks["accounts"]);
-            let groups = [
-                this.defaults(&w, &prefs["prefs"]),
-                this.accounts(&w, &accounts, &tasks),
-            ];
+            let mut groups = vec![this.defaults(&w, &prefs["prefs"])];
+            if w.core.offers("caldav.add") {
+                groups.push(this.accounts(&w, &accounts, &tasks));
+            }
             for group in &groups {
                 page.add(group);
             }
-            this.groups.replace(groups.to_vec());
+            this.groups.replace(groups);
         });
     }
 
@@ -243,7 +243,7 @@ impl Page {
         });
         group.add(&add);
         let mut ids = vec![String::new()];
-        let mut names = vec!["On This Computer".to_string()];
+        let mut names = vec![w.kept_here().to_string()];
         for calendar in w.panels.calendars.borrow().iter() {
             if calendar["writable"] == true {
                 ids.push(str_of(calendar, "id"));

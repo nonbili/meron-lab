@@ -66,7 +66,7 @@ impl Window {
         }
     }
 
-    fn remind(&self, reminder: &Value) {
+    pub fn remind(&self, reminder: &Value) {
         let Some(app) = self.window.application() else {
             return;
         };

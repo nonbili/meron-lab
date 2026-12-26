@@ -448,7 +448,7 @@ impl Window {
             }
             groups.push(group);
         }
-        if cards.is_empty() {
+        if cards.is_empty() && self.core.offers("carddav.createContact") {
             let group = adw::PreferencesGroup::new();
             let save = adw::ButtonRow::builder()
                 .title("Save to Address Book…")

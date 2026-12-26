@@ -54,6 +54,17 @@ cargo test --locked
 cargo clippy --locked --all-targets -- -D warnings
 ```
 
+One more test needs a running
+[meron-server](https://github.com/nonbili/meron/tree/main/server) whose mail
+server has the user `alice@mail.test` with the password `testpass`, as Meron's
+end-to-end tests set one up. It sends mail and drafts to that user:
+
+```sh
+MERON_KEYRING=file MERON_TEST_SERVER=http://127.0.0.1:8080 \
+  MERON_TEST_CORE="$PWD/../../meron/meron-core/target/debug/meron-core" \
+  cargo test --locked -- --ignored a_real_server
+```
+
 To check staged Rust formatting and whitespace before committing, run
 `git config core.hooksPath .githooks` from the lab root.
 

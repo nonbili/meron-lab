@@ -32,7 +32,18 @@ impl Window {
         if !lost && provider.is_some() {
             return None;
         }
+        // Where they are is up to whoever runs the server.
+        let set_there = self
+            .server()
+            .is_some_and(|server| server.has_own_mailboxes());
         let group = adw::PreferencesGroup::new();
+        if let Some(name) = provider.filter(|_| !self.core.offers("oauth.authorizeUrl")) {
+            group.set_title("Signed Out");
+            group.set_description(Some(&format!(
+                "Sign in with {name} again on the server's web page."
+            )));
+            return Some(group);
+        }
         let row = if lost {
             let synced = account["from_sync"] == true;
             let row = adw::ButtonRow::builder()
@@ -56,14 +67,19 @@ impl Window {
                     "This account came from another device without its password. Sign in here to \
                      get its mail."
                 }
+                _ if self.server().is_some() => "Its password is missing from the server.",
                 _ => "Its password is missing from this computer.",
             }));
             row.upcast::<gtk::Widget>()
         } else {
             let row = adw::ActionRow::builder()
-                .title("Servers")
-                .subtitle(server_summary(account))
                 .use_markup(false)
+                .title(if set_there { "Password" } else { "Servers" })
+                .subtitle(if set_there {
+                    String::new()
+                } else {
+                    server_summary(account)
+                })
                 .activatable(true)
                 .build();
             row.add_suffix(&gtk::Image::from_icon_name("go-next-symbolic"));
@@ -186,7 +202,14 @@ impl Window {
             &account["smtp_port"],
             &starttls("smtp_starttls"),
         );
-        let servers = adw::PreferencesGroup::builder().title("Servers").build();
+        let set_there = self
+            .server()
+            .is_some_and(|server| server.has_own_mailboxes());
+        user.set_visible(!set_there);
+        let servers = adw::PreferencesGroup::builder()
+            .title("Servers")
+            .visible(!set_there)
+            .build();
         for row in [
             imap.host.upcast_ref::<gtk::Widget>(),
             imap.port.upcast_ref(),
@@ -198,7 +221,11 @@ impl Window {
         let (w, over, id) = (self.clone(), dialog.downgrade(), id.to_string());
         let (typed, typed_user) = (password.clone(), user.clone());
         let (form, done) = feeds::form(
-            if lost { "Sign In" } else { "Servers" },
+            match (lost, set_there) {
+                (true, _) => "Sign In",
+                (false, true) => "Password",
+                (false, false) => "Servers",
+            },
             if lost { "Sign In" } else { "Save" },
             &[&who, &servers],
             move || {

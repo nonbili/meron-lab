@@ -107,7 +107,18 @@ impl Window {
         let (w, key, name) = (Rc::downgrade(self), key.to_string(), name.to_string());
         drag.connect_prepare(move |_, _, _| {
             let w = w.upgrade()?;
-            let source = w.core.profile.media_file(&key)?;
+            let source = w.core.media_file(&key)?;
+            if w.core.is_elsewhere(&key) {
+                // A drag can't wait for it.
+                let (w, key) = (w.clone(), key.clone());
+                glib::spawn_future_local(async move {
+                    w.say("Downloading the file. Drag it again in a moment.");
+                    if let Err(err) = w.core.fetch_media(&key).await {
+                        w.say(&err);
+                    }
+                });
+                return None;
+            }
             // Under its own name, for this one drag.
             let root = w.core.profile.opened_files(&key);
             let copy = copy_out(&source, &root, &name).ok()?;
@@ -121,20 +132,18 @@ impl Window {
     /// Open an attachment in its app, or offer to save one of a type that
     /// isn't safe to open from mail.
     pub fn open_attachment(self: &Rc<Self>, key: &str, name: &str) {
-        let source = self.core.profile.media_file(key);
-        let Some(source) = source else {
-            self.toasts
-                .add_toast(adw::Toast::new("This attachment isn't available"));
-            return;
-        };
         // The key's extension is the one the core took from the mail.
         if !openable(name) || !openable(key) {
             self.save_attachment(key, name);
             return;
         }
         let root = self.core.profile.opened_files(key);
-        let (w, name) = (self.clone(), name.to_string());
+        let (w, key, name) = (self.clone(), key.to_string(), name.to_string());
         glib::spawn_future_local(async move {
+            let source = match w.core.fetch_media(&key).await {
+                Ok(source) => source,
+                Err(err) => return w.say(&err),
+            };
             let copied = gio::spawn_blocking(move || {
                 if let Some(cutoff) = SystemTime::now().checked_sub(KEPT_OPEN) {
                     prune(&root, cutoff);

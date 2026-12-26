@@ -211,6 +211,7 @@ than the core, so other frontends can't use it as it is
 | Choose the app icon ⚙ | ✓ | – | – |
 | Choose the title bar style ⚙ | ✓ | – | – |
 | Light and dark appearance ⚙ | ✓ | ✓ | – |
+| Open the mail kept on a Meron server ⚙ | ✓ | ✓ | – |
 | Let AI assistants work with your mail (MCP) ⚙ | ✓ | ✓ | – |
 
 ## Not yet listed
@@ -224,7 +225,7 @@ belongs to a feature there, or under `infrastructure`.
 | `app.holdQuit` | ✓ | – | – |
 | `calendar.get` | ✓ | – | ✓ |
 | `eml.read` | – | ✓ | – |
-| `gateway.streamOpened` | ✓ | – | ✓ |
+| `gateway.streamOpened` | ✓ | ✓ | ✓ |
 | `mail.readAttachment` | – | – | ✓ |
 | `mail.search` | ✓ | – | ✓ |
 | `mail.setMuted` | ✓ | – | ✓ |
@@ -237,13 +238,10 @@ belongs to a feature there, or under `infrastructure`.
 | `oauth.gmailPollProfile` | ✓ | – | – |
 | `oauth.outlookBegin` | ✓ | – | ✓ |
 | `oauth.outlookPollProfile` | ✓ | – | – |
-| `profile.addServer` | ✓ | – | – |
-| `profile.list` | ✓ | – | – |
-| `profile.remove` | ✓ | – | – |
-| `profile.rename` | ✓ | – | – |
-| `profile.serverInfo` | ✓ | – | – |
-| `profile.switch` | ✓ | – | – |
-| `reminder.due` | ✓ | – | – |
+| `reminder.due` | ✓ | ✓ | – |
+| `server.tokenDelete` | – | ✓ | – |
+| `server.tokenGet` | – | ✓ | – |
+| `server.tokenSet` | – | ✓ | – |
 | `system.openURL` | ✓ | – | – |
 | `tags.list` | – | ✓ | – |
 | `translate.html` | ✓ | – | – |
@@ -256,4 +254,4 @@ belongs to a feature there, or under `infrastructure`.
 
 | | Desktop & Web | GNOME | Mobile |
 |---|:---:|:---:|:---:|
-| Features supported | 140 of 143 | 140 of 143 | 114 of 143 |
+| Features supported | 141 of 144 | 141 of 144 | 114 of 144 |

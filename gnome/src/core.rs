@@ -5,14 +5,22 @@
 //!   response: {"id":<u64>,"result":<json>} or {"id":<u64>,"error":{"message":<str>}}
 //!   event:    {"event":<str>,"detail":<json>}
 //!
+//! With a Meron server open (see server.rs), calls go to it instead, but for
+//! what is this computer's own. The core runs all the same: it has the way in
+//! to the server in its keyring.
+//!
 //! Calls are async so the GTK main loop never waits on the core: a reader
 //! thread hands each response to the call that is awaiting it.
 
+use super::server::Server;
+use super::server_calls::is_local;
+use super::server_profiles::ServerProfiles;
 use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Component, Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, Stdio};
+use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -24,8 +32,12 @@ pub const STOPPED: &str = "core.stopped";
 pub struct Core {
     /// The profile the core works on, for the files it keeps beside it.
     pub profile: Profile,
-    /// What the core announces on its own, as (event, detail).
+    /// The server whose mail is open; none for this computer's.
+    pub server: Option<Server>,
+    /// What the core, or the server, announces on its own, as (event, detail).
     pub events: async_channel::Receiver<(String, Value)>,
+    /// Weak: the channel ends with the core.
+    announcing: async_channel::WeakSender<(String, Value)>,
     child: Mutex<Child>,
     stdin: Mutex<ChildStdin>,
     next_id: AtomicU64,
@@ -38,6 +50,12 @@ pub struct Core {
 /// What the core answers while it still waits to open the store.
 fn answered_early(method: &str) -> bool {
     matches!(method, "store.askOtherToQuit" | "store.openNewer")
+}
+
+/// What this computer's core announces that matters with a server open too:
+/// the rest is of the mail that isn't shown.
+fn is_of_the_app(event: &str) -> bool {
+    event == "ready" || event == "app.quitRequested" || event.starts_with("core.")
 }
 
 /// The core to run: `MERON_CORE_BIN` when set. A development build then takes
@@ -67,7 +85,10 @@ fn installed(exe: &Path) -> PathBuf {
 
 impl Core {
     /// Start the core at `bin` (see `binary`) on the given profile.
-    pub fn start(bin: &Path, profile: Profile) -> std::io::Result<Arc<Core>> {
+    pub fn start(bin: &Path, profile: Profile) -> std::io::Result<Rc<Core>> {
+        let server = ServerProfiles::new(profile.folder())
+            .active()
+            .map(|server| Server::new(server, profile.folder(), &profile.media));
         let mut child = Command::new(bin)
             .env("MERON_CORE_DB", &profile.db)
             .env("MERON_MEDIA_DIR", &profile.media)
@@ -87,6 +108,7 @@ impl Core {
 
         let reader_pending = pending.clone();
         let (announce, events) = async_channel::unbounded();
+        let (announcing, elsewhere) = (announce.downgrade(), server.is_some());
         let (up, starting) = async_channel::bounded::<()>(1);
         std::thread::spawn(move || {
             for line in BufReader::new(stdout).lines() {
@@ -98,6 +120,9 @@ impl Core {
                     if let Some(event) = message.get("event").and_then(Value::as_str) {
                         if matches!(event, "ready" | "core.fatal") {
                             up.close();
+                        }
+                        if elsewhere && !is_of_the_app(event) {
+                            continue;
                         }
                         let detail = message.get("detail").cloned().unwrap_or(Value::Null);
                         let _ = announce.send_blocking((event.to_string(), detail));
@@ -125,9 +150,11 @@ impl Core {
             let _ = announce.send_blocking((STOPPED.to_string(), Value::Null));
         });
 
-        Ok(Arc::new(Core {
+        Ok(Rc::new(Core {
             profile,
+            server,
             events,
+            announcing,
             child: Mutex::new(child),
             stdin: Mutex::new(stdin),
             next_id: AtomicU64::new(1),
@@ -137,6 +164,62 @@ impl Core {
     }
 
     pub async fn call(&self, method: &str, params: Value) -> Result<Value, String> {
+        match &self.server {
+            Some(server) if !is_local(method) => server.call(self, method, params).await,
+            _ => self.call_here(method, params).await,
+        }
+    }
+
+    /// Whether `method` can be asked for: a server does less than the core.
+    pub fn offers(&self, method: &str) -> bool {
+        self.server
+            .as_ref()
+            .is_none_or(|server| server.offers(method))
+    }
+
+    /// Tell the app of something as the core does.
+    pub fn announce(&self, event: &str, detail: Value) {
+        if let Some(announcing) = self.announcing.upgrade() {
+            let _ = announcing.try_send((event.to_string(), detail));
+        }
+    }
+
+    /// Where the file of an attachment key is. One of a server's is there
+    /// only once it is fetched (see `fetch_media`).
+    pub fn media_file(&self, key: &str) -> Option<PathBuf> {
+        match &self.server {
+            // Those of a message file opened here are read by this core.
+            Some(server) if !key.starts_with("_eml/") => server.path_of(key),
+            _ => self.profile.media_file(key),
+        }
+    }
+
+    /// The same, with the file brought here first if a server has it.
+    pub async fn fetch_media(&self, key: &str) -> Result<PathBuf, String> {
+        match &self.server {
+            Some(server) if !key.starts_with("_eml/") => server.fetch(self, key).await,
+            _ => self
+                .profile
+                .media_file(key)
+                .ok_or_else(|| "This attachment isn't available".into()),
+        }
+    }
+
+    /// The same for a picture to show; none that can't be had.
+    pub async fn fetch_picture(&self, key: &str) -> Option<PathBuf> {
+        match &self.server {
+            Some(server) => server.fetch_picture(self, key).await,
+            None => self.profile.media_file(key),
+        }
+    }
+
+    /// Whether `key` is a server's file that isn't on this computer yet.
+    pub fn is_elsewhere(&self, key: &str) -> bool {
+        self.server.is_some() && self.media_file(key).is_some_and(|path| !path.exists())
+    }
+
+    /// Ask this computer's core, whatever is open.
+    pub async fn call_here(&self, method: &str, params: Value) -> Result<Value, String> {
         if !answered_early(method) {
             // Nothing is ever sent: this ends as the channel is closed.
             let _ = self.starting.recv().await;
@@ -184,6 +267,18 @@ pub struct Profile {
 const USER_MEDIA_KINDS: [&str; 3] = ["avatars", "wallpapers", "outgoing"];
 
 impl Profile {
+    /// One for a test, all of it in `dir`.
+    #[cfg(test)]
+    pub fn in_folder(dir: &Path) -> Profile {
+        Profile {
+            db: dir.join("meron.db"),
+            media: dir.join("cache/attachments"),
+            secure_media: dir.join("secure-media"),
+            user_media: dir.join("media"),
+            window_state: dir.join("gnome-window.json"),
+        }
+    }
+
     pub fn named(name: &str) -> Profile {
         let home = PathBuf::from(std::env::var_os("HOME").unwrap_or_default());
         let config = std::env::var_os("XDG_CONFIG_HOME")
@@ -273,6 +368,11 @@ impl Profile {
             return self.secure_media.join(folder);
         }
         self.media.with_file_name(folder)
+    }
+
+    /// Remove the files fetched from a server under a sign-in that ended.
+    pub fn forget_server_files(&self, token_key: &str) {
+        crate::server::forget_files(&self.media, token_key);
     }
 
     /// Where the tray icon's files are, for the desktop to read.
@@ -375,13 +475,7 @@ echo '{"id":2,"result":"listed"}'
 "#;
         std::fs::write(&bin, script).unwrap();
         std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
-        let profile = Profile {
-            db: dir.join("meron.db"),
-            media: dir.join("cache/attachments"),
-            secure_media: dir.join("secure-media"),
-            user_media: dir.join("media"),
-            window_state: dir.join("gnome-window.json"),
-        };
+        let profile = Profile::in_folder(&dir);
         let core = Core::start(&bin, profile).unwrap();
         let context = gtk::glib::MainContext::new();
         let (listing, opening) = (core.clone(), core.clone());

@@ -537,7 +537,17 @@ impl Window {
             ("contacts", "Contacts", "carddav google address books"),
             ("encryption", "Encryption", "openpgp keys sign keyserver"),
             ("sync", "Sync", "devices join code"),
+            ("servers", "Servers", "meron server switch sign in"),
         ] {
+            // Left out of the settings as well.
+            let needs = match page {
+                "encryption" => "pgp.account.state",
+                "sync" => "sync.status",
+                _ => "app.prefsGet",
+            };
+            if !self.core.offers(needs) {
+                continue;
+            }
             all.push(
                 doing(
                     &format!("Preferences: {name}"),

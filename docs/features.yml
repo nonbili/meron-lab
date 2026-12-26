@@ -498,6 +498,9 @@ sections:
       - id: app.appearance
         title: Light and dark appearance
         commands: [system.appearance, window.setAppearance]
+      - id: app.server
+        title: Open the mail kept on a Meron server
+        commands: [profile.list, profile.addServer, profile.serverInfo, profile.switch, profile.rename, profile.remove]
       - id: app.mcp
         title: Let AI assistants work with your mail (MCP)
         commands: [mcp.status, mcp.enable, mcp.clientSave, mcp.pending, mcp.resolve]

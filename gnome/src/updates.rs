@@ -2,6 +2,7 @@
 //! and it is downloaded and installed only when asked for.
 
 use super::here::{DISMISSED_UPDATE, UPDATE_CHECKS};
+use super::server_profiles::ServerProfile;
 use super::update_install::{Asset, Channel, is_newer, offered, proxy_address, start_after_exit};
 use super::{Window, label};
 use adw::prelude::*;
@@ -52,6 +53,11 @@ pub struct Updates {
     error: RefCell<String>,
     /// Installed, and to be started as this one ends.
     restart: Cell<bool>,
+    /// The server to start again with; empty for this computer's mail.
+    server: RefCell<Option<String>>,
+    /// A sign-in to end before the app goes, and whether its server leaves
+    /// the list with it.
+    ending: RefCell<Option<(ServerProfile, bool)>>,
     /// Counts the times automatic checks were turned on or off.
     schedule: Cell<u64>,
     /// One below the header bar of each view.
@@ -137,6 +143,8 @@ impl Updates {
             payload: RefCell::default(),
             error: RefCell::default(),
             restart: Cell::default(),
+            server: RefCell::default(),
+            ending: RefCell::default(),
             schedule: Cell::default(),
             banners: banners.collect(),
             page: RefCell::default(),
@@ -158,13 +166,49 @@ impl Updates {
         self.managed || self.supported()
     }
 
-    /// The new version is in place: start it once this one ended.
+    /// Have the app start again as it quits, with `server` open if given.
+    pub fn start_again(&self, server: Option<&str>) {
+        self.restart.set(true);
+        self.server.replace(server.map(String::from));
+    }
+
+    /// Have it end `profile`'s sign-in as it quits.
+    pub fn end_after(&self, profile: ServerProfile) {
+        self.ending.replace(Some((profile, false)));
+    }
+
+    /// The same for the server that is open, which leaves the list, and start
+    /// again with this computer's mail.
+    pub fn sign_out_after(&self, profile: ServerProfile) {
+        self.ending.replace(Some((profile, true)));
+        self.start_again(Some(""));
+    }
+
+    pub fn ends_sign_in(&self) -> bool {
+        self.ending.borrow().is_some()
+    }
+
+    pub fn ending(&self) -> Option<(ServerProfile, bool)> {
+        self.ending.take()
+    }
+
+    /// The server to open next, if another was chosen.
+    pub fn next_server(&self) -> Option<String> {
+        self.server.take()
+    }
+
+    /// Start the app once this one ended, if that was asked for: the new
+    /// version if one is in place.
     pub fn leave(&self) {
-        if self.restart.get()
-            && let Some(channel) = self.channel()
-            && let Err(err) = start_after_exit(&channel.program())
-        {
-            eprintln!("meron-gnome: cannot start the new version: {err}");
+        if !self.restart.get() {
+            return;
+        }
+        let program = match &self.channel {
+            Some(channel) => Ok(channel.program()),
+            None => std::env::current_exe(),
+        };
+        if let Err(err) = program.and_then(|program| start_after_exit(&program)) {
+            eprintln!("meron-gnome: cannot start again: {err}");
         }
     }
 }
@@ -291,7 +335,8 @@ impl Window {
     async fn fetch(&self, url: &str) -> Result<gio::InputStream, String> {
         // Not known, it isn't guessed: the proxy may be there for a reason.
         let read = json!({ "keys": ["proxy"] });
-        let prefs = self.core.call("app.prefsGet", read).await?;
+        // This computer's, whatever is open.
+        let prefs = self.core.call_here("app.prefsGet", read).await?;
         let resolver = match proxy_address(&prefs["prefs"]["proxy"]) {
             Some(proxy) => gio::SimpleProxyResolver::new(Some(&proxy), [] as [&str; 0]),
             None => gio::ProxyResolver::default(),
@@ -448,6 +493,16 @@ impl Window {
     /// in place, for whenever they quit.
     pub fn stay(&self) {
         self.quitting.set(false);
+        // One already replaced is of no use, and still ends as the app goes.
+        self.updates
+            .ending
+            .borrow_mut()
+            .take_if(|(_, remove)| *remove);
+        // Not for an update, there is none to go back to.
+        if self.updates.server.take().is_some() {
+            self.updates.restart.set(false);
+            return;
+        }
         if self.updates.restart.replace(false) {
             self.set_update_state(State::Ready, "");
         }

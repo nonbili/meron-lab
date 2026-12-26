@@ -84,9 +84,20 @@ impl Window {
         Some(mark)
     }
 
-    /// The picture at an address Meron keeps its own pictures by.
+    /// The picture at an address Meron keeps its own pictures by. One still on
+    /// a server is fetched, and announced once it is here.
     pub fn kept_picture(&self, url: &str) -> Option<gdk::Texture> {
-        let file = self.core.profile.media_file(url.strip_prefix("/media/")?)?;
+        let key = url.strip_prefix("/media/")?;
+        let file = self.core.media_file(key)?;
+        if self.core.is_elsewhere(key) {
+            let (core, key) = (self.core.clone(), key.to_string());
+            glib::spawn_future_local(async move {
+                if core.fetch_picture(&key).await.is_some() {
+                    core.announce(crate::server::PICTURED, Value::Null);
+                }
+            });
+            return None;
+        }
         gdk::Texture::from_filename(file).ok()
     }
 
@@ -130,6 +141,11 @@ impl Window {
             .css_classes(["flat"])
             .visible(avatar.custom_image().is_some())
             .build();
+        // A picture from here can't be put on a server.
+        if self.server().is_some() {
+            choose.set_visible(false);
+            row.set_visible(avatar.custom_image().is_some());
+        }
         row.add_suffix(&remove);
         row.add_suffix(&choose);
         let set = {
@@ -276,7 +292,7 @@ impl Window {
             let Some(w) = w.upgrade() else { return };
             let known = w.core.call("caldav.calendars", json!({})).await;
             let known = known.unwrap_or_default();
-            let mut names = vec!["Default".to_string(), "This Computer".to_string()];
+            let mut names = vec!["Default".to_string(), w.kept_here().to_string()];
             let mut values = vec![Value::Null, json!("")];
             for calendar in known["calendars"].as_array().into_iter().flatten() {
                 if calendar["writable"] == true {
@@ -344,8 +360,14 @@ impl Window {
     ) -> adw::ComboRow {
         let mut names = vec!["Plain".to_string()];
         names.extend(WALLPAPERS.iter().map(|(_, name)| name.to_string()));
-        names.push("Your Picture…".to_string());
-        let last = names.len() - 1;
+        let last = names.len();
+        // A picture from here can't be put on a server; one it has can stay.
+        let had = (self.server().is_some() && current["kind"] == "custom").then(|| current.clone());
+        if had.is_some() {
+            names.push("Your Picture".to_string());
+        } else if self.server().is_none() {
+            names.push("Your Picture…".to_string());
+        }
         let at = match current["kind"].as_str() {
             Some("custom") => last,
             Some("preset") => WALLPAPERS
@@ -356,11 +378,13 @@ impl Window {
         };
         let (w, id, set) = (Rc::downgrade(self), id.to_string(), Rc::new(set));
         ask::combo(title, "", &names, at, move |picked| {
-            let (w, id, set) = (w.upgrade(), id.clone(), set.clone());
+            let (w, id, set, had) = (w.upgrade(), id.clone(), set.clone(), had.clone());
             async move {
                 let Some(w) = w else { return false };
                 let wallpaper = if picked == 0 {
                     Value::Null
+                } else if let Some(had) = had.filter(|_| picked == last) {
+                    had
                 } else if picked == last {
                     match w.pick_picture(&id, "wallpapers", WALLPAPER_MAX).await {
                         Some(url) => json!({ "kind": "custom", "url": url }),
@@ -425,7 +449,9 @@ impl Window {
                 false,
             ));
         }
-        group.add(&self.wallpaper_row(account));
+        if self.core.offers("account.setChatWallpaper") {
+            group.add(&self.wallpaper_row(account));
+        }
         group
     }
 }

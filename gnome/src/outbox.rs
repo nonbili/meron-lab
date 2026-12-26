@@ -109,6 +109,17 @@ enum Act {
     Discard,
 }
 
+impl Act {
+    fn method(self) -> &'static str {
+        match self {
+            Act::SendNow => "scheduled.sendNow",
+            Act::Reschedule => "scheduled.reschedule",
+            Act::Restore => "scheduled.cancel",
+            Act::Dismiss | Act::Discard => "scheduled.dismiss",
+        }
+    }
+}
+
 fn acts(status: &str) -> &'static [Act] {
     match status {
         "queued" | "failed" => &[Act::SendNow, Act::Reschedule, Act::Restore],
@@ -169,6 +180,8 @@ pub fn send_later_button(w: &Rc<Window>, then: impl Fn(i64) + 'static) -> gtk::M
         .tooltip_text("Send Later")
         .popover(&popover)
         .css_classes(["flat"])
+        // A server that does nothing on its own can't send later.
+        .visible(w.core.offers("scheduled.create"))
         .build();
     let w = Rc::downgrade(w);
     // The times are tomorrow's as of now, not as of when writing began.
@@ -356,6 +369,7 @@ impl Window {
         }
         let choices: Vec<ask::Choice> = acts(&status)
             .iter()
+            .filter(|act| self.core.offers(act.method()))
             .map(|act| {
                 let (w, item, act) = (Rc::downgrade(self), item.clone(), *act);
                 let run: Rc<dyn Fn()> = Rc::new(move || {

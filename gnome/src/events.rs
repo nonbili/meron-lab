@@ -693,7 +693,7 @@ impl Window {
         let mut names = Vec::new();
         if !stays {
             ids.push(String::new());
-            names.push("On This Computer".to_string());
+            names.push(self.kept_here().to_string());
         }
         for calendar in &calendars {
             if calendar["writable"] == true || str_of(calendar, "id") == opened.calendar {
@@ -950,15 +950,17 @@ impl Window {
                 w.clone().open_thread(thread, Target::NewTab);
             });
         }
-        let (w, id, title) = (self.clone(), str_of(item, "id"), str_of(item, "title"));
-        row(if item["recurring"] == true {
-            "Export Series…"
-        } else {
-            "Export Event…"
-        })
-        .connect_activated(move |_| {
-            w.export_calendar(json!({ "event_id": id }), title.clone());
-        });
+        if self.core.offers("calendar.exportIcs") {
+            let (w, id, title) = (self.clone(), str_of(item, "id"), str_of(item, "title"));
+            row(if item["recurring"] == true {
+                "Export Series…"
+            } else {
+                "Export Event…"
+            })
+            .connect_activated(move |_| {
+                w.export_calendar(json!({ "event_id": id }), title.clone());
+            });
+        }
         if read_only {
             return;
         }
@@ -1045,7 +1047,7 @@ impl Window {
         glib::spawn_future_local(async move {
             w.read_calendars().await;
             let mut ids = vec![String::new()];
-            let mut names = vec!["On This Computer".to_string()];
+            let mut names = vec![w.kept_here().to_string()];
             for calendar in w.panels.calendars.borrow().iter() {
                 ids.push(str_of(calendar, "id"));
                 names.push(calendar_label(calendar));

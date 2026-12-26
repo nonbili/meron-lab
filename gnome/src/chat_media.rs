@@ -145,7 +145,7 @@ impl MediaView {
         let known = self.file.borrow().clone();
         let is_there = |key: &str| {
             let w = self.pane.upgrade().and_then(|pane| pane.window());
-            let path = w.and_then(|w| w.core.profile.media_file(key));
+            let path = w.and_then(|w| w.core.media_file(key));
             path.is_some_and(|path| path.exists())
         };
         // Fetched just now, the message may not say so yet.
@@ -169,8 +169,9 @@ impl MediaView {
         }
         let Some(w) = pane.window() else { return };
         let (media, file) = (&self.media, self.file.borrow().clone());
-        let here = w.core.profile.media_file(&file);
-        let reachable = here.is_some() || self.can_fetch();
+        let kept = w.core.media_file(&file);
+        let reachable = kept.is_some() || self.can_fetch();
+        let here = kept.filter(|_| !w.core.is_elsewhere(&file));
         let mime = str_of(media, "mime");
         if self.covered.get() && reachable {
             let button = gtk::Button::builder()
@@ -341,7 +342,7 @@ impl MediaView {
         line.append(&words);
         if self.busy.get() {
             line.append(&adw::Spinner::new());
-        } else if file.is_empty() && reachable {
+        } else if (file.is_empty() || w.core.is_elsewhere(&file)) && reachable {
             line.append(&gtk::Image::from_icon_name("folder-download-symbolic"));
         }
         let button = gtk::Button::builder()
@@ -391,20 +392,32 @@ impl MediaView {
         let this = self.clone();
         glib::spawn_future_local(async move {
             let mut key = this.file.borrow().clone();
-            if key.is_empty() {
+            if key.is_empty() || w.core.is_elsewhere(&key) {
                 if this.busy.replace(true) {
                     return;
                 }
                 this.failed.take();
                 this.draw();
                 let account = &pane.key.0;
-                let got = w.download_chat_file(account, this.message, this.index, &this.media);
-                match got.await {
-                    Ok(file) => {
-                        this.file.replace(file.clone());
-                        key = file;
+                // One a server has may have been dropped there since: then it
+                // is downloaded like one it never had.
+                if key.is_empty() || w.core.fetch_media(&key).await.is_err() {
+                    let (message, index) = (this.message, this.index);
+                    let got = w.download_chat_file(account, message, index, &this.media);
+                    let got = match got.await {
+                        Ok(file) => w.core.fetch_media(&file).await.map(|_| file),
+                        Err(err) => Err(err),
+                    };
+                    match got {
+                        Ok(file) => {
+                            this.file.replace(file.clone());
+                            key = file;
+                        }
+                        Err(err) => {
+                            this.failed.replace(err);
+                            key.clear();
+                        }
                     }
-                    Err(err) => drop(this.failed.replace(err)),
                 }
                 this.busy.set(false);
                 this.draw();

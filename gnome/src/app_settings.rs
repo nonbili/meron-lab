@@ -61,13 +61,17 @@ impl Window {
             let read = w.core.call("app.prefsGet", wanted).await;
             let Some(page) = weak.upgrade() else { return };
             match read {
+                // The server reaches the mail servers by itself.
+                Ok(_) if w.server().is_some() => {}
                 Ok(prefs) => page.add(&w.app_proxy_group(&prefs["prefs"]["proxy"])),
                 // Shown without values, a change would replace unseen ones.
                 Err(err) => w.say_in_front(&format!("Couldn't read the settings: {err}")),
             }
             page.add(&w.translation_group());
-            page.add(&w.assistants_group());
-            page.add(&w.backup_group());
+            if w.server().is_none() {
+                page.add(&w.assistants_group());
+                page.add(&w.backup_group());
+            }
             page.add(&w.storage_group());
             page.add(&w.log_group());
         });

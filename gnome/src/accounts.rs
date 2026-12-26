@@ -125,6 +125,12 @@ impl Window {
         let username = adw::EntryRow::builder().title("Username").build();
         let servers = adw::PreferencesGroup::builder()
             .title("Servers")
+            // Set by whoever runs the server.
+            .visible(
+                !self
+                    .server()
+                    .is_some_and(|server| server.has_own_mailboxes()),
+            )
             .description("Found from your address. Change them if your provider says otherwise.")
             .build();
         for row in [
@@ -152,7 +158,16 @@ impl Window {
             })
             .collect();
 
+        // A server signs in to those in the browser on its own page.
+        if !self.core.offers("oauth.authorizeUrl") {
+            provider_rows.iter().for_each(|row| row.set_visible(false));
+            providers.set_description(Some(
+                "Accounts that sign in in the browser, as Google's and Microsoft's do, are added \
+                 on the server's web page.",
+            ));
+        }
         let feeds = adw::ActionRow::builder()
+            .visible(self.core.offers("account.addRss"))
             .title("Subscribe to Feeds")
             .subtitle("Read websites here, over RSS or Atom")
             .activatable(true)

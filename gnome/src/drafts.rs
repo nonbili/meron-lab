@@ -14,7 +14,6 @@ use serde_json::{Value, json};
 use std::cell::{Cell, RefCell};
 use std::path::PathBuf;
 use std::rc::Rc;
-use std::sync::Arc;
 use std::time::Duration;
 
 /// How long writing has to pause before it is saved.
@@ -50,7 +49,7 @@ type Read = Box<dyn Fn() -> Written>;
 type Told = Box<dyn Fn(Saved)>;
 
 pub struct Keeper {
-    core: Arc<Core>,
+    core: Rc<Core>,
     /// The message's copy in Drafts, once it has one.
     copy: RefCell<Option<Copy>>,
     /// Copies it left in other accounts' Drafts as its sender changed, to be
@@ -83,7 +82,7 @@ impl Drop for Turn {
 }
 
 impl Keeper {
-    pub fn new(core: &Arc<Core>) -> Rc<Keeper> {
+    pub fn new(core: &Rc<Core>) -> Rc<Keeper> {
         Rc::new(Keeper {
             core: core.clone(),
             copy: RefCell::default(),
@@ -100,7 +99,7 @@ impl Keeper {
     }
 
     /// The keeper of a draft already in `account`'s Drafts.
-    pub fn of(core: &Arc<Core>, account: &str, id: &str) -> Rc<Keeper> {
+    pub fn of(core: &Rc<Core>, account: &str, id: &str) -> Rc<Keeper> {
         let keeper = Keeper::new(core);
         keeper.copy.replace(Some(Copy {
             account: account.to_string(),

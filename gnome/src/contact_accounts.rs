@@ -70,14 +70,14 @@ impl Page {
             let (local, synced): (Vec<&Value>, Vec<&Value>) = accounts
                 .iter()
                 .partition(|account| account["local"] == true);
-            let groups = [
-                this.local(&w, local.first().copied()),
-                this.accounts(&w, &synced),
-            ];
+            let mut groups = vec![this.local(&w, local.first().copied())];
+            if w.core.offers("carddav.add") {
+                groups.push(this.accounts(&w, &synced));
+            }
             for group in &groups {
                 page.add(group);
             }
-            this.groups.replace(groups.to_vec());
+            this.groups.replace(groups);
         });
     }
 
@@ -115,6 +115,9 @@ impl Page {
             });
         });
         group.add(&pictures);
+        if !w.core.offers("carddav.contacts") {
+            return group;
+        }
         let count = account
             .and_then(|account| account["books"][0]["count"].as_u64())
             .unwrap_or(0);

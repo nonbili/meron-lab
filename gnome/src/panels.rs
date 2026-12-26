@@ -82,7 +82,8 @@ pub struct Panels {
 }
 
 impl Panels {
-    pub fn new() -> Panels {
+    /// `contacts_kept` is whether contacts can be added.
+    pub fn new(contacts_kept: bool) -> Panels {
         // Contacts: a search over everyone Meron knows, from address books
         // and from mail.
         let contacts_search = gtk::SearchEntry::builder()
@@ -102,6 +103,7 @@ impl Panels {
         contacts_box.append(&contacts_books);
         contacts_box.append(&scrolled(&contacts_list));
         let new_contact = icon_button("list-add-symbolic", "New Contact");
+        new_contact.set_visible(contacts_kept);
         new_contact.set_action_name(Some("win.new-contact"));
         let manage = icon_button("emblem-system-symbolic", "Address Books");
         manage.set_action_name(Some("win.address-books"));
