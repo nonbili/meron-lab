@@ -89,6 +89,7 @@ mod message_window;
 mod month;
 mod more;
 mod outbox;
+mod outgoing;
 mod palette;
 mod panels;
 mod people;
@@ -395,6 +396,8 @@ struct Window {
     locks_when_possible: Cell<bool>,
     /// What is being written, in the editor and in quick replies.
     writings: RefCell<Vec<drafts::Writing>>,
+    /// Quick replies that left their box and aren't sent yet.
+    replies: outgoing::Replies,
     /// The drafts shown in open conversations, by Message-ID.
     draft_bubbles: RefCell<Vec<(String, glib::WeakRef<gtk::Box>)>>,
     /// The window waits for drafts to be saved before it closes.
@@ -856,6 +859,7 @@ impl Window {
             blocked: Cell::new(false),
             locks_when_possible: Cell::new(true),
             writings: RefCell::default(),
+            replies: outgoing::Replies::default(),
             draft_bubbles: RefCell::default(),
             saving: Cell::default(),
             sends: Cell::default(),

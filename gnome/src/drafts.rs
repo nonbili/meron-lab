@@ -232,6 +232,19 @@ impl Keeper {
         self.told.replace(Some(Box::new(told)));
     }
 
+    /// The message leaves where it was written, as `draft`: that is what is
+    /// kept until it is sent, also when what it was written in closed.
+    pub fn hold_as(&self, draft: Draft, told: impl Fn(Saved) + 'static) {
+        self.stop_timer();
+        self.ended.set(false);
+        let read = move || Written {
+            draft: draft.clone(),
+            blank: false,
+        };
+        self.follow(read, told);
+        self.note();
+    }
+
     /// Whether this keeps the draft with Message-ID `id`.
     pub fn holds(&self, id: &str) -> bool {
         !self.ended.get()
@@ -240,6 +253,14 @@ impl Keeper {
                 .borrow()
                 .as_ref()
                 .is_some_and(|copy| same_id(&copy.id, id))
+    }
+
+    /// The Message-ID of its copy in Drafts; none without one.
+    pub fn copy_id(&self) -> String {
+        let copy = self.copy.borrow();
+        copy.as_ref()
+            .map(|copy| copy.id.clone())
+            .unwrap_or_default()
     }
 
     /// Whether Drafts has a copy of it.
@@ -492,7 +513,7 @@ impl Drop for Keeper {
 }
 
 /// Message-IDs name the same message with or without their brackets.
-fn same_id(one: &str, other: &str) -> bool {
+pub fn same_id(one: &str, other: &str) -> bool {
     let bare = |id: &str| {
         id.trim()
             .trim_start_matches('<')
@@ -701,7 +722,8 @@ impl Window {
                     }
                     Err(err) => {
                         let keeper = writing.keeper();
-                        let Some(written) = keeper.written() else {
+                        // Sent meanwhile, it is out of here.
+                        let Some(written) = keeper.written().filter(|now| !now.blank) else {
                             continue;
                         };
                         let toast =
@@ -972,7 +994,9 @@ impl Window {
             .iter()
             .filter(|writing| writing.keeper().holds(id))
             .find_map(|writing| writing.place.upgrade());
-        let Some(place) = place else { return false };
+        let Some(place) = place else {
+            return self.show_reply(id);
+        };
         let page = (0..self.tabs.n_pages())
             .map(|at| self.tabs.nth_page(at))
             .find(|page| place == page.child() || place.is_ancestor(&page.child()));
@@ -999,6 +1023,9 @@ impl Window {
                 continue;
             }
             let keeper = writing.keeper();
+            if self.replies.sends(&keeper) {
+                continue;
+            }
             drop(keeper.turn().await);
         }
     }

@@ -206,12 +206,11 @@ fn moved_down(body: &str, whole: &str) -> i32 {
 }
 
 /// The conversation's latest message, whoever sent it. Drafts never count,
-/// as they were never sent.
+/// as they were never sent, nor do replies that aren't yet.
 fn latest_sent(messages: &[Value]) -> Option<&Value> {
-    messages
-        .iter()
-        .rev()
-        .find(|message| message["folder_role"].as_str() != Some("drafts"))
+    messages.iter().rev().find(|message| {
+        message["folder_role"].as_str() != Some("drafts") && message["unsent"] != true
+    })
 }
 
 /// The message a reply answers: the latest one from someone else, preferring
@@ -259,6 +258,7 @@ pub fn answering_alias(account: &Value, messages: &[Value]) -> String {
         .filter(|message| {
             message["outgoing"].as_bool() == Some(true)
                 && message["folder_role"].as_str() != Some("drafts")
+                && message["unsent"] != true
         })
         .map(|message| bare_address(&text(message, "from_addr")))
         .find(|from| *from == own || alias(from).is_some());
@@ -1443,7 +1443,7 @@ impl Window {
         }
     }
 
-    async fn sure_to_discard(&self) -> bool {
+    pub async fn sure_to_discard(&self) -> bool {
         let ask = adw::AlertDialog::new(
             Some(t("scheduled.discardMessage")),
             Some(t("mobile.compose.discardDraftText")),
@@ -1454,7 +1454,7 @@ impl Window {
         ]);
         ask.set_response_appearance("discard", adw::ResponseAppearance::Destructive);
         ask.set_close_response("cancel");
-        ask.choose_future(Some(&self.window)).await == "discard"
+        ask.choose_future(Some(&self.front())).await == "discard"
     }
 
     /// Says who a sent message didn't reach: encrypted mail goes out once
@@ -1560,6 +1560,9 @@ mod tests {
         assert_eq!(alias(&[sent, to("sales@a.test")]), "desk@a.test");
         let sent = json!({ "outgoing": true, "from_addr": "ann@a.test" });
         assert_eq!(alias(&[sent, to("sales@a.test")]), "");
+        // Not one that hasn't been sent.
+        let unsent = json!({ "outgoing": true, "unsent": true, "from_addr": "desk@a.test" });
+        assert_eq!(alias(&[to("sales@a.test"), unsent]), "Sales@a.test");
     }
 
     #[test]

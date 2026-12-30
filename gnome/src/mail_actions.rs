@@ -863,7 +863,7 @@ impl Window {
             .filter(|page| from.is_ancestor(page))
             .and_then(|page| crate::hotkeys::named(&page, crate::hotkeys::QUICK_REPLY))
             .and_downcast::<gtk::TextView>()
-            .filter(|text| text.is_mapped() && text.is_sensitive());
+            .filter(|text| text.is_mapped() && text.is_sensitive() && text.is_editable());
         let Some(text) = below else {
             return self.answer_one(message, Draft::reply, &quoted);
         };

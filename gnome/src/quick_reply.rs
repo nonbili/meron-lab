@@ -2,16 +2,15 @@
 
 use super::i18n::{because, send_with, t};
 use super::lock::{Lock, Route, Secrecy};
-use super::reader::{Redraw, recipients_line, round_button, sender_name};
+use super::reader::{MailThread, Redraw, recipients_line, round_button, sender_name};
 use super::{Window, label, str_of};
 use crate::attachments::{Attached, Attachments, WeakAttachments};
 use crate::compose::{Draft, Opening};
 use crate::drafts::{Keeper, Saved, Writing, Written};
 use crate::{fold, hotkeys};
 use adw::prelude::*;
-use chrono::Local;
 use gtk::{gio, glib};
-use serde_json::{Value, json};
+use serde_json::Value;
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
@@ -136,11 +135,10 @@ impl Window {
     /// attachments while it is shown.
     pub(super) fn reply_box(
         self: &Rc<Self>,
-        account: &str,
+        ids: &MailThread,
         subject: &str,
         messages: &Rc<RefCell<Vec<Value>>>,
         changed: &RefCell<Vec<Redraw>>,
-        sent: Rc<dyn Fn(Value)>,
     ) -> (
         gtk::Box,
         gio::SimpleActionGroup,
@@ -149,7 +147,8 @@ impl Window {
         let place = gtk::Box::new(gtk::Orientation::Vertical, 0);
         let replying = {
             let (w, place) = (Rc::downgrade(self), place.downgrade());
-            let (account, subject) = (account.to_string(), subject.to_string());
+            let (ids, account) = (ids.clone(), ids.account.clone());
+            let subject = subject.to_string();
             let now = {
                 let (w, messages) = (w.clone(), Rc::downgrade(messages));
                 let (account, subject) = (account.clone(), subject.clone());
@@ -188,7 +187,7 @@ impl Window {
                             || !begun.is_blank()
                             || !matches!(w.prefs.footer(), "actions" | "none"),
                     );
-                    let card = w.quick_reply(&draft, extras, begun, chosen, this, sent.clone());
+                    let card = w.quick_reply(&draft, extras, begun, chosen, this, &ids);
                     while let Some(old) = place.first_child() {
                         place.remove(&old);
                     }
@@ -264,7 +263,7 @@ impl Window {
         begun: Begun,
         chosen: Option<&Value>,
         place: &Rc<ReplyBox>,
-        sent: Rc<dyn Fn(Value)>,
+        ids: &MailThread,
     ) -> gtk::Box {
         let text = gtk::TextView::builder()
             .wrap_mode(gtk::WrapMode::WordChar)
@@ -597,6 +596,7 @@ impl Window {
         let sending_lock = lock.clone();
         let sending_signs = signs.downgrade();
         let (reply_secrecy, quoted) = (reply.secrecy.clone(), reply.quote.clone());
+        let ids = ids.clone();
         let busy = Rc::new(Cell::new(false));
         // What is written moves to the box made in place of this one.
         let take: Take = {
@@ -656,11 +656,16 @@ impl Window {
                 to_full.emit_clicked();
                 return;
             }
-            // While it goes out, the reply can't be changed or moved.
+            // The next reply can be typed right away. Greyed out, the text would
+            // lose the focus, and what is typed would go to the shortcuts.
+            if button.has_focus() {
+                writing.grab_focus();
+            }
+            // Until it leaves the box, the reply can't be changed or moved.
             busy.set(true);
             w.sends.set(w.sends.get() + 1);
             button.set_sensitive(false);
-            writing.set_sensitive(false);
+            writing.set_editable(false);
             to_full.set_sensitive(false);
             attaching.set_sensitive(false);
             if let Some(addressing) = &addressing {
@@ -672,7 +677,7 @@ impl Window {
             let (lock, usual) = (sending_lock.clone(), reply_secrecy.clone());
             let signs = sending_signs.clone();
             let quote = quoted.clone();
-            let (w, sending, button, writing, to_full, attaching, files, busy, sent) = (
+            let (w, sending, button, writing, to_full, attaching, files, busy, ids) = (
                 w.clone(),
                 sending.clone(),
                 button,
@@ -681,7 +686,7 @@ impl Window {
                 attaching.clone(),
                 files.clone(),
                 busy.clone(),
-                sent.clone(),
+                ids.clone(),
             );
             let plain_again = plain_again.clone();
             let (done_with, replying) = (done_with.clone(), replying.clone());
@@ -693,7 +698,6 @@ impl Window {
                     true => lock.ready().await,
                     false => Err(String::new()),
                 };
-                let turn = keeper.turn().await;
                 // The files as they are now, read again: one may have
                 // changed since it was attached.
                 let checked = match ready {
@@ -703,136 +707,86 @@ impl Window {
                     }
                     Err(err) => Err(err),
                 };
-                let (draft, result) = match checked {
-                    Ok(checked) => {
-                        let draft = Draft {
-                            attachments: checked,
-                            ..draft
-                        };
-                        let result = match at {
-                            Some(at) => w
-                                .schedule(draft.clone(), at)
-                                .await
-                                .map(|()| json!({}))
-                                .map_err(|err| because(t("compose.toast.sendFailed"), &err)),
-                            None => w
-                                .core
-                                .call("send", draft.send_params())
-                                .await
-                                .map_err(|err| {
-                                    keeper.failed_to_go(&err);
-                                    crate::compose::send_failed(&err)
-                                }),
-                        };
-                        (draft, result)
+                // To send later, it leaves the box once that is arranged; to
+                // send now, at once.
+                let result = match (checked, at) {
+                    (Ok(checked), Some(at)) => {
+                        draft.attachments = checked;
+                        // None crosses it.
+                        let turn = keeper.turn().await;
+                        let scheduled = w.schedule(draft.clone(), at).await;
+                        scheduled.map(|()| Some(turn))
                     }
-                    // Nothing to say when the user thought better of it.
-                    Err(err) if err.is_empty() => (draft, Err(err)),
-                    Err(err) => (draft, Err(because(t("compose.toast.sendFailed"), &err))),
+                    (Ok(checked), None) => {
+                        draft.attachments = checked;
+                        Ok(None)
+                    }
+                    (Err(err), _) => Err(err),
                 };
                 busy.set(false);
-                w.sends.set(w.sends.get() - 1);
-                if result.is_err() {
-                    w.sends_kept.set(w.sends_kept.get() + 1);
-                }
-                writing.set_sensitive(true);
+                writing.set_editable(true);
                 to_full.set_sensitive(true);
                 attaching.set_sensitive(true);
                 if let Some(addressing) = &addressing {
                     addressing.set_sensitive(true);
                 }
                 files.set_locked(false);
-                match result {
-                    Ok(result) => {
-                        // What is written next is another reply.
-                        let ending = {
-                            let (w, keeper) = (w.clone(), keeper.clone());
-                            keeper.close();
-                            // It is still to leave Drafts, which quitting
-                            // waits for as well.
-                            w.sends.set(w.sends.get() + 1);
-                            async move {
-                                if let Err(err) = keeper.end(&turn).await {
-                                    let done = if at.is_some() {
-                                        t("scheduled.title")
-                                    } else {
-                                        t("folders.roles.sent")
-                                    };
-                                    w.say(&because(
-                                        &format!("{}. {}", done, t("composer.draftStillThere")),
-                                        &err,
-                                    ));
-                                }
-                                w.sends.set(w.sends.get() - 1);
-                            }
-                        };
-                        sending.set_text("");
-                        files.clear();
-                        if let Some(signs) = signs.upgrade() {
-                            signs.set_active(true);
-                        }
-                        // The next reply starts as a plain one, as in Meron.
-                        if let Some(plain_again) = &plain_again {
-                            plain_again();
-                        }
-                        lock.restart(usual);
-                        slot.replace(starting());
-                        if let Some(place) = &done_with {
-                            place.answer(None);
-                        } else if let Some(place) = replying.upgrade() {
-                            place.catch_up();
-                        }
-                        // Listed under Scheduled until it goes, not here.
-                        if at.is_some() {
-                            w.say(t("scheduled.saved"));
-                            w.outbox_changed();
-                            ending.await;
-                            return w.reload_quiet();
-                        }
-                        // Shown as sent until the conversation reads the
-                        // copy from the server.
-                        let attachments: Vec<Value> = draft
-                            .attachments
-                            .iter()
-                            .map(|file| json!({ "filename": file.name, "size": file.size, "sent": true }))
-                            .collect();
-                        let now = Local::now().timestamp();
-                        // Folded in the conversation, as in the others.
-                        let quote_start = draft
-                            .body
-                            .strip_suffix(&quote)
-                            .filter(|_| !quote.is_empty())
-                            .map(|own| own.encode_utf16().count());
-                        let (from_name, from_addr) = w.own_name(&draft.account, &draft.from);
-                        sent(json!({
-                            "id": fold::stand_in(&draft.body, now),
-                            "outgoing": true,
-                            "from_name": from_name,
-                            "from_addr": from_addr,
-                            "to": draft.to,
-                            "body": draft.body,
-                            "body_quote_start": quote_start,
-                            "attachments": attachments,
-                            "date": now,
-                            "crypto": draft.secrecy.on.then(|| json!({
-                                "encrypted": true,
-                                "signed": true,
-                                "trust": "verified",
-                                "own": true,
-                            })),
-                        }));
-                        w.warn_undelivered(&result);
-                        ending.await;
-                        w.reload_quiet();
-                    }
+                let turn = match result {
+                    Ok(turn) => turn,
                     Err(err) => {
                         // The reply stays in the box, to send again.
+                        w.sends_kept.set(w.sends_kept.get() + 1);
+                        w.sends.set(w.sends.get() - 1);
                         button.set_sensitive(true);
+                        // Nothing to say when the user thought better of it.
                         if !err.is_empty() {
-                            w.say(&err);
+                            w.say(&because(t("compose.toast.sendFailed"), &err));
                         }
+                        return;
                     }
+                };
+                // What is written next is another reply: emptying the box is
+                // no change to this one.
+                slot.replace(Keeper::new(&w.core));
+                sending.set_text("");
+                files.clear();
+                if let Some(signs) = signs.upgrade() {
+                    signs.set_active(true);
                 }
+                // The next reply starts as a plain one, as in Meron.
+                if let Some(plain_again) = &plain_again {
+                    plain_again();
+                }
+                lock.restart(usual);
+                slot.replace(starting());
+                if turn.is_none() {
+                    w.send_reply(&ids, draft, &quote, keeper.clone());
+                }
+                let typing = writing.has_focus();
+                if let Some(place) = &done_with {
+                    place.answer(None);
+                    // The box made in its place goes on with the focus.
+                    if typing
+                        && let Some(place) = place.place.upgrade()
+                        && let Some(text) = hotkeys::named(place.upcast_ref(), hotkeys::QUICK_REPLY)
+                    {
+                        text.grab_focus();
+                    }
+                } else if let Some(place) = replying.upgrade() {
+                    place.catch_up();
+                }
+                // Listed under Scheduled until it goes, not here.
+                if let Some(turn) = turn {
+                    w.say(t("scheduled.saved"));
+                    w.outbox_changed();
+                    if let Err(err) = keeper.end(&turn).await {
+                        let (done, still) = (t("scheduled.title"), t("composer.draftStillThere"));
+                        w.say(&because(&format!("{done}. {still}"), &err));
+                    }
+                    w.sends.set(w.sends.get() - 1);
+                    return w.reload_quiet();
+                }
+                w.sends.set(w.sends.get() - 1);
             });
         };
         let (on_click, on_time) = (do_send.clone(), do_send);

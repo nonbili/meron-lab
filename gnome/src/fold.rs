@@ -84,17 +84,23 @@ const STAND_IN_PREFIX: &str = "local-send-";
 /// How far the server's clock may be behind this computer's.
 const CLOCK_SLACK: i64 = 5 * 60;
 
-/// A sent reply shown before the server has it, saying `body`, sent at
-/// `sent_at`: its id. The server's copy, once read, keeps what the reader
-/// opened in it ([`adopt_sent_copy`]).
-pub fn stand_in(body: &str, sent_at: i64) -> String {
+/// An id for a reply shown before the server has it.
+pub fn stand_in() -> String {
     let count = STAND_IN_COUNT.get() + 1;
     STAND_IN_COUNT.set(count);
-    let id = format!("{STAND_IN_PREFIX}{count}");
-    STAND_INS.with_borrow_mut(|stand_ins| {
-        stand_ins.push((id.clone(), comparable(body).trim().to_string(), sent_at))
-    });
-    id
+    format!("{STAND_IN_PREFIX}{count}")
+}
+
+/// The reply shown as the stand-in `id`, saying `body`, was sent at `sent_at`:
+/// the server's copy, once read, keeps what the reader opened in it
+/// ([`adopt_sent_copy`]).
+pub fn await_copy(id: &str, body: &str, sent_at: i64) {
+    // It has come already.
+    if SENT_COPIES.with_borrow(|copies| copies.values().any(|local| local == id)) {
+        return;
+    }
+    let said = comparable(body).trim().to_string();
+    STAND_INS.with_borrow_mut(|stand_ins| stand_ins.push((id.to_string(), said, sent_at)));
 }
 
 /// Message `id`, read from the server, is the copy of a sent reply shown
@@ -120,6 +126,15 @@ pub fn adopt_sent_copy(id: &str, outgoing: bool, body: &str, date: i64) {
     });
     if let Some(local) = found {
         record_sent_copy(id, &local);
+    }
+}
+
+/// Message `copy_id` is known to be the server's copy of the reply shown as
+/// `local_id`, whatever it says: it takes over what was opened there.
+pub fn hand_over(copy_id: &str, local_id: &str) {
+    STAND_INS.with_borrow_mut(|stand_ins| stand_ins.retain(|(id, ..)| id != local_id));
+    if !SENT_COPIES.with_borrow(|copies| copies.contains_key(copy_id)) {
+        record_sent_copy(copy_id, local_id);
     }
 }
 
@@ -1534,11 +1549,17 @@ impl Bodies {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn sent_reply(body: &str, sent_at: i64) -> String {
+        let id = stand_in();
+        await_copy(&id, body, sent_at);
+        id
+    }
     use serde_json::Value;
 
     #[test]
     fn a_sent_replys_copy_keeps_what_was_opened_in_its_stand_in() {
-        let local = stand_in("Thanks, see you then.", 1_000_000);
+        let local = sent_reply("Thanks, see you then.", 1_000_000);
         Fold::new(&local).more();
         // An older message saying the same is another one.
         adopt_sent_copy("server-0", true, "Thanks, see you then.", 900_000);
@@ -1557,7 +1578,7 @@ mod tests {
 
     #[test]
     fn a_stand_in_shown_is_no_copy_of_itself() {
-        let local = stand_in("On my way.", 1_000_000);
+        let local = sent_reply("On my way.", 1_000_000);
         // The stand-in's own bubble goes through here first.
         adopt_sent_copy(&local, true, "On my way.", 1_000_000);
         Fold::new(&local).more();
@@ -1567,14 +1588,14 @@ mod tests {
 
     #[test]
     fn stand_ins_never_share_an_id() {
-        let first = stand_in("One.", 1_000_000);
+        let first = sent_reply("One.", 1_000_000);
         adopt_sent_copy("server-4", true, "One.", 1_000_000);
-        assert_ne!(stand_in("Two.", 1_000_000), first);
+        assert_ne!(sent_reply("Two.", 1_000_000), first);
     }
 
     #[test]
     fn a_copy_must_say_the_whole_first_line_in_any_line_ends() {
-        let local = stand_in("Ok\nsee you", 1_000_000);
+        let local = sent_reply("Ok\nsee you", 1_000_000);
         Fold::new(&local).more();
         adopt_sent_copy("server-5", true, "Ok\nsee you then", 1_000_000);
         assert!(!Fold::new("server-5").is_open());

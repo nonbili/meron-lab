@@ -9,7 +9,7 @@ use adw::prelude::*;
 use gtk::glib;
 use serde_json::{Value, json};
 use std::cell::{Cell, RefCell};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::rc::{Rc, Weak};
 
 /// Told as an account's mail changes.
@@ -24,8 +24,12 @@ pub struct Watches(RefCell<Vec<Watched>>);
 /// How far the date of a sent reply's copy may be from when it was sent.
 const COPY_WINDOW: i64 = 10 * 60;
 
+/// In a reply on its way, the messages of mine that came meanwhile: one may be
+/// its copy, which only shows once it is known to be sent.
+pub const CAME_MEANWHILE: &str = "came_meanwhile";
+
 /// What a message can change in without looking any different.
-const UNSEEN: [&str; 4] = ["unread", "unread_mails", "seen", "starred"];
+const UNSEEN: [&str; 5] = ["unread", "unread_mails", "seen", "starred", CAME_MEANWHILE];
 
 impl Window {
     /// Tell `watch` when mail of `account` changes, for as long as its owner
@@ -210,7 +214,7 @@ pub fn looks_same(a: &Value, b: &Value) -> bool {
 
 /// Whether a message's text is still on its way: the core tells once it is
 /// there.
-fn is_coming(message: &Value) -> bool {
+pub fn is_coming(message: &Value) -> bool {
     message["body_missing"] == true && message["body_loading"] == true
 }
 
@@ -231,6 +235,9 @@ pub fn merge(shown: &[Value], read: Vec<Value>, more: bool) -> (Vec<Value>, bool
         .map(|message| str_of(message, "message_id"))
         .collect();
     let copies = copies(shown, &read, &known);
+    for (local, copy) in &copies {
+        fold::hand_over(copy, local);
+    }
 
     let first = date(&read[0]);
     let read_ids: HashSet<String> = read.iter().map(id).collect();
@@ -239,13 +246,27 @@ pub fn merge(shown: &[Value], read: Vec<Value>, more: bool) -> (Vec<Value>, bool
         .iter()
         .filter(|message| {
             if fold::is_stand_in(&id(message)) {
-                !copies.contains(&id(message))
+                !copies.contains_key(&id(message))
             } else {
                 more && date(message) <= first && !read_ids.contains(&id(message))
             }
         })
         .cloned()
         .collect();
+    let came: Vec<String> = read
+        .iter()
+        .filter(|message| message["outgoing"] == true && !is_draft(message) && !is_coming(message))
+        .map(id)
+        .filter(|id| !known.contains(id) && !copies.values().any(|copy| copy == id))
+        .collect();
+    for local in messages.iter_mut().filter(|one| one["unsent"] == true) {
+        let mut all = local[CAME_MEANWHILE]
+            .as_array()
+            .cloned()
+            .unwrap_or_default();
+        all.extend(came.iter().map(|id| json!(id)));
+        local[CAME_MEANWHILE] = json!(all);
+    }
     for message in read {
         let old = shown.iter().find(|old| id(old) == id(&message));
         let missing = message["body_missing"] == true;
@@ -270,11 +291,12 @@ pub fn merge(shown: &[Value], read: Vec<Value>, more: bool) -> (Vec<Value>, bool
     (messages, differs)
 }
 
-/// The stand-ins for sent replies whose copies from the server are in `read`.
-/// Servers may rewrite the Message-ID and the text, so a copy is one of mine
-/// not shown before, from about then: the one saying the same, or else the
+/// The stand-ins for sent replies whose copies from the server are in `read`,
+/// each with its copy's id. The Message-ID tells. Servers may rewrite it, and
+/// the text, so for one known to be sent, a copy is also one of mine not shown
+/// before it went out, from about then: the one saying the same, or else the
 /// nearest in time.
-fn copies(shown: &[Value], read: &[Value], known: &HashSet<String>) -> HashSet<String> {
+fn copies(shown: &[Value], read: &[Value], known: &HashSet<String>) -> HashMap<String, String> {
     let date = |message: &Value| message["date"].as_i64().unwrap_or(0);
     let mut candidates: Vec<&Value> = read
         .iter()
@@ -283,19 +305,37 @@ fn copies(shown: &[Value], read: &[Value], known: &HashSet<String>) -> HashSet<S
                 && !is_draft(message)
                 // Not shown yet, so it takes no place.
                 && !is_coming(message)
-                && !known.contains(&str_of(message, "id"))
         })
         .collect();
     let mut waiting: Vec<&Value> = shown
         .iter()
         .filter(|message| fold::is_stand_in(&str_of(message, "id")))
         .collect();
-    let mut found = HashSet::new();
+    // One shown already has to say the same: from another device, it is none.
+    let may_be = |copy: &Value, local: &Value, same_text: bool| {
+        !known.contains(&str_of(copy, "id"))
+            || same_text
+                && local[CAME_MEANWHILE]
+                    .as_array()
+                    .is_some_and(|came| came.contains(&copy["id"]))
+    };
+    let mut found = HashMap::new();
+    waiting.retain(|local| {
+        let of = str_of(local, "message_id");
+        let same = |copy: &&Value| crate::drafts::same_id(&str_of(copy, "message_id"), &of);
+        let Some(at) = candidates.iter().position(same) else {
+            // On its way still, another that looks like it isn't its copy.
+            return local["unsent"] != true;
+        };
+        found.insert(str_of(local, "id"), str_of(candidates.remove(at), "id"));
+        false
+    });
     for same_text in [true, false] {
         waiting.retain(|local| {
             let nearest = candidates
                 .iter()
                 .enumerate()
+                .filter(|(_, copy)| may_be(copy, local, same_text))
                 .filter(|(_, copy)| {
                     !same_text || fold::copy_says(&str_of(copy, "body"), &str_of(local, "body"))
                 })
@@ -303,8 +343,7 @@ fn copies(shown: &[Value], read: &[Value], known: &HashSet<String>) -> HashSet<S
                 .filter(|(apart, _)| *apart <= COPY_WINDOW)
                 .min();
             let Some((_, at)) = nearest else { return true };
-            candidates.remove(at);
-            found.insert(str_of(local, "id"));
+            found.insert(str_of(local, "id"), str_of(candidates.remove(at), "id"));
             false
         });
     }
@@ -384,6 +423,38 @@ mod tests {
         let read = vec![mine("older", 90, "Yes"), mine("old", 100, "Yes")];
         let (messages, _) = merge(&shown, read, false);
         assert_eq!(ids(&messages), ["older", "old", "local-send-1"]);
+    }
+
+    #[test]
+    fn a_reply_on_its_way_goes_by_its_message_id() {
+        let mut reply = mine("local-send-1", 1000, "Yes");
+        reply["unsent"] = json!(true);
+        reply["message_id"] = json!("one@x");
+        let read = vec![message("a", 100), mine("s0", 990, "Yes")];
+        let (messages, _) = merge(&[message("a", 100), reply], read.clone(), false);
+        assert_eq!(ids(&messages), ["a", "s0", "local-send-1"]);
+        let mut copy = mine("s1", 1001, "Yes, reflowed");
+        copy["message_id"] = json!("<one@x>");
+        let read = [read, vec![copy]].concat();
+        assert_eq!(ids(&merge(&messages, read, false).0), ["a", "s0", "s1"]);
+    }
+
+    #[test]
+    fn a_copy_that_came_before_the_word_of_it_takes_its_place() {
+        let mut reply = mine("local-send-1", 1000, "Yes");
+        reply["unsent"] = json!(true);
+        reply["message_id"] = json!("one@x");
+        let shown = [mine("s0", 995, "Yes"), reply];
+        // Its Message-ID rewritten, it isn't known to be the copy.
+        let read = vec![mine("s0", 995, "Yes"), mine("s1", 1001, "Yes")];
+        let (mut messages, _) = merge(&shown, read.clone(), false);
+        assert_eq!(ids(&messages), ["s0", "local-send-1", "s1"]);
+        messages[1]["unsent"] = json!(false);
+        // Unless it says something else.
+        let mut other = messages.clone();
+        other[1]["body"] = json!("No");
+        assert_eq!(ids(&merge(&other, read.clone(), false).0).len(), 3);
+        assert_eq!(ids(&merge(&messages, read, false).0), ["s0", "s1"]);
     }
 
     #[test]

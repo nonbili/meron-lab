@@ -233,6 +233,9 @@ impl Window {
         starred: bool,
         place: Place,
     ) -> gtk::Box {
+        // With the replies still on their way, or that failed.
+        self.replies_found(messages);
+        let messages = &self.replies.among(ids, messages);
         let (reply, _) = self.answer_conversation(&ids.account, messages, subject);
         let received = messages
             .iter()
@@ -433,6 +436,7 @@ impl Window {
                     }
                     let more = !str_of(&read, "next_cursor").is_empty();
                     let mut read = read["messages"].as_array().cloned().unwrap_or_default();
+                    w.replies_found(&read);
                     w.board.marks.drop_removed(&mut read, since);
                     let before = messages.borrow().clone();
                     let mut stay = before.clone();
@@ -444,7 +448,10 @@ impl Window {
                     drop(held);
                     let removed = removed || !back.is_empty();
                     stay.extend(back);
-                    let (merged, differs) = crate::refresh::merge(&stay, read, more);
+                    let failed = w.replies.take_failed(&mut stay);
+                    let (mut merged, differs) = crate::refresh::merge(&stay, read, more);
+                    merged.extend(failed);
+                    merged.sort_by_key(|message| message["date"].as_i64().unwrap_or(0));
                     let differs = differs || removed;
                     let arrived = crate::refresh::arrived(&messages.borrow(), &merged);
                     let newest = |all: &[Value]| all.last().map(|one| str_of(one, "id"));
@@ -499,9 +506,45 @@ impl Window {
             })
         };
         self.layout_watches.add(&relaid);
+        // A reply shows as it goes out, and stays if it fails.
+        let replies: crate::outgoing::View = {
+            let (fill, messages) = (Rc::downgrade(&fill), Rc::downgrade(&messages));
+            let (bodies, rows) = (Rc::downgrade(&bodies), Rc::downgrade(&rows));
+            let (changed, shows_formatted) = (Rc::downgrade(&changed), shows_formatted.clone());
+            Rc::new(move |change| {
+                let (Some(fill), Some(messages)) = (fill.upgrade(), messages.upgrade()) else {
+                    return;
+                };
+                let (Some(bodies), Some(rows)) = (bodies.upgrade(), rows.upgrade()) else {
+                    return;
+                };
+                // Going out, it is shown wherever the conversation was
+                // scrolled to.
+                let to_end =
+                    matches!(change, crate::outgoing::Change::Goes(..)) || bodies.follows_end();
+                let place = bodies.place(&rows.borrow()).filter(|_| !to_end);
+                let differs = crate::outgoing::apply(&mut messages.borrow_mut(), change);
+                if differs {
+                    fill(shows_formatted.get());
+                }
+                if to_end {
+                    bodies.go_to_end();
+                } else if differs
+                    && let Some((id, y)) = place
+                    && let Some((_, row)) = rows.borrow().iter().find(|(of, _)| *of == id)
+                    && let Some(row) = row.upgrade()
+                {
+                    bodies.keep_place(&row, y);
+                }
+                if differs && let Some(changed) = changed.upgrade() {
+                    changed.borrow().iter().for_each(|redraw| redraw());
+                }
+            })
+        };
+        self.replies.watch(ids, &replies, &messages);
         let kept = changed.clone();
         bubbles.connect_destroy(move |_| {
-            let _ = (&watch, &relaid, &kept);
+            let _ = (&watch, &relaid, &replies, &kept);
         });
         // Only offered when a message has formatting of its own.
         let formatting = messages
@@ -528,26 +571,18 @@ impl Window {
         let end = gtk::Box::new(gtk::Orientation::Vertical, 0);
         column.append(&end);
 
-        // The quick reply is as wide as the conversation above it.
-        let sent = {
-            let (fill, messages) = (fill.clone(), messages.clone());
-            let (changed, bodies) = (changed.clone(), Rc::downgrade(&bodies));
-            Rc::new(move |message: Value| {
-                messages.borrow_mut().push(message);
-                fill(shows_formatted.get());
-                // Shown, wherever the conversation was scrolled to.
-                if let Some(bodies) = bodies.upgrade() {
-                    bodies.go_to_end();
-                }
-                changed.borrow().iter().for_each(|redraw| redraw());
-            })
-        };
         // As in Meron, Local Folders have no box: they send nothing
         // themselves, so an answer is written in the full editor.
         let reply = (ids.account != "local")
-            .then(|| self.reply_box(&ids.account, subject, &messages, &changed, sent))
+            .then(|| self.reply_box(ids, subject, &messages, &changed))
             .map(|(place, action, files)| {
                 conversation.insert_action_group("reply", Some(&action));
+                // What draws the bubbles lives as long as the box. Not as long as
+                // they do: it holds them.
+                let kept = fill.clone();
+                place.connect_destroy(move |_| {
+                    let _ = (&kept,);
+                });
                 (place, files)
             });
         let (reply, reply_files) = reply.unzip();
@@ -1088,6 +1123,9 @@ impl Window {
             card.append(&files);
         }
         card.append(&self.reaction_line(message));
+        if let Some(line) = self.reply_line(&id) {
+            card.append(&line);
+        }
         if let Some(edit) = among.edit.clone() {
             let button = gtk::Button::builder()
                 .label(t("chat.actions.openDraft"))
