@@ -22,7 +22,7 @@ use crate::thread_search::{self, ThreadSearch};
 use adw::prelude::*;
 use base64::Engine;
 use chrono::{Local, NaiveDate, TimeZone};
-use gtk::{gio, glib};
+use gtk::{gdk, gio, glib};
 use serde_json::{Value, json};
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
@@ -1014,8 +1014,8 @@ impl Window {
         fold::adopt_sent_copy(&id, outgoing, &str_of(message, "body"), date);
         let (fold, body) = FoldBox::new(&id, bodies);
         fold.reach_edge();
-        if self.prefs.stacks() {
-            // Closed to a line instead, as in Meron.
+        if self.prefs.stacks() || among.alone {
+            // Closed to a line instead, as in Meron, or on its own.
             fold.show_whole();
         }
         let mut remote = None;
@@ -1056,6 +1056,7 @@ impl Window {
             beside_time,
         );
         self.offer_message_menu(message, &among, &card, page.as_ref());
+        open_from_header(&card, &fold);
         self.offer_quoting(message, body.upcast_ref());
         self.place_translation(message, &card, &body);
         if let Some(strip) = self.seal_strip(message) {
@@ -1349,6 +1350,9 @@ pub struct Among {
     /// Shows a message's bubble or hides it, by its ID, until all are drawn
     /// again.
     pub reveal: Option<Reveal>,
+    /// Shown on its own, in its tab or window: whole, as in Meron, and what
+    /// is done there leaves its bubble's fold alone.
+    pub alone: bool,
 }
 
 /// Show the bubble of the message `id` among `rows`, or hide it.
@@ -1392,6 +1396,44 @@ impl Among {
 
 /// The bubble's card: who wrote it and when, then the message, as text or in
 /// `web` with its original formatting.
+/// A double-click on the header of a bubble's `card` opens its body when cut
+/// short, and puts it back as long messages show when whole (see
+/// [`FoldBox::header`]). The header is the bubble's top, its padding
+/// included, as the reader sees it; its buttons keep their own clicks.
+fn open_from_header(card: &gtk::Box, fold: &FoldBox) {
+    let click = gtk::GestureClick::builder()
+        .button(gdk::BUTTON_PRIMARY)
+        .build();
+    let fold = fold.downgrade();
+    click.connect_pressed(move |click, presses, x, y| {
+        let (Some(card), Some(fold)) = (click.widget(), fold.upgrade()) else {
+            return;
+        };
+        if presses != 2 {
+            return;
+        }
+        let Some(head) = card.first_child() else {
+            return;
+        };
+        let below_head = head
+            .compute_bounds(&card)
+            .is_none_or(|bounds| y > f64::from(bounds.y() + bounds.height()));
+        let on_button = card
+            .pick(x, y, gtk::PickFlags::DEFAULT)
+            .is_some_and(|picked| {
+                picked.is::<gtk::Button>()
+                    || picked.ancestor(gtk::Button::static_type()).is_some()
+                    || picked.ancestor(gtk::MenuButton::static_type()).is_some()
+            });
+        if below_head || on_button {
+            return;
+        }
+        click.set_state(gtk::EventSequenceState::Claimed);
+        fold.header();
+    });
+    card.add_controller(click);
+}
+
 fn bubble_card(
     message: &Value,
     body: &gtk::Box,

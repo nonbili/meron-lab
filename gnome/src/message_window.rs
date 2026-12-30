@@ -3,7 +3,7 @@
 
 use super::fold::Bodies;
 use super::i18n::{because, plain, t, tf};
-use super::reader::{MailThread, Place, conversation_column};
+use super::reader::{Among, MailThread, Place, conversation_column};
 use super::thread_search::ThreadSearch;
 use super::{APP_NAME, Window, ask, scrolled, str_of};
 use adw::prelude::*;
@@ -566,7 +566,16 @@ impl Window {
         let scroll = scrolled(&conversation_column(&column));
         let (bodies, shown) = Bodies::new(&scroll, false);
         let search = ThreadSearch::new(&bodies);
-        let row = self.bubble(message, true, &bodies, &search, Default::default());
+        let row = self.bubble(
+            message,
+            true,
+            &bodies,
+            &search,
+            Among {
+                alone: true,
+                ..Default::default()
+            },
+        );
         column.append(&row);
         let header = adw::HeaderBar::new();
         header.set_title_widget(Some(&adw::WindowTitle::new(titled(&subject), about)));
@@ -584,7 +593,16 @@ impl Window {
         let scroll = scrolled(&conversation_column(&column));
         let (bodies, shown) = Bodies::new(&scroll, false);
         let search = ThreadSearch::new(&bodies);
-        column.append(&self.bubble(message, true, &bodies, &search, Default::default()));
+        column.append(&self.bubble(
+            message,
+            true,
+            &bodies,
+            &search,
+            Among {
+                alone: true,
+                ..Default::default()
+            },
+        ));
         shown.set_vexpand(true);
         let view = gtk::Box::new(gtk::Orientation::Vertical, 0);
         view.append(&self.tab_head(titled(&subject)));

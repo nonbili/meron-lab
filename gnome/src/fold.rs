@@ -1,9 +1,11 @@
 //! Folding a long message in its bubble, as Meron does: the first lines,
 //! fading out, above "… N more lines", which opens it in place; "Show less"
 //! folds it again. Opening its quote ("•••") opens the whole message too, and
-//! "Show less" undoes whatever opened it. Meron's spec/long-message-fold.json
-//! describes this for every frontend; the tests below replay it against
-//! [`Fold`].
+//! "Show less" undoes whatever opened it. A double-click on the bubble's
+//! header opens or folds it, in whichever way the reader chose for long
+//! messages: folded, scrolling inside, or in full. Meron's
+//! spec/long-message-fold.json describes this for every frontend; the tests
+//! below replay it against [`Fold`].
 
 use super::i18n::{t, tf};
 use crate::prefs::Long;
@@ -65,6 +67,9 @@ thread_local! {
     // shown again comes back the way it was left.
     static OPEN: Keys = RefCell::default();
     static QUOTE_OPEN: Keys = RefCell::default();
+    // Folded with a double-click on the header where long messages show in
+    // full.
+    static COLLAPSED: Keys = RefCell::default();
     // Bodies whose quote was opened while they were open: "Show less" closes
     // it again.
     static QUOTE_OPENED: Keys = RefCell::default();
@@ -261,11 +266,56 @@ fn key_for(message_id: &str) -> String {
 /// reply is sent it keeps them folded.
 pub type Dismissed = Rc<RefCell<HashMap<String, String>>>;
 
+/// What a body shows.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Shows {
+    /// Its first lines, above "… N more lines". Unmeasured, a body starts
+    /// so, so a long one never shows whole for a moment before it folds.
+    #[default]
+    Folded,
+    /// All of it, above "Show less".
+    Open,
+    /// Cut off at the fold, scrolling inside, with no button: the reader
+    /// chose to scroll long messages inside their bubbles.
+    Capped,
+    /// All of it, with no button.
+    Whole,
+}
+
+/// How the conversation follows a body that changed size.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Moved {
+    /// It grew downwards from where it is: the conversation keeps its start
+    /// in place.
+    Kept,
+    /// It got shorter: it is brought back into view, as the reader may have
+    /// read on past it.
+    Revealed { quote_closed: bool },
+}
+
+/// Whether a body showing `shows`, with more of it than it shows when
+/// `more_to_show`, scrolls inside itself rather than leaving the wheel to its
+/// conversation, which `conversation_scrolls` or fits its view. Scrolling a
+/// box inside a conversation that scrolls too is hard to steer, both under
+/// one wheel: a folded body only scrolls where nothing else would, so the
+/// wheel turned over "… N more lines" reads on, without a click first.
+pub fn scrolls_inside(shows: Shows, more_to_show: bool, conversation_scrolls: bool) -> bool {
+    more_to_show
+        && match shows {
+            Shows::Capped => true,
+            Shows::Folded => !conversation_scrolls,
+            Shows::Open | Shows::Whole => false,
+        }
+}
+
 /// Whether a message's body is open, and what opened it: the fold's
 /// decisions, apart from the widgets.
 pub struct Fold {
     key: String,
     dismissed: Dismissed,
+    /// Never folds, nor scrolls inside: the traditional layout, the message's
+    /// own tab. What happens there leaves its bubble's fold alone.
+    whole: Cell<bool>,
 }
 
 impl Fold {
@@ -279,7 +329,17 @@ impl Fold {
         Self {
             key: key_for(message_id),
             dismissed,
+            whole: Cell::new(false),
         }
+    }
+
+    /// Shows its body whole from now on, wherever it is.
+    pub fn set_whole(&self) {
+        self.whole.set(true);
+    }
+
+    pub fn is_whole(&self) -> bool {
+        self.whole.get()
     }
 
     /// The search match the reader folded the body over: "Show less" wins
@@ -296,19 +356,47 @@ impl Fold {
         };
     }
 
+    /// Opened in its bubble, or shown whole while long messages scroll
+    /// inside their bubbles.
     pub fn is_open(&self) -> bool {
         remembered(&OPEN, &self.key)
+    }
+
+    /// Folded by a double-click on its header, where long messages show in
+    /// full.
+    fn is_collapsed(&self) -> bool {
+        remembered(&COLLAPSED, &self.key)
     }
 
     pub fn quote_is_open(&self) -> bool {
         remembered(&QUOTE_OPEN, &self.key)
     }
 
+    /// Whether the search parked on match `search` holds the body open.
+    fn held(&self, search: Option<&str>) -> bool {
+        search.is_some() && search != self.dismissed_key().as_deref()
+    }
+
+    /// What a body that is `long` shows, while the search is parked on match
+    /// `search` in it.
+    pub fn shows(&self, long: bool, search: Option<&str>) -> Shows {
+        if !long || self.is_whole() {
+            return Shows::Whole;
+        }
+        match LONG.get() {
+            Long::Folds if self.is_open() || self.held(search) => Shows::Open,
+            Long::Folds => Shows::Folded,
+            Long::Scrolls if self.is_open() => Shows::Whole,
+            Long::Scrolls => Shows::Capped,
+            Long::Whole if self.is_collapsed() && !self.held(search) => Shows::Folded,
+            Long::Whole => Shows::Whole,
+        }
+    }
+
     /// Whether a body that is `long` shows folded, while the search is
     /// parked on match `search` in it.
     pub fn folded(&self, long: bool, search: Option<&str>) -> bool {
-        let held = search.is_some() && search != self.dismissed_key().as_deref();
-        long && !self.is_open() && !held
+        self.shows(long, search) == Shows::Folded
     }
 
     /// Whether the reader folded the body over search match `search`.
@@ -316,9 +404,19 @@ impl Fold {
         self.dismissed_key().as_deref() == Some(search)
     }
 
+    /// Opens the body, the way its long messages show: where they show in
+    /// full, it is whole again, with no "Show less".
+    fn open(&self) {
+        if LONG.get() == Long::Whole {
+            remember(&COLLAPSED, &self.key, false);
+        } else {
+            remember(&OPEN, &self.key, true);
+        }
+    }
+
     /// "… N more lines".
     pub fn more(&self) {
-        remember(&OPEN, &self.key, true);
+        self.open();
     }
 
     /// "Show less", while the search is parked on match `search` in the
@@ -335,11 +433,21 @@ impl Fold {
         close
     }
 
-    /// The reader opened the quote: the body opens too, to show it.
+    /// The reader opened the quote: a folded body opens too, to show it.
+    /// Shown whole, or scrolling inside its bubble, there is nothing to open.
     pub fn open_quote(&self) {
         remember(&QUOTE_OPEN, &self.key, true);
-        remember(&QUOTE_OPENED, &self.key, true);
-        remember(&OPEN, &self.key, true);
+        if self.is_whole() {
+            return;
+        }
+        match LONG.get() {
+            Long::Folds => {
+                remember(&QUOTE_OPENED, &self.key, true);
+                remember(&OPEN, &self.key, true);
+            }
+            Long::Whole => remember(&COLLAPSED, &self.key, false),
+            Long::Scrolls => {}
+        }
     }
 
     pub fn close_quote(&self) {
@@ -355,7 +463,9 @@ impl Fold {
                 if !self.dismissed(search) {
                     // On another match: what was dismissed is over.
                     self.set_dismissed(None);
-                    remember(&OPEN, &self.key, true);
+                    if !self.is_whole() && LONG.get() != Long::Scrolls {
+                        self.open();
+                    }
                 }
             }
         }
@@ -368,9 +478,45 @@ impl Fold {
     pub fn focused_at(&self, bottom: f64, long: bool) -> bool {
         let opens = bottom > f64::from(FOLD_HEIGHT) && self.folded(long, None);
         if opens {
-            remember(&OPEN, &self.key, true);
+            self.open();
         }
         opens
+    }
+
+    /// A double-click on the header of a body that is `long`, while the
+    /// search is parked on match `search` in it: a body cut short shows
+    /// whole, and a whole one goes back to how its long messages show,
+    /// folded or capped; where they show in full, it folds. Returns how the
+    /// conversation follows, or None when nothing changed.
+    pub fn header(&self, long: bool, search: Option<&str>) -> Option<Moved> {
+        if !long || self.is_whole() {
+            return None;
+        }
+        match (self.shows(long, search), LONG.get()) {
+            (Shows::Folded | Shows::Capped, _) => {
+                self.open();
+                Some(Moved::Kept)
+            }
+            (Shows::Open, _) => Some(Moved::Revealed {
+                quote_closed: self.less(search),
+            }),
+            (Shows::Whole, Long::Scrolls) => {
+                remember(&OPEN, &self.key, false);
+                Some(Moved::Revealed {
+                    quote_closed: false,
+                })
+            }
+            (Shows::Whole, _) => {
+                // The search parked in it gives way, until it moves on.
+                if search.is_some() {
+                    self.set_dismissed(search);
+                }
+                remember(&COLLAPSED, &self.key, true);
+                Some(Moved::Revealed {
+                    quote_closed: false,
+                })
+            }
+        }
     }
 }
 
@@ -455,8 +601,8 @@ mod imp {
         /// How wide a web page in it would like to be, which it can't say
         /// itself. 0 for what says so.
         pub wanted: Cell<i32>,
-        /// Shown in full, however long.
-        pub whole: Cell<bool>,
+        /// What it shows, as last refreshed.
+        pub shows: Cell<Shows>,
         /// How far it reaches past its text, over the padding of the bubble
         /// around it: its scrollbar is at the bubble's edge, as in Meron.
         pub gutter: Cell<i32>,
@@ -762,7 +908,7 @@ impl FoldBox {
 
     /// Never folds, nor scrolls inside.
     pub fn show_whole(&self) {
-        self.imp().whole.set(true);
+        self.fold().set_whole();
         self.refresh();
     }
 
@@ -833,14 +979,14 @@ impl FoldBox {
         }
     }
 
-    /// Whether it is folded with more to show, in a conversation that fits
-    /// its view: then it scrolls inside itself.
+    /// Whether it scrolls inside itself (see [`scrolls_inside`]).
     fn scrolls_inside(&self) -> bool {
         let imp = self.imp();
-        imp.folded.get()
-            && imp.content_height.get() > self.height()
-            && (LONG.get() == Long::Scrolls
-                || self.bodies().is_some_and(|bodies| !bodies.scrolls()))
+        scrolls_inside(
+            imp.shows.get(),
+            imp.content_height.get() > self.height(),
+            self.bodies().is_none_or(|bodies| bodies.scrolls()),
+        )
     }
 
     /// Scrolls a folded body by `delta` inside itself, when its conversation
@@ -879,25 +1025,49 @@ impl FoldBox {
         if key.is_some() {
             crate::stack::open_around(self);
         }
-        let opens = key.is_some_and(|key| !self.fold().dismissed(key)) && !self.fold().is_open();
+        let long = self.hidden_lines() > 0;
+        let cut = |shows| matches!(shows, Shows::Folded | Shows::Capped);
+        let was_cut = cut(self.fold().shows(long, None));
         self.fold().search(key);
-        if opens {
+        if was_cut && !cut(self.fold().shows(long, None)) {
             self.hold();
         }
         self.refresh();
     }
 
     fn show_less(&self) {
-        let imp = self.imp();
-        let search = imp.search.borrow().clone();
-        if self.fold().less(search.as_deref())
-            && let Some(close) = imp.close_quote.borrow().as_ref()
-        {
-            close();
+        let search = self.imp().search.borrow().clone();
+        let quote_closed = self.fold().less(search.as_deref());
+        self.moved(Moved::Revealed { quote_closed });
+    }
+
+    /// A double-click on its bubble's header: opens it when cut short, and
+    /// puts it back as its long messages show when whole (see
+    /// [`Fold::header`]).
+    pub fn header(&self) {
+        let search = self.imp().search.borrow().clone();
+        let long = self.hidden_lines() > 0;
+        if let Some(moved) = self.fold().header(long, search.as_deref()) {
+            self.moved(moved);
         }
-        self.refresh();
-        if let Some(bodies) = self.bodies() {
-            bodies.reveal(self.upcast_ref());
+    }
+
+    /// Shows what the fold now says, and moves the conversation as it does.
+    fn moved(&self, moved: Moved) {
+        match moved {
+            Moved::Kept => {
+                self.hold();
+                self.refresh();
+            }
+            Moved::Revealed { quote_closed } => {
+                if quote_closed && let Some(close) = self.imp().close_quote.borrow().as_ref() {
+                    close();
+                }
+                self.refresh();
+                if let Some(bodies) = self.bodies() {
+                    bodies.reveal(self.upcast_ref());
+                }
+            }
         }
     }
 
@@ -911,7 +1081,7 @@ impl FoldBox {
     }
 
     fn hidden_lines(&self) -> i32 {
-        if LONG.get() == Long::Whole || self.imp().whole.get() {
+        if self.fold().is_whole() {
             return 0;
         }
         let metrics = self.pango_context().metrics(None, None);
@@ -924,16 +1094,18 @@ impl FoldBox {
         let imp = self.imp();
         let hidden = self.hidden_lines();
         let measured = imp.content_height.get() > 0;
-        let folded = self.fold().folded(hidden > 0 || !measured, None);
+        let shows = self.fold().shows(hidden > 0 || !measured, None);
+        imp.shows.set(shows);
+        let folded = matches!(shows, Shows::Folded | Shows::Capped);
         if imp.folded.replace(folded) != folded {
             // Folded again, it starts at its top.
             imp.offset.set(0.0);
             self.queue_resize();
         }
         if let (Some(more), Some(less)) = (imp.more.get(), imp.less.get()) {
-            more.set_visible(folded && hidden > 0 && LONG.get() == Long::Folds);
+            more.set_visible(shows == Shows::Folded && hidden > 0);
             more.set_label(&tf("chat.moreLines", &[("count", &hidden)]));
-            less.set_visible(hidden > 0 && self.fold().is_open());
+            less.set_visible(shows == Shows::Open && hidden > 0);
         }
         if let Some(bodies) = self.bodies() {
             bodies.update_after_layout();
@@ -1685,7 +1857,9 @@ mod tests {
     }
 
     /// Replays each scenario the way a bubble drives its fold: the quote's
-    /// state in the fold, a sent reply's copy through record_sent_copy.
+    /// state in the fold, a sent reply's copy through record_sent_copy, the
+    /// message's own tab as a fold shown whole, and what the conversation
+    /// does as [`FoldBox`] does it.
     #[test]
     fn folds_follow_merons_spec() {
         let spec = spec();
@@ -1693,24 +1867,39 @@ mod tests {
         assert!(!scenarios.is_empty());
         for (index, scenario) in scenarios.iter().enumerate().filter(|(_, it)| applies(it)) {
             let name = scenario["name"].as_str().unwrap_or_default();
+            set_long(match scenario["longMessages"].as_str() {
+                None | Some("fold") => Long::Folds,
+                Some("scroll") => Long::Scrolls,
+                Some("full") => Long::Whole,
+                Some(other) => panic!("{name}: unknown longMessages {other}"),
+            });
+            let conversation_scrolls = scenario["conversation"] != "fits";
             let mail = &scenario["mail"];
             let answer_long = mail["answer"] == "long";
             let quote_long = mail["quote"] == "long";
             let mut id = format!("spec-{index}");
-            let mut fold = Fold::new(&id);
+            // One conversation's, kept while it is shown.
+            let dismissed = Dismissed::default();
+            let bubble = |id: &str| Fold::sharing(id, dismissed.clone());
+            let mut fold = bubble(&id);
             if mail["quoteOpen"] == true {
                 remember(&QUOTE_OPEN, &fold.key, true);
             }
             let mut search: Option<String> = None;
-            let check = |fold: &Fold, search: &Option<String>, want: &Value, at: &str| {
-                let long = answer_long || (quote_long && fold.quote_is_open());
+            let long_now = |fold: &Fold| answer_long || (quote_long && fold.quote_is_open());
+            let check = |fold: &Fold,
+                         search: &Option<String>,
+                         moved: Option<Moved>,
+                         want: &Value,
+                         at: &str| {
+                let long = long_now(fold);
+                let shows = fold.shows(long, search.as_deref());
                 if let Some(body) = want["body"].as_str() {
-                    let have = if fold.folded(long, search.as_deref()) {
-                        "folded"
-                    } else if long && fold.is_open() {
-                        "open"
-                    } else {
-                        "whole"
+                    let have = match shows {
+                        Shows::Folded => "folded",
+                        Shows::Open => "open",
+                        Shows::Capped => "capped",
+                        Shows::Whole => "whole",
                     };
                     assert_eq!(have, body, "{name}, {at}: body");
                 }
@@ -1722,15 +1911,36 @@ mod tests {
                     };
                     assert_eq!(have, quote, "{name}, {at}: quote");
                 }
+                if let Some(scrolls) = want["scrolls"].as_str() {
+                    let have = if scrolls_inside(shows, long, conversation_scrolls) {
+                        "bubble"
+                    } else {
+                        "conversation"
+                    };
+                    assert_eq!(have, scrolls, "{name}, {at}: scrolls");
+                }
+                if let Some(place) = want["place"].as_str() {
+                    let have = match moved {
+                        Some(Moved::Kept) => "kept",
+                        Some(Moved::Revealed { .. }) => "revealed",
+                        None => "unmoved",
+                    };
+                    assert_eq!(have, place, "{name}, {at}: place");
+                }
             };
-            check(&fold, &search, &scenario["start"], "start");
+            check(&fold, &search, None, &scenario["start"], "start");
             let steps = scenario["steps"].as_array().expect("steps");
             for (number, step) in steps.iter().filter(|step| applies(step)).enumerate() {
                 let action = step["do"].as_str().expect("do");
+                let mut moved = None;
                 match action {
-                    "more" => fold.more(),
+                    "more" => {
+                        fold.more();
+                        moved = Some(Moved::Kept);
+                    }
                     "less" => {
-                        fold.less(search.as_deref());
+                        let quote_closed = fold.less(search.as_deref());
+                        moved = Some(Moved::Revealed { quote_closed });
                     }
                     "quote" => {
                         if fold.quote_is_open() {
@@ -1739,6 +1949,7 @@ mod tests {
                             fold.open_quote();
                         }
                     }
+                    "header" => moved = fold.header(long_now(&fold), search.as_deref()),
                     "search" => {
                         let at = step["match"].as_u64().unwrap_or(0).to_string();
                         fold.search(Some(&at));
@@ -1755,19 +1966,30 @@ mod tests {
                         fold = Fold::new(&id);
                     }
                     "focusBelow" | "focusAbove" => {
-                        let long = answer_long || (quote_long && fold.quote_is_open());
                         let line = f64::from(FOLD_HEIGHT) / 10.0;
                         let bottom = if action == "focusBelow" {
                             f64::from(FOLD_HEIGHT) + line
                         } else {
                             f64::from(FOLD_HEIGHT) - line
                         };
-                        fold.focused_at(bottom, long);
+                        fold.focused_at(bottom, long_now(&fold));
+                    }
+                    "scrollAway" | "bubble" => fold = bubble(&id),
+                    "ownTab" => {
+                        fold = Fold::new(&id);
+                        fold.set_whole();
                     }
                     other => panic!("unknown step {other}"),
                 }
-                check(&fold, &search, step, &format!("step {number} ({action})"));
+                check(
+                    &fold,
+                    &search,
+                    moved,
+                    step,
+                    &format!("step {number} ({action})"),
+                );
             }
         }
+        set_long(Long::Folds);
     }
 }
