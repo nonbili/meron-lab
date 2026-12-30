@@ -606,7 +606,7 @@ impl Window {
             // Which may be at another place by now.
             let at = focused.and_then(|(was, _)| rows.iter().position(|(item, _)| item.is(&was)));
             if let Some(row) = at.and_then(|at| view.list.row_at_index(at as i32)) {
-                row.grab_focus();
+                super::fill::focus_in_place(&row);
             }
         }
         let open = view.open.borrow().clone();

@@ -78,6 +78,54 @@ fn height(row: &gtk::ListBoxRow, width: i32) -> f64 {
     f64::from(natural)
 }
 
+/// Give `row` the keyboard with its list staying where it is scrolled to. The
+/// list would scroll to it, and for a row just made that is to the list's top:
+/// it has no place yet.
+pub fn focus_in_place(row: &gtk::ListBoxRow) {
+    let view = row
+        .ancestor(gtk::Viewport::static_type())
+        .and_downcast::<gtk::Viewport>();
+    let Some(view) = view else {
+        row.grab_focus();
+        return;
+    };
+    let scroll = view.vadjustment();
+    let at = scroll.as_ref().map(|scroll| scroll.value());
+    let follows = view.is_scroll_to_focus();
+    view.set_scroll_to_focus(false);
+    row.grab_focus();
+    view.set_scroll_to_focus(follows);
+    // Set even to what it is, it would stop a scroll under way.
+    if let (Some(scroll), Some(at)) = (scroll, at)
+        && scroll.value() != at
+    {
+        scroll.set_value(at);
+    }
+}
+
+/// Give `row` the keyboard and scroll to it, once it has its place if it was
+/// just made.
+fn focus_and_show(row: &gtk::ListBoxRow) {
+    if row.height() > 0 {
+        row.grab_focus();
+        return;
+    }
+    focus_in_place(row);
+    row.add_tick_callback(|row, _| {
+        if row.height() == 0 {
+            return glib::ControlFlow::Continue;
+        }
+        let view = row
+            .ancestor(gtk::Viewport::static_type())
+            .and_downcast::<gtk::Viewport>();
+        // The user may have gone elsewhere meanwhile.
+        if let Some(view) = view.filter(|_| row.is_focus()) {
+            view.scroll_to(row, None);
+        }
+        glib::ControlFlow::Break
+    });
+}
+
 impl Window {
     /// Put `threads` in `list` in place of `shown`, what it held. The open
     /// thread stays selected, and the row the keyboard was on keeps focus, so
@@ -181,13 +229,13 @@ impl Window {
             list.unselect_all();
         }
         if let Some(row) = focus.as_ref().filter(|_| !moves) {
-            row.grab_focus();
+            focus_in_place(row);
         }
         if let Some(view) = &view {
             view.set_scroll_to_focus(true);
         }
         if let Some(row) = focus.filter(|_| moves) {
-            row.grab_focus();
+            focus_and_show(&row);
         }
         if let Some(scroll) = scroll.filter(|_| moved != 0.0) {
             // The list has its new height only once it is drawn.
