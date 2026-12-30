@@ -522,6 +522,30 @@ impl Window {
         })
     }
 
+    /// The same as [`Self::pref_choice`], with a button for each choice side by
+    /// side, as Meron shows a setting with few of them.
+    fn pref_toggles(
+        self: &Rc<Self>,
+        title: &str,
+        hint: &str,
+        key: &'static str,
+        names: &[String],
+        values: Vec<Value>,
+        now: &Value,
+    ) -> (adw::ActionRow, adw::ToggleGroup) {
+        let at = values.iter().position(|value| value == now).unwrap_or(0);
+        let w = Rc::downgrade(self);
+        ask::toggles(title, hint, names, at, move |at| {
+            let (w, value) = (w.upgrade(), values[at].clone());
+            async move {
+                match w {
+                    Some(w) => w.change_pref(key, value).await,
+                    None => false,
+                }
+            }
+        })
+    }
+
     /// The app's language, which it is in from its next start on.
     pub fn language_row(self: &Rc<Self>) -> adw::ComboRow {
         use crate::i18n::{LANGUAGE, LANGUAGES, keep};
@@ -584,22 +608,24 @@ impl Window {
             .title(t("settings.pages.appearance"))
             .build();
         appearance.add(
-            &self.pref_choice(
-                t("settings.appearance.conversationLayout"),
-                t("settings.appearance.conversationLayoutHint"),
-                LAYOUT,
-                &[
-                    t("settings.appearance.conversationLayoutChat"),
-                    t("settings.appearance.conversationLayoutTraditional"),
-                ]
-                .map(str::to_string),
-                vec![json!("chat"), json!("traditional")],
-                &json!(if prefs.stacks() {
-                    "traditional"
-                } else {
-                    "chat"
-                }),
-            ),
+            &self
+                .pref_toggles(
+                    t("settings.appearance.conversationLayout"),
+                    t("settings.appearance.conversationLayoutHint"),
+                    LAYOUT,
+                    &[
+                        t("settings.appearance.conversationLayoutChat"),
+                        t("settings.appearance.conversationLayoutTraditional"),
+                    ]
+                    .map(str::to_string),
+                    vec![json!("chat"), json!("traditional")],
+                    &json!(if prefs.stacks() {
+                        "traditional"
+                    } else {
+                        "chat"
+                    }),
+                )
+                .0,
         );
         let names: Vec<String> = READ_CHOICES
             .iter()
@@ -625,32 +651,35 @@ impl Window {
         ));
         let long_names = |names: [&str; 3]| names.map(str::to_string);
         let w = Rc::downgrade(self);
-        appearance.add(&ask::combo(
-            t("settings.appearance.chatLongMessages"),
-            t("settings.appearance.chatLongMessagesHint"),
-            &long_names([
-                t("settings.appearance.chatLongMessagesFold"),
-                t("settings.appearance.chatLongMessagesScroll"),
-                t("settings.appearance.chatLongMessagesFull"),
-            ]),
-            prefs.long() as usize,
-            move |at| {
-                let w = w.upgrade();
-                async move {
-                    // Two settings in Meron, the second of which only counts
-                    // while the first is off.
-                    match w {
-                        Some(w) => {
-                            w.change_pref(LONG_SCROLLS, json!(at == Long::Scrolls as usize))
-                                .await
-                                && w.change_pref(LONG_WHOLE, json!(at == Long::Whole as usize))
+        appearance.add(
+            &ask::toggles(
+                t("settings.appearance.chatLongMessages"),
+                t("settings.appearance.chatLongMessagesHint"),
+                &long_names([
+                    t("settings.appearance.chatLongMessagesFold"),
+                    t("settings.appearance.chatLongMessagesScroll"),
+                    t("settings.appearance.chatLongMessagesFull"),
+                ]),
+                prefs.long() as usize,
+                move |at| {
+                    let w = w.upgrade();
+                    async move {
+                        // Two settings in Meron, the second of which only counts
+                        // while the first is off.
+                        match w {
+                            Some(w) => {
+                                w.change_pref(LONG_SCROLLS, json!(at == Long::Scrolls as usize))
                                     .await
+                                    && w.change_pref(LONG_WHOLE, json!(at == Long::Whole as usize))
+                                        .await
+                            }
+                            None => false,
                         }
-                        None => false,
                     }
-                }
-            },
-        ));
+                },
+            )
+            .0,
+        );
         page.add(&appearance);
 
         // Read as a conversation opens; the ones above show at once.
@@ -669,18 +698,22 @@ impl Window {
             FITS_WIDE,
             prefs.fits_wide(),
         ));
-        at_opening.add(&self.pref_choice(
-            t("settings.appearance.conversationFooter"),
-            t("settings.appearance.conversationFooterHint"),
-            FOOTER,
-            &long_names([
-                t("settings.appearance.conversationFooterReply"),
-                t("settings.appearance.conversationFooterActions"),
-                t("settings.appearance.conversationFooterNone"),
-            ]),
-            FOOTERS.iter().map(|value| json!(value)).collect(),
-            &json!(prefs.footer()),
-        ));
+        at_opening.add(
+            &self
+                .pref_toggles(
+                    t("settings.appearance.conversationFooter"),
+                    t("settings.appearance.conversationFooterHint"),
+                    FOOTER,
+                    &long_names([
+                        t("settings.appearance.conversationFooterReply"),
+                        t("settings.appearance.conversationFooterActions"),
+                        t("settings.appearance.conversationFooterNone"),
+                    ]),
+                    FOOTERS.iter().map(|value| json!(value)).collect(),
+                    &json!(prefs.footer()),
+                )
+                .0,
+        );
         page.add(&at_opening);
 
         let toolbar_group = adw::PreferencesGroup::builder()
@@ -1188,7 +1221,7 @@ impl Window {
                 &[("shortcut", &"Ctrl+Enter")],
             ),
         };
-        let send_with = self.pref_choice(
+        let (send_with, keys) = self.pref_toggles(
             t("settings.composer.sendMessageWith"),
             &hint(prefs.enter_sends()),
             SEND_KEY,
@@ -1200,7 +1233,12 @@ impl Window {
                 "mod_enter"
             }),
         );
-        send_with.connect_selected_notify(move |row| row.set_subtitle(&hint(row.selected() == 1)));
+        let row = send_with.downgrade();
+        keys.connect_active_notify(move |keys| {
+            if let Some(row) = row.upgrade() {
+                row.set_subtitle(&hint(keys.active() == 1));
+            }
+        });
         group.add(&send_with);
         group.add(&self.pref_choice(
             t("settings.composer.suggestFrom"),

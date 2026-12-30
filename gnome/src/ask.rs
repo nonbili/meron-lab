@@ -191,6 +191,53 @@ pub fn combo<F: Future<Output = bool> + 'static>(
     row
 }
 
+/// A row with a button for each of `names` side by side, as Meron shows a
+/// setting with few choices; `at` starts pressed. `run` hears which was
+/// picked and says whether it holds: if not, the one before is pressed
+/// again. The buttons are given back too, for a row that changes with them.
+pub fn toggles<F: Future<Output = bool> + 'static>(
+    title: &str,
+    subtitle: &str,
+    names: &[String],
+    at: usize,
+    run: impl Fn(usize) -> F + 'static,
+) -> (adw::ActionRow, adw::ToggleGroup) {
+    let group = adw::ToggleGroup::builder()
+        .valign(gtk::Align::Center)
+        .build();
+    for name in names {
+        // A label of its own, so that it shows whole: the row's hint wraps
+        // instead.
+        let whole = gtk::Label::new(Some(name));
+        group.add(adw::Toggle::builder().label(name).child(&whole).build());
+    }
+    group.set_active(at as u32);
+    group
+        .upcast_ref::<gtk::Widget>()
+        .update_property(&[gtk::accessible::Property::Label(title)]);
+    let row = adw::ActionRow::builder()
+        .title(title)
+        .subtitle(subtitle)
+        .build();
+    row.add_suffix(&group);
+    let kept = Rc::new(Cell::new(at as u32));
+    group.connect_active_notify(move |group| {
+        let picked = group.active();
+        if picked == kept.get() || picked == gtk::INVALID_LIST_POSITION {
+            return;
+        }
+        let (held, group, kept) = (run(picked as usize), group.downgrade(), kept.clone());
+        glib::spawn_future_local(async move {
+            if held.await {
+                kept.set(picked);
+            } else if let Some(group) = group.upgrade() {
+                group.set_active(kept.get());
+            }
+        });
+    });
+    (row, group)
+}
+
 /// A passphrase typed twice, for a file nothing opens without it.
 pub async fn new_passphrase(
     parent: &impl IsA<gtk::Widget>,
