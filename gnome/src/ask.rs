@@ -173,28 +173,58 @@ pub fn combo<F: Future<Output = bool> + 'static>(
         .model(&gtk::StringList::new(&names))
         .selected(at as u32)
         .build();
-    let kept = Rc::new(Cell::new(at as u32));
-    row.connect_selected_notify(move |row| {
-        let picked = row.selected();
-        if picked == kept.get() {
+    let shown = row.downgrade();
+    let pick = picker(at as u32, run, move |at| {
+        if let Some(row) = shown.upgrade() {
+            row.set_selected(at);
+        }
+    });
+    row.connect_selected_notify(move |row| pick(row.selected()));
+    row
+}
+
+/// What a row calls with each pick. `run` hears one pick at a time, and after
+/// it the latest made meanwhile, so what is saved last is what the row shows.
+/// When a pick doesn't hold, `show` puts the row back to the one that did.
+fn picker<F: Future<Output = bool> + 'static>(
+    at: u32,
+    run: impl Fn(usize) -> F + 'static,
+    show: impl Fn(u32) + 'static,
+) -> impl Fn(u32) + 'static {
+    let (kept, wanted) = (Rc::new(Cell::new(at)), Rc::new(Cell::new(at)));
+    let saving = Rc::new(Cell::new(false));
+    let act = Rc::new((run, show));
+    move |picked| {
+        if picked == gtk::INVALID_LIST_POSITION {
             return;
         }
-        let (held, row, kept) = (run(picked as usize), row.downgrade(), kept.clone());
+        wanted.set(picked);
+        if picked == kept.get() || saving.replace(true) {
+            return;
+        }
+        let (kept, wanted, saving) = (kept.clone(), wanted.clone(), saving.clone());
+        let act = act.clone();
         glib::spawn_future_local(async move {
-            if held.await {
-                kept.set(picked);
-            } else if let Some(row) = row.upgrade() {
-                row.set_selected(kept.get());
+            let (run, show) = &*act;
+            while wanted.get() != kept.get() {
+                let next = wanted.get();
+                if run(next as usize).await {
+                    kept.set(next);
+                } else if wanted.get() == next {
+                    wanted.set(kept.get());
+                    show(kept.get());
+                }
             }
+            saving.set(false);
         });
-    });
-    row
+    }
 }
 
 /// A row with a button for each of `names` side by side, as Meron shows a
 /// setting with few choices; `at` starts pressed. `run` hears which was
 /// picked and says whether it holds: if not, the one before is pressed
-/// again. The buttons are given back too, for a row that changes with them.
+/// again. The buttons go below the title where Settings shows one pane at a
+/// time. They are given back too, for a row that changes with them.
 pub fn toggles<F: Future<Output = bool> + 'static>(
     title: &str,
     subtitle: &str,
@@ -204,12 +234,10 @@ pub fn toggles<F: Future<Output = bool> + 'static>(
 ) -> (adw::ActionRow, adw::ToggleGroup) {
     let group = adw::ToggleGroup::builder()
         .valign(gtk::Align::Center)
+        .can_shrink(false)
         .build();
     for name in names {
-        // A label of its own, so that it shows whole: the row's hint wraps
-        // instead.
-        let whole = gtk::Label::new(Some(name));
-        group.add(adw::Toggle::builder().label(name).child(&whole).build());
+        group.add(adw::Toggle::builder().label(name).build());
     }
     group.set_active(at as u32);
     group
@@ -220,22 +248,63 @@ pub fn toggles<F: Future<Output = bool> + 'static>(
         .subtitle(subtitle)
         .build();
     row.add_suffix(&group);
-    let kept = Rc::new(Cell::new(at as u32));
-    group.connect_active_notify(move |group| {
-        let picked = group.active();
-        if picked == kept.get() || picked == gtk::INVALID_LIST_POSITION {
-            return;
+    stack_when_narrow(&row, &group);
+    let shown = group.downgrade();
+    let pick = picker(at as u32, run, move |at| {
+        if let Some(group) = shown.upgrade() {
+            group.set_active(at);
         }
-        let (held, group, kept) = (run(picked as usize), group.downgrade(), kept.clone());
-        glib::spawn_future_local(async move {
-            if held.await {
-                kept.set(picked);
-            } else if let Some(group) = group.upgrade() {
-                group.set_active(kept.get());
-            }
-        });
     });
+    group.connect_active_notify(move |group| pick(group.active()));
     (row, group)
+}
+
+/// Puts `group` below the title of its `row` while the split view around them
+/// is collapsed. There its names may be cut short, if they still don't fit.
+fn stack_when_narrow(row: &adw::ActionRow, group: &adw::ToggleGroup) {
+    let group = group.downgrade();
+    row.connect_root_notify(move |row| {
+        let (Some(group), Some(split)) = (
+            group.upgrade(),
+            row.ancestor(adw::NavigationSplitView::static_type()),
+        ) else {
+            return;
+        };
+        split
+            .bind_property("collapsed", &group, "can-shrink")
+            .sync_create()
+            .build();
+        split
+            .bind_property("collapsed", &group, "halign")
+            .transform_to(|_, narrow: bool| {
+                Some(if narrow {
+                    gtk::Align::Start
+                } else {
+                    gtk::Align::Fill
+                })
+            })
+            .sync_create()
+            .build();
+        split
+            .bind_property("collapsed", &group, "margin-bottom")
+            .transform_to(|_, narrow: bool| Some(if narrow { 12 } else { 0 }))
+            .sync_create()
+            .build();
+        // The box the row keeps its title and its suffixes in.
+        if let Some(content) = row.child().and_downcast::<gtk::Box>() {
+            split
+                .bind_property("collapsed", &content, "orientation")
+                .transform_to(|_, narrow: bool| {
+                    Some(if narrow {
+                        gtk::Orientation::Vertical
+                    } else {
+                        gtk::Orientation::Horizontal
+                    })
+                })
+                .sync_create()
+                .build();
+        }
+    });
 }
 
 /// A passphrase typed twice, for a file nothing opens without it.
@@ -444,6 +513,7 @@ impl Window {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::cell::RefCell;
 
     #[test]
     fn a_file_is_named_after_what_it_holds() {
@@ -471,5 +541,49 @@ mod tests {
         assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
         assert!(write_whole(&dir.join("no/key.asc"), b"x", true).is_err());
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Picks each of `picks` at once, with saves that hold only for `holds`.
+    /// What was saved, and what the row was put back to.
+    fn picks(picks: &[u32], holds: fn(usize) -> bool) -> (Vec<usize>, Vec<u32>) {
+        let context = glib::MainContext::new();
+        let (saved, shown) = (Rc::new(RefCell::new(vec![])), Rc::new(RefCell::new(vec![])));
+        context
+            .with_thread_default(|| {
+                let (saving, showing) = (saved.clone(), shown.clone());
+                let pick = picker(
+                    0,
+                    move |at| {
+                        let saving = saving.clone();
+                        async move {
+                            glib::timeout_future(std::time::Duration::from_millis(5)).await;
+                            saving.borrow_mut().push(at);
+                            holds(at)
+                        }
+                    },
+                    move |at| showing.borrow_mut().push(at),
+                );
+                context.block_on(async {
+                    for &at in picks {
+                        pick(at);
+                        glib::timeout_future(std::time::Duration::from_millis(1)).await;
+                    }
+                    glib::timeout_future(std::time::Duration::from_millis(60)).await;
+                });
+            })
+            .unwrap();
+        (saved.take(), shown.take())
+    }
+
+    #[test]
+    fn the_last_pick_is_saved_last() {
+        assert_eq!(picks(&[1, 0], |_| true), (vec![1, 0], vec![]));
+        assert_eq!(picks(&[1, 2, 0, 2], |_| true), (vec![1, 2], vec![]));
+    }
+
+    #[test]
+    fn a_pick_that_does_not_hold_goes_back() {
+        assert_eq!(picks(&[1], |_| false), (vec![1], vec![0]));
+        assert_eq!(picks(&[1, 2], |at| at == 2), (vec![1, 2], vec![]));
     }
 }
