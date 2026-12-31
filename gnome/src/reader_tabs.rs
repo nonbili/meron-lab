@@ -417,5 +417,18 @@ impl Window {
         }
         self.inner.set_show_content(true);
         self.board.show_reader(true);
+        // It may cover the card it is of. Opened from elsewhere, the board
+        // stays where it is.
+        let shown = self.tabs.selected_page().and_then(|page| page.keyword());
+        let picked_in = self
+            .board
+            .picked_in
+            .borrow_mut()
+            .take_if(|(id, _)| shown.is_some_and(|shown| shown == *id));
+        if let Some(column) = picked_in.and_then(|(_, column)| column.upgrade())
+            && self.on_board()
+        {
+            self.bring_into_view(&column);
+        }
     }
 }

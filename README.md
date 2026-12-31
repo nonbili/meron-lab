@@ -8,13 +8,25 @@ Meron GNOME is a fast and secure email app with kanban boards and a chat-style v
 
 ## Install
 
-Download the AppImage or tarball for x86_64 from GitHub.
+### Flatpak
+
+For x86_64 and ARM, on any distribution with [Flatpak](https://flatpak.org/setup/):
+
+```sh
+flatpak install --user https://flatpak.meron.im/meron-gnome.flatpakref
+```
+
+It keeps accounts and mail of its own, apart from any other Meron on your computer. Updates come with those of your other Flatpaks.
+
+### AppImage and tarball
+
+Download them for x86_64 from GitHub.
 
 [<img src="https://img.shields.io/badge/GitHub%20Releases-100000?style=for-the-badge&logo=github"
       alt="Get it on GitHub"
       height="50">](https://github.com/nonbili/meron-lab/releases/latest)
 
-It needs Debian 13, Fedora 42, Ubuntu 25.04 or later. If you already use Meron from its AppImage or tarball, Meron GNOME opens the same accounts and mail.
+They need Debian 13, Fedora 42, Ubuntu 25.04 or later. If you already use Meron from its AppImage or tarball, Meron GNOME opens the same accounts and mail.
 
 <details>
 <summary>AppImage notes</summary>

@@ -6,7 +6,7 @@
 use super::chat_sources::is_chat;
 use super::i18n::{Msg, msg, t, tf};
 use super::settings::SettingsDialog;
-use super::{Target, Window, str_of};
+use super::{Window, str_of};
 use adw::prelude::*;
 use gtk::glib::translate::from_glib;
 use gtk::{gdk, gio, glib};
@@ -881,7 +881,7 @@ impl Window {
         };
         list.select_row(Some(&row));
         row.grab_focus();
-        self.clone().open_thread(thread.clone(), Target::Current);
+        self.open_row(&row, thread.clone());
     }
 
     /// Open the conversation the arrow keys leave the keyboard on, as in Meron,
@@ -914,7 +914,7 @@ impl Window {
             if is_chat(&thread) || draft || (stays && shown.is_some_and(|open| open == id)) {
                 return;
             }
-            w.clone().open_thread(thread, Target::Current);
+            w.open_row(&row, thread);
             row.grab_focus();
         });
     }

@@ -148,6 +148,9 @@ pub struct Board {
     /// Whether the divider has had its first place; after that it stays
     /// where the user drags it.
     placed: Cell<bool>,
+    /// The conversation of the card opened last and the column it is in, until
+    /// it shows.
+    pub(super) picked_in: RefCell<Option<(String, glib::WeakRef<gtk::Box>)>>,
     pub reader_slot: adw::Bin,
     pub search: gtk::SearchEntry,
     /// The search with its options, and the one column it is limited to, if
@@ -321,6 +324,17 @@ impl Board {
         let covered = self.single.get() && self.shows_reader();
         self.behind.set_visible(!covered);
         self.back.set_visible(covered);
+        self.hold_columns();
+    }
+
+    /// Have columns that share the window's width keep it while a conversation
+    /// is open beside them: it covers some, to which the board scrolls, rather
+    /// than have each web page laid out anew as it opens and closes.
+    fn hold_columns(&self) {
+        let held = self.fitted.get() && self.shows_reader() && !self.single.get();
+        let width = if held { self.split.width() } else { 0 };
+        self.columns_box
+            .set_width_request(if width > 0 { width } else { -1 });
     }
 
     /// Give a column its width: as the user set it, or an equal share of the
@@ -378,7 +392,8 @@ impl Board {
         self.add_popover.popup();
     }
 
-    /// Scroll the board as far as it takes to show all of `column`.
+    /// Scroll the board as far as it takes to show all of `column`, or what has
+    /// the focus in one wider than the view.
     fn show_column(&self, column: &gtk::Box) {
         let scroll = self
             .columns_box
@@ -387,11 +402,23 @@ impl Board {
         let Some((scroll, at)) = scroll.zip(column.compute_bounds(&self.columns_box)) else {
             return;
         };
-        // With the board's own margin beside it.
+        let view = scroll.hadjustment();
+        let page = view.page_size();
+        let mut at = at;
+        if f64::from(at.width()) > page
+            && let Some(focus) = column.root().and_then(|root| root.focus())
+            && focus.is_ancestor(column)
+            && let Some(within) = focus.compute_bounds(&self.columns_box)
+        {
+            at = within;
+        }
         let (start, end) = (f64::from(at.x()), f64::from(at.x() + at.width()));
-        scroll
-            .hadjustment()
-            .clamp_page(start - COLUMNS_MARGIN, end + COLUMNS_MARGIN);
+        // It fills the view: as well there as at its start.
+        if start <= view.value() && view.value() + page <= end {
+            return;
+        }
+        // With the board's own margin beside it.
+        view.clamp_page(start - COLUMNS_MARGIN, end + COLUMNS_MARGIN);
     }
 
     /// The columns as they stand, those of web pages among them.
@@ -558,6 +585,7 @@ impl Board {
             root,
             split,
             placed: Cell::new(false),
+            picked_in: RefCell::default(),
             reader_slot,
             search,
             search_field,
@@ -764,6 +792,18 @@ impl Window {
         });
         actions.add_action(fit);
 
+        // The board's width changed, with a conversation open. Not at once: it
+        // is being laid out.
+        let w = Rc::downgrade(self);
+        self.board.split.connect_max_position_notify(move |_| {
+            let w = w.clone();
+            glib::idle_add_local_once(move || {
+                if let Some(w) = w.upgrade() {
+                    w.board.hold_columns();
+                }
+            });
+        });
+
         let w = self.clone();
         let head = gio::SimpleAction::new("toggle-header", None);
         head.connect_activate(move |_, _| {
@@ -914,6 +954,7 @@ impl Window {
         // board with none keeps it, or it would be blank.
         let shows_add = !fitted || board.columns_drawn().is_empty();
         board.add_slot.set_visible(shows_add);
+        board.hold_columns();
     }
 
     /// Mark everything in some columns read, the way Meron does per column: a
@@ -1490,6 +1531,19 @@ impl Window {
                 at = widget.parent();
             }
         });
+    }
+
+    /// Open the conversation of `row`, whose column stays in view if it is on
+    /// the board.
+    pub(super) fn open_row(self: &Rc<Self>, row: &gtk::ListBoxRow, thread: Value) {
+        let mut at = row.parent();
+        while let Some(widget) = at.take_if(|widget| !widget.has_css_class("kanban-column")) {
+            at = widget.parent();
+        }
+        let column = at.and_downcast::<gtk::Box>();
+        let picked = column.map(|column| (str_of(&thread, "thread_id"), column.downgrade()));
+        self.board.picked_in.replace(picked);
+        self.clone().open_thread(thread, super::Target::Current);
     }
 
     /// Scroll the board to `column`, as wide as it is once laid out: a

@@ -6,9 +6,7 @@ use super::boards::{ColumnSpec, columns};
 use super::i18n::{plain, t};
 use super::menus::Item;
 use super::more::Pager;
-use super::{
-    FOLDERS, Load, Target, Window, folders, is_feeds, label, menus, str_of, unified_title,
-};
+use super::{FOLDERS, Load, Window, folders, is_feeds, label, menus, str_of, unified_title};
 use adw::prelude::*;
 use gtk::glib;
 use serde_json::{Value, json};
@@ -185,7 +183,7 @@ impl Window {
             };
             let thread = c.threads.borrow().get(row.index() as usize).cloned();
             if let Some(thread) = thread {
-                w.open_thread(thread, Target::Current);
+                w.open_row(row, thread);
             }
         });
         let (w, c) = (Rc::downgrade(self), Rc::downgrade(&column));
