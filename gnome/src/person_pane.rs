@@ -469,6 +469,7 @@ impl PersonPane {
             read: Some(read),
             open: Some(open),
             reveal: Some(reveal),
+            alone: false,
         }
     }
 
