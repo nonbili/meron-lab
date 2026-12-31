@@ -306,6 +306,7 @@ impl Window {
         // Its pages go with it, and load anew without it.
         self.place_web_columns();
         let folder = folder(id);
+        self.close_web_windows(std::slice::from_ref(&folder));
         let session = web.sessions.borrow_mut().remove(&folder);
         let kept = session.and_then(|session| session.website_data_manager());
         let cleared = match kept {

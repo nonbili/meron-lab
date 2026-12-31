@@ -139,11 +139,12 @@ impl Window {
             .title(t("settings.sections.notifications"))
             .description(t("gnome.web.notifiersHint"))
             .build();
-        for (from, may) in self.web_notifiers() {
+        for notifier in self.web_notifiers() {
+            let from = notifier.origin;
             let row = adw::SwitchRow::builder()
                 .title(from.strip_prefix("https://").unwrap_or(&from))
                 .use_markup(false)
-                .active(may)
+                .active(notifier.allowed)
                 .build();
             let w = Rc::downgrade(self);
             row.connect_active_notify(move |row| {
@@ -170,5 +171,6 @@ impl Window {
                 }
             }
         }
+        self.reload_web_windows_of(from);
     }
 }

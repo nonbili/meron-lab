@@ -7,8 +7,12 @@ use super::here::WEB_COLUMNS;
 use super::i18n::{because, t, tf};
 use super::menus::{self, Item};
 use super::web_fullscreen::{fill_the_screen, take_away, uncover};
-use super::web_page::{as_on_phone, clear, follow_proxy, guard, host, seem_seen, site};
+use super::web_page::{
+    Aside, Open, as_on_phone, clear, follow_proxy, guard, host, say_where_links_go, seem_seen,
+    site, with_address,
+};
 use super::web_profiles::{Look, Profile};
+use super::web_window::WebWindow;
 use super::{Window, ask, column_fold, feeds, label, open_uri, str_of};
 use adw::prelude::*;
 use gtk::glib;
@@ -32,9 +36,14 @@ pub struct Spec {
     /// The profile its cookies and storage are in; one for its site alone,
     /// when empty.
     pub profile: String,
-    zoom: f64,
+    /// The site whose cookies and storage it shares without a profile; its
+    /// own, when empty.
+    kept_with: String,
+    /// Whether a link led to it, rather than the user adding it.
+    linked: bool,
+    pub zoom: f64,
     /// Whether its site is asked for its pages for phones.
-    mobile: bool,
+    pub mobile: bool,
     minimized: bool,
     /// Whether its page is let go of until the user wants it back.
     paused: bool,
@@ -51,6 +60,11 @@ impl Spec {
             url: text("url"),
             name: text("name"),
             profile: text("profile"),
+            // It names a folder too.
+            kept_with: Some(text("kept_with"))
+                .filter(|kept| site(&format!("https://{kept}")).as_ref() == Some(kept))
+                .unwrap_or_default(),
+            linked: value["linked"] == true,
             zoom: value["zoom"].as_f64().unwrap_or(1.0).clamp(ZOOM.0, ZOOM.1),
             mobile: value["mobile"] == true,
             minimized: value["minimized"] == true,
@@ -70,6 +84,8 @@ impl Spec {
             "url": self.url,
             "name": self.name,
             "profile": self.profile,
+            "kept_with": self.kept_with,
+            "linked": self.linked,
             "zoom": self.zoom,
             "mobile": self.mobile,
             "minimized": self.minimized,
@@ -108,10 +124,42 @@ impl Spec {
         }
     }
 
+    /// The site the user chose to have on the board.
+    pub fn chosen_site(&self) -> Option<String> {
+        site(&self.url).filter(|_| !self.linked)
+    }
+
+    /// The site it shares cookies and storage with, without a profile.
+    fn kept_site(&self) -> String {
+        match self.kept_with.is_empty() {
+            true => site(&self.url).unwrap_or_default(),
+            false => self.kept_with.clone(),
+        }
+    }
+
+    /// What a link to `url` opens aside, on a page of this that is `at`: as
+    /// signed in as the page is where it stays on its site.
+    fn led_aside(&self, url: &str, at: Option<&str>) -> Spec {
+        let stays = self.profile.is_empty() && at.and_then(site) == site(url);
+        Spec {
+            url: url.to_string(),
+            name: String::new(),
+            kept_with: if stays {
+                self.kept_site()
+            } else {
+                String::new()
+            },
+            linked: true,
+            minimized: false,
+            paused: false,
+            ..self.clone()
+        }
+    }
+
     /// The folder its cookies and storage are in.
-    fn folder(&self) -> String {
+    pub fn folder(&self) -> String {
         match self.profile.is_empty() {
-            true => format!("site-{}", site(&self.url).unwrap_or_default()),
+            true => format!("site-{}", self.kept_site()),
             false => super::web_profiles::folder(&self.profile),
         }
     }
@@ -184,17 +232,47 @@ fn beside(mut order: Vec<Placed>, id: &str, twin: &str) -> Vec<Placed> {
 
 /// Where a page was when it was let go of, to go on from there.
 #[derive(Clone)]
-struct Left {
+pub struct Left {
     /// With what it went through before, and how far it was scrolled.
     state: Option<webkit::WebViewSessionState>,
     title: String,
     at: String,
 }
 
+impl Left {
+    /// Where `page` is; None where it got nowhere yet.
+    pub fn of(page: &webkit::WebView) -> Option<Left> {
+        let at = page.uri().filter(|url| host(url).is_some())?;
+        Some(Left {
+            state: page.session_state(),
+            title: page.title().unwrap_or_default().trim().to_string(),
+            at: at.to_string(),
+        })
+    }
+}
+
+/// Have `page` go on from where it was `left`, or start at `url`.
+pub fn go_on(page: &webkit::WebView, left: Option<Left>, url: &str) {
+    let state = left.as_ref().and_then(|left| left.state.as_ref());
+    if let Some(state) = state {
+        page.restore_session_state(state);
+    }
+    let last = page
+        .back_forward_list()
+        .and_then(|list| list.current_item());
+    match (last, left) {
+        (Some(last), _) => page.go_to_back_forward_list_item(&last),
+        (None, Some(left)) => page.load_uri(&left.at),
+        (None, None) => page.load_uri(url),
+    }
+}
+
 pub struct WebColumn {
     pub spec: Spec,
     pub widget: gtk::Box,
     slot: adw::Bin,
+    /// Where the link under the pointer goes.
+    address: gtk::Label,
     icon: gtk::Image,
     title: gtk::Label,
     /// Its profile's icon.
@@ -206,6 +284,8 @@ pub struct WebColumn {
     left: RefCell<Option<Left>>,
     minimized: Rc<Cell<bool>>,
     paused: Cell<bool>,
+    /// Whether a link opened it since the app started.
+    from_link: Cell<bool>,
     /// Minimizes it, or widens it.
     turn: OnceCell<Rc<dyn Fn(bool)>>,
 }
@@ -293,6 +373,8 @@ pub struct WebColumns {
     pub sessions: RefCell<BTreeMap<String, webkit::NetworkSession>>,
     /// What pages notified of and wasn't closed yet.
     pub notices: RefCell<BTreeMap<String, webkit::Notification>>,
+    /// The windows showing pages.
+    pub windows: RefCell<Vec<WebWindow>>,
     /// The column to show once the boards are read, as a notification started
     /// the app.
     pub awaited: RefCell<Option<String>>,
@@ -498,12 +580,14 @@ impl Window {
             profile.color_only(&widget);
         }
         widget.append(&head);
-        widget.append(&slot);
+        let (shown, address) = with_address(&slot);
+        widget.append(&shown);
         let paused = Cell::new(spec.paused);
         let column = Rc::new(WebColumn {
             spec,
             widget,
-            slot: slot.clone(),
+            slot,
+            address,
             icon,
             title: title.clone(),
             badge,
@@ -512,6 +596,7 @@ impl Window {
             left: RefCell::default(),
             minimized: Rc::default(),
             paused,
+            from_link: Cell::default(),
             turn: OnceCell::new(),
         });
         self.make_draggable(&column.widget, &head);
@@ -581,7 +666,7 @@ impl Window {
                 back.upcast(),
                 reload.upcast(),
                 menu.upcast(),
-                slot.upcast(),
+                shown.upcast(),
             ],
             &column.minimized,
             column.spec.minimized,
@@ -631,6 +716,83 @@ impl Window {
         column.slot.set_child(Some(&says));
     }
 
+    /// What keeps the cookies and storage in `folder`, one for all its pages.
+    pub(super) fn web_session_in(
+        self: &Rc<Self>,
+        folder: &str,
+    ) -> std::io::Result<webkit::NetworkSession> {
+        let known = self.board.web.sessions.borrow().get(folder).cloned();
+        if let Some(session) = known {
+            return Ok(session);
+        }
+        let session = self.web_session(&self.web_folder().join(folder))?;
+        let mut sessions = self.board.web.sessions.borrow_mut();
+        sessions.insert(folder.to_string(), session.clone());
+        Ok(session)
+    }
+
+    /// Opens the links of a page of `spec` in a column beside it, or a window,
+    /// with the same profile.
+    pub(super) fn opens_aside(self: &Rc<Self>, spec: &Spec) -> Open {
+        let (w, spec) = (Rc::downgrade(self), spec.clone());
+        Rc::new(move |page, url, to| {
+            let Some(w) = w.upgrade() else { return };
+            let link = w.as_it_is(&spec).led_aside(url, page.uri().as_deref());
+            match to {
+                Aside::Column => {
+                    if let Some(column) = w.put_beside(link, None) {
+                        column.from_link.set(true);
+                    }
+                }
+                Aside::Window => w.open_web_window(link, None),
+            }
+        })
+    }
+
+    /// `spec` where its column is now and looking as that does: both change
+    /// without it being drawn anew.
+    pub(super) fn as_it_is(&self, spec: &Spec) -> Spec {
+        let specs = self.board.web.specs.borrow();
+        let now = specs.iter().find(|now| now.id == spec.id);
+        let mut spec = spec.clone();
+        if let Some(now) = now {
+            spec.board = now.board.clone();
+            (spec.zoom, spec.mobile) = (now.zoom, now.mobile);
+        }
+        spec
+    }
+
+    /// Take away what was opened for a file alone, which is being saved.
+    pub(super) fn drop_empty_page(self: &Rc<Self>, page: webkit::WebView) {
+        let w = self.clone();
+        // Not while WebKit still tells of the file.
+        glib::idle_add_local_once(move || {
+            let columns = w.board.web.columns.borrow().clone();
+            let of_it = columns
+                .iter()
+                .find(|column| column.page.borrow().as_ref() == Some(&page));
+            match of_it {
+                Some(column) if column.from_link.get() => w.remove_web_column(&column.spec.id),
+                Some(_) => {}
+                None => {
+                    if let Some(window) = page.root().and_downcast::<adw::Window>() {
+                        window.close();
+                    }
+                }
+            }
+        });
+    }
+
+    fn remove_web_column(self: &Rc<Self>, id: &str) {
+        self.board
+            .web
+            .specs
+            .borrow_mut()
+            .retain(|spec| spec.id != id);
+        self.save_web_columns();
+        self.place_web_columns();
+    }
+
     /// Load a column's page, unless it is there, minimized or paused.
     pub(super) fn load_web_column(self: &Rc<Self>, column: &Rc<WebColumn>) {
         if column.minimized.get() || column.is_loaded() {
@@ -641,28 +803,17 @@ impl Window {
         }
         let spec = &column.spec;
         let folder = spec.folder();
-        let known = self.board.web.sessions.borrow().get(&folder).cloned();
-        let session = match known {
-            Some(session) => session,
-            None => {
-                let kept = self.web_folder().join(&folder);
-                match self.web_session(&kept) {
-                    Ok(session) => session,
-                    Err(err) => return self.web_page_failed(column, &err.to_string()),
-                }
-            }
+        let session = match self.web_session_in(&folder) {
+            Ok(session) => session,
+            Err(err) => return self.web_page_failed(column, &err.to_string()),
         };
-        self.board
-            .web
-            .sessions
-            .borrow_mut()
-            .insert(folder, session.clone());
         let page = webkit::WebView::builder()
             .network_session(&session)
             .vexpand(true)
             .build();
-        self.pass_on_notices(&page, &spec.id);
-        guard(&page, &spec.url);
+        self.pass_on_notices(&page, spec, &spec.id);
+        guard(&page, &self.opens_aside(spec));
+        say_where_links_go(&page, &column.address);
         seem_seen(&page);
         fill_the_screen(&page, &column.slot);
         // As they are now: the column's own are from when it was drawn.
@@ -725,18 +876,7 @@ impl Window {
                         return;
                     }
                     let left = column.left.take();
-                    let state = left.as_ref().and_then(|left| left.state.as_ref());
-                    if let Some(state) = state {
-                        page.restore_session_state(state);
-                    }
-                    let last = page
-                        .back_forward_list()
-                        .and_then(|list| list.current_item());
-                    match (last, left) {
-                        (Some(last), _) => page.go_to_back_forward_list_item(&last),
-                        (None, Some(left)) => page.load_uri(&left.at),
-                        (None, None) => page.load_uri(&column.spec.url),
-                    }
+                    go_on(&page, left, &column.spec.url);
                 }
                 Err(err) => w.web_page_failed(&column, &err),
             }
@@ -823,6 +963,17 @@ impl Window {
                 Window::open_web_column_outside,
             ),
             item(
+                "window-new-symbolic",
+                t("threads.actions.openInNewWindow"),
+                |w, id| {
+                    if let Some(column) = w.web_column(id) {
+                        let mut spec = w.as_it_is(&column.spec);
+                        (spec.minimized, spec.paused) = (false, false);
+                        w.open_web_window(spec, column.stands());
+                    }
+                },
+            ),
+            item(
                 "insert-link-symbolic",
                 t("feeds.copyUrl"),
                 Window::copy_web_address,
@@ -861,11 +1012,7 @@ impl Window {
         whole.push(item(
             "view-conceal-symbolic",
             t("kanban.actions.hideColumn"),
-            |w, id| {
-                w.board.web.specs.borrow_mut().retain(|spec| spec.id != id);
-                w.save_web_columns();
-                w.place_web_columns();
-            },
+            Window::remove_web_column,
         ));
         vec![page, looks, kept, whole]
     }
@@ -936,7 +1083,10 @@ impl Window {
             state: None,
             ..left
         });
-        self.change_web_column(id, |spec| spec.profile = profile.to_string());
+        self.change_web_column(id, |spec| {
+            spec.profile = profile.to_string();
+            spec.kept_with.clear();
+        });
         self.place_web_columns();
         if let Some(column) = self.web_column(id) {
             column.left.replace(left);
@@ -961,22 +1111,47 @@ impl Window {
             let Some(spec) = specs.iter().find(|spec| spec.id == id) else {
                 return;
             };
-            Spec {
-                id: glib::uuid_string_random().to_string(),
-                ..spec.clone()
-            }
+            spec.clone()
         };
-        let twin_id = twin.id.clone();
-        let order = beside(self.arranged(), id, &twin_id);
-        self.board.web.specs.borrow_mut().push(twin);
+        self.put_beside(twin, column.stands());
+    }
+
+    /// Put a page in a column right after the one whose ID it comes with, or
+    /// at the end of the board where that is gone. It goes on from where it
+    /// was `left`.
+    pub(super) fn put_beside(
+        self: &Rc<Self>,
+        mut spec: Spec,
+        left: Option<Left>,
+    ) -> Option<Rc<WebColumn>> {
+        // Kept by the board's ID, which a board not stored yet loses.
+        if !self.board.stored.get() {
+            self.save_boards();
+        }
+        // Another may fill the screen.
+        self.uncover_web_columns();
+        if self.board_of(&spec.board).is_none() {
+            spec.board = self.board_for_pages();
+        }
+        // Opened from a window, while the app shows something else or is out
+        // of sight.
+        self.window.present();
+        let shown = self.board.shown.borrow().clone();
+        if spec.board != shown || !self.on_board() {
+            self.show_board_of(&spec.board);
+        }
+        let of = std::mem::replace(&mut spec.id, glib::uuid_string_random().to_string());
+        let id = spec.id.clone();
+        let order = beside(self.arranged(), &of, &id);
+        self.board.web.specs.borrow_mut().push(spec);
         self.keep_web_order(&order);
         self.place_web_columns();
-        if let Some(twin) = self.web_column(&twin_id) {
-            // Before its page loads, which waits for the proxy.
-            twin.left.replace(column.stands());
-            twin.show_title();
-            self.bring_into_view(&twin.widget);
-        }
+        let column = self.web_column(&id)?;
+        // Before its page loads, which waits for the proxy.
+        column.left.replace(left);
+        column.show_title();
+        self.bring_into_view(&column.widget);
+        Some(column)
     }
 
     /// Move a web page to the end of another board, with its page as it is.
@@ -1114,6 +1289,7 @@ impl Window {
             .collect();
         // A page still there would write some of it back.
         of_them.iter().for_each(|column| column.unload());
+        self.close_web_windows(&folders);
         for folder in folders {
             let session = web.sessions.borrow().get(&folder).cloned();
             let kept = session.and_then(|session| session.website_data_manager());
@@ -1252,6 +1428,10 @@ impl Window {
         let name = name.to_string();
         match column {
             Some(column) => self.change_web_column(&column.id, |spec| {
+                if spec.url != url || spec.profile != profile {
+                    spec.kept_with.clear();
+                }
+                spec.linked &= spec.url == url;
                 (spec.url, spec.name, spec.profile) = (url, name, profile);
             }),
             None => {
@@ -1263,6 +1443,8 @@ impl Window {
                     url,
                     name,
                     profile,
+                    kept_with: String::new(),
+                    linked: false,
                     zoom: 1.0,
                     mobile: false,
                     minimized: false,
@@ -1345,6 +1527,25 @@ mod tests {
             Spec::read(&json!({ "id": "a", "url": "file:///etc" })),
             None
         );
+    }
+
+    #[test]
+    fn a_link_stays_signed_in_on_the_site_it_is_on() {
+        let [inbox, ..] = mail();
+        let from = page("one", &inbox);
+        assert_eq!(from.chosen_site().unwrap(), "x.com");
+        let at = Some("https://b.test/here");
+        // The column went on to another site, and signed in there.
+        let same = from.led_aside("https://b.test/more", at);
+        assert_eq!(same.folder(), "site-x.com");
+        assert_eq!(same.chosen_site(), None);
+        assert_eq!(Spec::read(&same.value()), Some(same.clone()));
+        assert_eq!(same.led_aside("https://b.test/", at).folder(), "site-x.com");
+        let other = same.led_aside("https://c.test/", at);
+        assert_eq!(other.folder(), "site-c.test");
+        let mut value = same.value();
+        value["kept_with"] = json!("../../x");
+        assert_eq!(Spec::read(&value).unwrap().folder(), "site-b.test");
     }
 
     #[test]

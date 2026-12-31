@@ -3,10 +3,12 @@
 
 use super::here::WEB_NOTIFIERS;
 use super::i18n::{because, t};
+use super::web_columns::Spec;
 use super::{ICON_NAME, Window, ask, notifies_by_freedesktop, open_uri, str_of};
 use adw::prelude::*;
-use gtk::{gio, glib};
+use gtk::{gdk, gio, glib};
 use serde_json::{Value, json};
+use std::cell::{Cell, RefCell};
 use std::path::Path;
 use std::rc::Rc;
 use webkit::prelude::*;
@@ -20,9 +22,12 @@ const PAGE: &str = "web-page";
 /// Hosts that only pass a link on, with the address it is really to.
 const PASSING_ON: [&str; 3] = ["l.instagram.com", "l.facebook.com", "l.threads.com"];
 
+/// Addresses as pages have them, whose escapes may be wrong or not of text.
+const AS_FOUND: glib::UriFlags = glib::UriFlags::PARSE_RELAXED.union(glib::UriFlags::ENCODED);
+
 /// The host of a web address.
 pub fn host(url: &str) -> Option<String> {
-    let url = glib::Uri::parse(url, glib::UriFlags::NONE).ok()?;
+    let url = glib::Uri::parse(url, AS_FOUND).ok()?;
     let web = matches!(url.scheme().as_str(), "http" | "https");
     let host = url.host().filter(|host| web && !host.is_empty())?;
     Some(host.to_lowercase())
@@ -66,29 +71,41 @@ fn led_to(url: &str) -> String {
 
 #[derive(Debug, PartialEq)]
 enum Goes {
-    /// On in the page.
+    /// On in the page, or wherever its link is to open.
     Here,
-    Outside(String),
+    /// To another app.
+    Outside,
     Nowhere,
 }
 
-/// Where a page may go: anywhere on the web by itself, as signing in does,
-/// but a link clicked to another site opens in the browser. `at` is the page
-/// it is on and `home` the column's own.
-fn goes(url: &str, clicked: bool, gesture: bool, at: &str, home: &str) -> Goes {
+/// Where a link opens, when not in the page it is on.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Aside {
+    Column,
+    Window,
+}
+
+/// Opens a web address aside of the page it is on.
+pub type Open = Rc<dyn Fn(&webkit::WebView, &str, Aside)>;
+
+/// Where a clicked link goes by how it was clicked, as in browsers with a
+/// column for a tab. `new` is whether it asks for a window itself.
+fn aside(new: bool, button: u32, keys: gdk::ModifierType) -> Option<Aside> {
+    let tab = keys.contains(gdk::ModifierType::CONTROL_MASK) || button == gdk::BUTTON_MIDDLE;
+    if !tab && keys.contains(gdk::ModifierType::SHIFT_MASK) {
+        Some(Aside::Window)
+    } else {
+        (tab || new).then_some(Aside::Column)
+    }
+}
+
+/// Where a page may go: anywhere on the web, and to write or call someone if
+/// the user asked for it.
+fn goes(url: &str, gesture: bool) -> Goes {
     let scheme = url.split(':').next().unwrap_or_default().to_lowercase();
     match scheme.as_str() {
-        "http" | "https" => {
-            let to = led_to(url);
-            let there = site(&to);
-            if !clicked || there == site(at) || there == site(home) {
-                Goes::Here
-            } else {
-                Goes::Outside(to)
-            }
-        }
-        "about" | "blob" | "data" | "javascript" => Goes::Here,
-        "mailto" | "tel" if gesture => Goes::Outside(url.to_string()),
+        "http" | "https" | "about" | "blob" | "data" | "javascript" => Goes::Here,
+        "mailto" | "tel" if gesture => Goes::Outside,
         // Any other would start an app with what the page chose.
         _ => Goes::Nowhere,
     }
@@ -132,8 +149,8 @@ pub fn as_on_phone(web: &webkit::WebView) {
     }
 }
 
-/// Keep the page to what a column is for. `home` is the column's address.
-pub fn guard(web: &webkit::WebView, home: &str) {
+/// Keep the page to what a column is for, its links opened aside by `open`.
+pub fn guard(web: &webkit::WebView, open: &Open) {
     web.add_css_class(PAGE);
     // Cameras and microphones are refused below, but a page asking which there
     // are is enough for WebKit to ask the desktop, and to spin until it
@@ -141,7 +158,8 @@ pub fn guard(web: &webkit::WebView, home: &str) {
     if let Some(settings) = WebViewExt::settings(web) {
         settings.set_enable_media_stream(false);
     }
-    let own = home.to_string();
+    offer_for_links(web, open);
+    let opens = open.clone();
     web.connect_decide_policy(move |web, decision, kind| {
         use webkit::PolicyDecisionType::{NavigationAction, NewWindowAction, Response};
         // WebKit would drop a file it can't show, unless it is sent as an
@@ -163,37 +181,165 @@ pub fn guard(web: &webkit::WebView, home: &str) {
             return false;
         };
         let clicked = action.navigation_type() == webkit::NavigationType::LinkClicked;
-        let at = web.uri().unwrap_or_default();
         let gesture = action.is_user_gesture();
-        match goes(&url, clicked, gesture, &at, &own) {
-            // A link of the site to a new tab; what a script opens gets its
-            // window (see `popup`).
-            Goes::Here if kind == NewWindowAction && clicked => web.load_uri(&url),
-            Goes::Here => return false,
-            // A script clicked it, maybe an ad's: that starts no browser, and
-            // opens no window.
-            Goes::Outside(_) if !gesture => {
-                if kind == NavigationAction {
+        let new = kind == NewWindowAction;
+        let keys = gdk::ModifierType::from_bits_truncate(action.modifiers());
+        // What a script opens gets its window (see `popup`).
+        let to = aside(new, action.mouse_button(), keys).filter(|_| clicked);
+        match (goes(&url, gesture), to) {
+            (Goes::Here, None) => return false,
+            // A script clicked it, maybe an ad's: that opens nothing more, but
+            // may lead on in the site.
+            (Goes::Here, Some(_)) if !gesture => {
+                if !new {
                     return false;
                 }
-            }
-            Goes::Outside(url) => {
-                if let Some(window) = web.root().and_downcast::<gtk::Window>() {
-                    open_uri(&window, &url);
+                let there = site(&url);
+                if there.is_none() || there == web.uri().and_then(|at| site(&at)) {
+                    web.load_uri(&url);
                 }
             }
-            Goes::Nowhere => {}
+            (Goes::Here, Some(to)) if host(&url).is_some() => opens(web, &led_to(&url), to),
+            // Of this page alone, such as a blob.
+            (Goes::Here, Some(_)) if new => web.load_uri(&url),
+            (Goes::Here, Some(_)) => return false,
+            (Goes::Outside, _) => open_outside(web, &url),
+            (Goes::Nowhere, _) => {}
         }
         decision.ignore();
         true
     });
-    let own = home.to_string();
-    web.connect_create(move |web, _| popup(web, &own).map(|page| page.upcast()));
+    let opens = open.clone();
+    web.connect_create(move |web, _| popup(web, &opens).map(|page| page.upcast()));
     // Notifying is allowed before this (see `pass_on_notices`).
     web.connect_permission_request(|_, request| {
         request.deny();
         true
     });
+}
+
+fn open_outside(web: &webkit::WebView, url: &str) {
+    if let Some(window) = web.root().and_downcast::<gtk::Window>() {
+        open_uri(&window, url);
+    }
+}
+
+/// Have the menu of a link open it as a click would. WebKit's own items open
+/// windows, and don't say that the user chose them.
+fn offer_for_links(web: &webkit::WebView, open: &Open) {
+    let open = open.clone();
+    web.connect_context_menu(move |web, menu, hit| {
+        use webkit::ContextMenuAction::{OpenLink, OpenLinkInNewWindow};
+        let Some(link) = hit.link_uri().filter(|_| hit.context_is_link()) else {
+            return false;
+        };
+        let goes = goes(&link, true);
+        let on_web = host(&link).is_some();
+        for item in menu.items() {
+            let stock = item.stock_action();
+            // WebKit's own does for what is of this page alone.
+            let kept = goes == Goes::Here && !on_web;
+            if stock == OpenLinkInNewWindow || (stock == OpenLink && !kept) {
+                menu.remove(&item);
+            }
+        }
+        let item = |at: i32, says: &str, run: Box<dyn Fn(&webkit::WebView)>| {
+            let action = gio::SimpleAction::new(&format!("link-{at}"), None);
+            let web = web.downgrade();
+            action.connect_activate(move |_, _| {
+                if let Some(web) = web.upgrade() {
+                    run(&web);
+                }
+            });
+            menu.insert(
+                &webkit::ContextMenuItem::from_gaction(&action, says, None),
+                at,
+            );
+        };
+        let url = link.to_string();
+        match goes {
+            Goes::Here if on_web => {
+                let to = led_to(&link);
+                let (open, column) = (open.clone(), to.clone());
+                item(
+                    0,
+                    t("chat.actions.openLink"),
+                    Box::new(move |web| web.load_uri(&url)),
+                );
+                item(
+                    1,
+                    t("gnome.web.openInColumn"),
+                    Box::new(move |web| open(web, &column, Aside::Column)),
+                );
+                item(
+                    2,
+                    t("gnome.web.openInBrowser"),
+                    Box::new(move |web| open_outside(web, &to)),
+                );
+            }
+            Goes::Outside => item(
+                0,
+                t("chat.actions.openLink"),
+                Box::new(move |web| open_outside(web, &url)),
+            ),
+            _ => {}
+        }
+        // Nothing left to offer: no empty menu.
+        menu.n_items() == 0
+    });
+}
+
+/// `shown` with a place in its corner for where links go.
+pub fn with_address(shown: &impl IsA<gtk::Widget>) -> (gtk::Overlay, gtk::Label) {
+    let address = gtk::Label::builder()
+        .halign(gtk::Align::Start)
+        .valign(gtk::Align::End)
+        .ellipsize(gtk::pango::EllipsizeMode::End)
+        .can_target(false)
+        .visible(false)
+        .css_classes(["link-address"])
+        .build();
+    let over = gtk::Overlay::builder().child(shown).build();
+    over.add_overlay(&address);
+    (over, address)
+}
+
+/// How much of an address is said: more than there is room for.
+const LONGEST_ADDRESS: usize = 500;
+
+/// Say in `address` where the link under the pointer in `web` goes.
+pub fn say_where_links_go(web: &webkit::WebView, address: &gtk::Label) {
+    let says = address.downgrade();
+    web.connect_mouse_target_changed(move |_, target, _| {
+        let Some(says) = says.upgrade() else { return };
+        let link = target.link_uri().filter(|_| target.context_is_link());
+        says.set_visible(link.is_some());
+        if let Some(link) = link {
+            // One may hold a whole file.
+            says.set_label(&link.chars().take(LONGEST_ADDRESS).collect::<String>());
+        }
+    });
+    let hide = |address: &gtk::Label| {
+        let says = address.downgrade();
+        move || {
+            if let Some(says) = says.upgrade() {
+                says.set_visible(false);
+            }
+        }
+    };
+    let left = gtk::EventControllerMotion::new();
+    let gone = hide(address);
+    left.connect_leave(move |_| gone());
+    web.add_controller(left);
+    // Its link may be gone with the page.
+    let gone = hide(address);
+    web.connect_load_changed(move |_, now| {
+        if now == webkit::LoadEvent::Committed {
+            gone();
+        }
+    });
+    let gone = hide(address);
+    web.connect_unmap(move |_| gone());
 }
 
 /// Whether what a page goes to is a file to save, as WebKit can't show it.
@@ -212,14 +358,16 @@ fn is_file(decision: &webkit::PolicyDecision) -> bool {
 /// cookies of the page, which it can answer to.
 /// Never as on a phone, even from a page that is: passing for another browser
 /// may have a sign-in refused.
-fn popup(web: &webkit::WebView, home: &str) -> Option<webkit::WebView> {
+fn popup(web: &webkit::WebView, open: &Open) -> Option<webkit::WebView> {
     let over = web.root().and_downcast::<gtk::Window>()?;
     let page = webkit::WebView::builder().related_view(web).build();
-    guard(&page, home);
+    guard(&page, open);
+    let (shown, address) = with_address(&page);
+    say_where_links_go(&page, &address);
     let header = adw::HeaderBar::new();
     let content = adw::ToolbarView::new();
     content.add_top_bar(&header);
-    content.set_content(Some(&page));
+    content.set_content(Some(&shown));
     let window = adw::Window::builder()
         .transient_for(&over)
         .default_width(520)
@@ -321,7 +469,7 @@ pub async fn clear(kept: &webkit::WebsiteDataManager) -> Result<(), String> {
 /// The origin of a web address, as "https://x.com" or with its port.
 pub fn origin(url: &str) -> Option<String> {
     let host = host(url)?;
-    let url = glib::Uri::parse(url, glib::UriFlags::NONE).ok()?;
+    let url = glib::Uri::parse(url, AS_FOUND).ok()?;
     let port = match url.port() {
         port if port > 0 => format!(":{port}"),
         _ => String::new(),
@@ -329,14 +477,50 @@ pub fn origin(url: &str) -> Option<String> {
     Some(format!("{}://{host}{port}", url.scheme()))
 }
 
-/// The origins kept, and whether each may notify.
-fn read_notifiers(kept: &Value) -> Vec<(String, bool)> {
-    let kept = kept.as_array().into_iter().flatten();
-    kept.filter_map(|one| Some((origin(one["origin"].as_str()?)?, one["allowed"] == true)))
-        .collect()
+/// An origin that asked to notify.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Notifier {
+    pub origin: String,
+    pub allowed: bool,
+    /// Refused without the user saying so, as a link led to it.
+    unasked: bool,
 }
 
-/// What a notification opens: its column, and its ID among those shown.
+/// The origins kept.
+fn read_notifiers(kept: &Value) -> Vec<Notifier> {
+    let kept = kept.as_array().into_iter().flatten();
+    kept.filter_map(|one| {
+        let allowed = one["allowed"] == true;
+        Some(Notifier {
+            origin: origin(one["origin"].as_str()?)?,
+            allowed,
+            unasked: !allowed && one["unasked"] == true,
+        })
+    })
+    .collect()
+}
+
+/// The site the address of `home` leads `page` to as it is first loaded, such
+/// as x.com for twitter.com: as much the user's choice.
+fn lands_on(page: &webkit::WebView, home: Option<String>) -> Rc<RefCell<Option<String>>> {
+    let landed = Rc::new(RefCell::new(None));
+    let (found, on_its_way) = (landed.clone(), Cell::new(false));
+    page.connect_load_changed(move |page, now| {
+        let at = page.uri().and_then(|url| site(&url));
+        match now {
+            webkit::LoadEvent::Started => {
+                on_its_way.set(shows_nothing(page) && at.is_some() && at == home);
+            }
+            webkit::LoadEvent::Committed if on_its_way.take() => {
+                found.replace(at);
+            }
+            _ => {}
+        }
+    });
+    landed
+}
+
+/// What a notification opens: its column or window, and its ID among those shown.
 fn read_target(target: &str) -> Option<(String, String)> {
     let target: Value = serde_json::from_str(target).ok()?;
     let part = |at: usize| target[at].as_str().map(str::to_string);
@@ -344,27 +528,35 @@ fn read_target(target: &str) -> Option<(String, String)> {
 }
 
 impl Window {
-    /// The origins that asked to notify, and whether each may.
-    pub(super) fn web_notifiers(&self) -> Vec<(String, bool)> {
+    /// The origins that asked to notify.
+    pub(super) fn web_notifiers(&self) -> Vec<Notifier> {
         read_notifiers(&self.here.get(WEB_NOTIFIERS))
     }
 
-    /// Whether `origin` may notify; None when it never asked.
+    /// Whether `origin` may notify; None when nothing decided it for good.
     fn may_notify(&self, origin: &str) -> Option<bool> {
         let known = self.web_notifiers();
-        let known = known.into_iter().find(|(known, _)| known == origin);
-        known.map(|(_, may)| may)
+        let known = known.into_iter().find(|one| one.origin == origin);
+        known.filter(|one| !one.unasked).map(|one| one.allowed)
     }
 
-    pub(super) fn let_notify(&self, origin: &str, may: bool) {
+    pub(super) fn let_notify(&self, origin: &str, allowed: bool) {
+        self.keep_notifier(Notifier {
+            origin: origin.to_string(),
+            allowed,
+            unasked: false,
+        });
+    }
+
+    fn keep_notifier(&self, now: Notifier) {
         let mut known = self.web_notifiers();
-        match known.iter_mut().find(|(known, _)| known == origin) {
-            Some(one) => one.1 = may,
-            None => known.push((origin.to_string(), may)),
+        match known.iter_mut().find(|one| one.origin == now.origin) {
+            Some(one) => *one = now,
+            None => known.push(now),
         }
         let known: Vec<Value> = known
             .iter()
-            .map(|(origin, may)| json!({ "origin": origin, "allowed": may }))
+            .map(|one| json!({ "origin": one.origin, "allowed": one.allowed, "unasked": one.unasked }))
             .collect();
         if let Err(err) = self.here.set(WEB_NOTIFIERS, json!(known)) {
             eprintln!("meron-gnome: cannot save who may notify: {err}");
@@ -382,9 +574,12 @@ impl Window {
             let Some(w) = w.upgrade() else { return };
             let known = w.web_notifiers();
             let those = |may: bool| -> Vec<_> {
-                let known = known.iter().filter(|(_, one)| *one == may);
+                // One refused unasked may ask again, from a page of the user's.
+                let known = known
+                    .iter()
+                    .filter(|one| one.allowed == may && !one.unasked);
                 known
-                    .map(|(origin, _)| webkit::SecurityOrigin::for_uri(origin))
+                    .map(|one| webkit::SecurityOrigin::for_uri(&one.origin))
                     .collect()
             };
             let (allowed, refused) = (those(true), those(false));
@@ -395,9 +590,16 @@ impl Window {
         });
     }
 
-    /// Let a column's page notify, and show what it does as the app's own, to open that
-    /// column when clicked.
-    pub(super) fn pass_on_notices(self: &Rc<Self>, page: &webkit::WebView, column: &str) {
+    /// Let a page of `spec` notify, and show what it does as the app's own, to
+    /// open the column or window `shown_in` when clicked.
+    pub(super) fn pass_on_notices(
+        self: &Rc<Self>,
+        page: &webkit::WebView,
+        spec: &Spec,
+        shown_in: &str,
+    ) {
+        let chosen = spec.chosen_site();
+        let landed = lands_on(page, chosen.clone());
         let w = Rc::downgrade(self);
         page.connect_permission_request(move |page, request| {
             if !request.is::<webkit::NotificationPermissionRequest>() {
@@ -410,24 +612,43 @@ impl Window {
             match w.may_notify(&from) {
                 Some(false) => request.deny(),
                 known => {
-                    request.allow();
+                    // Only the site the user put on the board may by itself.
+                    // One a link led to waits for the user in Settings.
+                    let of = site(&from);
+                    let theirs = chosen.is_some() && (chosen == of || *landed.borrow() == of);
+                    let may = known.is_some() || theirs;
                     if known.is_none() {
-                        w.let_notify(&from, true);
+                        w.keep_notifier(Notifier {
+                            origin: from,
+                            allowed: may,
+                            unasked: !may,
+                        });
+                    }
+                    match may {
+                        true => request.allow(),
+                        false => request.deny(),
                     }
                 }
             }
             true
         });
-        let (w, column) = (Rc::downgrade(self), column.to_string());
+        let (w, shown_in) = (Rc::downgrade(self), shown_in.to_string());
+        let (home, name) = (site(&spec.url), spec.title());
         page.connect_show_notification(move |page, notice| {
             let Some(w) = w.upgrade() else { return false };
             // Turned off since the page was loaded.
             let from = page.uri().and_then(|url| origin(&url));
-            if from.and_then(|from| w.may_notify(&from)) == Some(false) {
+            if from.as_ref().and_then(|from| w.may_notify(from)) == Some(false) {
                 return true;
             }
-            let (Some(app), Some(shown)) = (w.window.application(), w.web_column(&column)) else {
+            let Some(app) = w.window.application() else {
                 return false;
+            };
+            // The page may have gone on to another site.
+            let at = from.as_deref();
+            let whose = match at.and_then(site) == home {
+                true => name.clone(),
+                false => at.and_then(host).unwrap_or_default(),
             };
             // GLib takes no NUL inside a string, and a page may send one.
             let text = |text: Option<glib::GString>| text.unwrap_or_default().replace('\0', "");
@@ -436,9 +657,9 @@ impl Window {
                 tag if tag.is_empty() => notice.id().to_string(),
                 tag => format!("tag-{tag}"),
             };
-            let id = format!("web-{column}-{tag}");
+            let id = format!("web-{shown_in}-{tag}");
             // Whose it is comes last, as the page writes the rest.
-            let body = format!("{}\n{}", text(notice.body()), shown.spec.title());
+            let body = format!("{}\n{}", text(notice.body()), whose);
             let body = match notifies_by_freedesktop() {
                 // The freedesktop service may read the body as markup.
                 true => glib::markup_escape_text(body.trim()).to_string(),
@@ -447,7 +668,7 @@ impl Window {
             let says = gio::Notification::new(&text(notice.title()));
             says.set_body(Some(&body));
             says.set_icon(&gio::ThemedIcon::new(ICON_NAME));
-            let target = json!([column, id]).to_string().to_variant();
+            let target = json!([shown_in, id]).to_string().to_variant();
             says.set_default_action_and_target_value(
                 &format!("app.{SHOW_WEB_COLUMN}"),
                 Some(&target),
@@ -470,13 +691,20 @@ impl Window {
         });
     }
 
-    /// Open the column a notification is of, and tell its page.
+    /// Open the column or window a notification is of, and tell its page.
     pub fn show_notified_page(self: &Rc<Self>, target: &str) {
-        self.window.present();
-        let Some((column, id)) = read_target(target) else {
+        let target = read_target(target);
+        let window = target.as_ref().and_then(|(of, _)| self.web_window(of));
+        match &window {
+            Some(window) => window.present(),
+            None => self.window.present(),
+        }
+        let Some((column, id)) = target else {
             return;
         };
-        self.show_web_column(&column);
+        if window.is_none() {
+            self.show_web_column(&column);
+        }
         let notice = self.board.web.notices.borrow_mut().remove(&id);
         if let Some(notice) = notice {
             notice.clicked();
@@ -569,15 +797,32 @@ impl Window {
                 download.cancel();
                 return true;
             };
+            // Opened for the file alone, a page has nothing to show.
+            // The window it is in stays while it asks.
+            let empty = download.web_view().filter(shows_nothing);
+            let own = empty.as_ref().and_then(|page| page.root());
+            let own = own.and_downcast::<adw::Window>();
+            let own = own.filter(|window| window.is_visible());
+            let (over, asking) = match (own, empty) {
+                (Some(own), asking) => (own.upcast(), asking),
+                (None, Some(page)) => {
+                    w.drop_empty_page(page);
+                    (w.front_window(), None)
+                }
+                (None, None) => (w.front_window(), None),
+            };
             let (download, name) = (download.clone(), crate::files::plain_name(name));
             glib::spawn_future_local(async move {
-                match ask::save_as(&w.window, t("chats.download"), &name).await {
+                match ask::save_as(&over, t("chats.download"), &name).await {
                     Some(path) => {
                         // The dialog asked about a file already there.
                         download.set_allow_overwrite(true);
                         download.set_destination(&path.to_string_lossy());
                     }
                     None => download.cancel(),
+                }
+                if let Some(page) = asking {
+                    w.drop_empty_page(page);
                 }
             });
             true
@@ -594,6 +839,12 @@ impl Window {
     }
 }
 
+/// Whether nothing was ever loaded in `page`.
+fn shows_nothing(page: &webkit::WebView) -> bool {
+    let been = page.back_forward_list();
+    been.is_none_or(|been| been.current_item().is_none())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -605,6 +856,9 @@ mod tests {
         assert_eq!(site("https://api.x.com/1").unwrap(), "x.com");
         assert_eq!(site("http://localhost:3000/").unwrap(), "localhost");
         assert_eq!(site("mailto:a@b.c"), None);
+        for odd in ["https://a.example.org/?q=50%", "https://example.org/caf%E9"] {
+            assert_eq!(site(odd).unwrap(), "example.org", "{odd}");
+        }
     }
 
     #[test]
@@ -620,24 +874,32 @@ mod tests {
     }
 
     #[test]
-    fn links_to_other_sites_leave_the_column() {
-        let home = "https://x.com";
-        let from = |url: &str, clicked| goes(url, clicked, true, home, home);
-        assert_eq!(from("https://api.x.com/a", true), Goes::Here);
-        assert_eq!(from("https://accounts.google.com/", false), Goes::Here);
-        let other = "https://example.org/";
-        assert_eq!(from(other, true), Goes::Outside(other.into()));
-        assert_eq!(from("steam://run/1", true), Goes::Nowhere);
-        assert_eq!(
-            goes("mailto:a@b.c", false, false, home, home),
-            Goes::Nowhere
-        );
-        let instagram = "https://www.instagram.com/";
+    fn a_page_goes_anywhere_on_the_web() {
+        assert_eq!(goes("https://example.org/", false), Goes::Here);
+        assert_eq!(goes("blob:https://x.com/1", true), Goes::Here);
+        assert_eq!(goes("mailto:a@b.c", true), Goes::Outside);
+        assert_eq!(goes("mailto:a@b.c", false), Goes::Nowhere);
+        assert_eq!(goes("steam://run/1", true), Goes::Nowhere);
+    }
+
+    #[test]
+    fn a_link_passed_on_leads_past_that() {
         let passed = "https://l.instagram.com/?u=https%3A%2F%2Fexample.org%2F&e=1";
-        assert_eq!(
-            goes(passed, true, true, instagram, instagram),
-            Goes::Outside(other.into())
-        );
+        assert_eq!(led_to(passed), "https://example.org/");
+        assert_eq!(led_to("https://x.com/?u=a"), "https://x.com/?u=a");
+    }
+
+    #[test]
+    fn a_link_opens_aside_as_it_is_clicked() {
+        use gdk::ModifierType as Keys;
+        let (none, ctrl, shift) = (Keys::empty(), Keys::CONTROL_MASK, Keys::SHIFT_MASK);
+        assert_eq!(aside(false, 1, none), None);
+        assert_eq!(aside(true, 1, none), Some(Aside::Column));
+        assert_eq!(aside(false, 2, none), Some(Aside::Column));
+        assert_eq!(aside(false, 1, ctrl), Some(Aside::Column));
+        assert_eq!(aside(false, 1, ctrl | shift), Some(Aside::Column));
+        assert_eq!(aside(false, 1, shift), Some(Aside::Window));
+        assert_eq!(aside(true, 1, shift), Some(Aside::Window));
     }
 
     #[test]
@@ -652,12 +914,19 @@ mod tests {
         let kept = json!([
             { "origin": "https://a.test", "allowed": true },
             { "origin": "https://b.test", "allowed": false },
+            { "origin": "https://c.test", "allowed": false, "unasked": true },
             { "origin": "nonsense", "allowed": true },
         ]);
         let known = [
-            ("https://a.test".into(), true),
-            ("https://b.test".into(), false),
-        ];
+            ("https://a.test", true, false),
+            ("https://b.test", false, false),
+            ("https://c.test", false, true),
+        ]
+        .map(|(origin, allowed, unasked)| Notifier {
+            origin: origin.into(),
+            allowed,
+            unasked,
+        });
         assert_eq!(read_notifiers(&kept), known);
         assert!(read_notifiers(&Value::Null).is_empty());
     }

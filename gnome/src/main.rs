@@ -157,6 +157,7 @@ mod web_fullscreen;
 mod web_page;
 mod web_profiles;
 mod web_settings;
+mod web_window;
 mod week;
 mod whats_new;
 mod when;

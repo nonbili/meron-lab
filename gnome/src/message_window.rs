@@ -202,14 +202,19 @@ fn print_head(message: &Value) -> String {
     )
 }
 
+/// The keys that close a window showing mail.
+const CLOSING: &str = "<Control>w|Escape";
+
 impl Window {
     /// A window beside the main one, over which the app says things while it
-    /// is in front. `thread` is the conversation it shows, or empty.
-    fn beside_window(
+    /// is in front. `thread` is the conversation it shows, or empty, and
+    /// `closing` the keys that close it.
+    pub fn beside_window(
         self: &Rc<Self>,
         title: &str,
         size: (i32, i32),
         thread: &str,
+        closing: &str,
     ) -> (adw::Window, adw::ToolbarView) {
         let view = adw::ToolbarView::new();
         let toasts = adw::ToastOverlay::new();
@@ -224,7 +229,7 @@ impl Window {
         let keys = gtk::ShortcutController::new();
         keys.set_scope(gtk::ShortcutScope::Managed);
         keys.add_shortcut(gtk::Shortcut::new(
-            gtk::ShortcutTrigger::parse_string("<Control>w|Escape"),
+            gtk::ShortcutTrigger::parse_string(closing),
             Some(gtk::NamedAction::new("window.close")),
         ));
         window.add_controller(keys);
@@ -295,7 +300,7 @@ impl Window {
                 Ok(messages) => messages,
                 Err(err) => return w.say(&plain(&err)),
             };
-            let (window, view) = w.beside_window(titled(&subject), (820, 720), &thread_id);
+            let (window, view) = w.beside_window(titled(&subject), (820, 720), &thread_id, CLOSING);
             let page = w.conversation_page(&ids, &subject, &messages, starred, place);
             view.add_top_bar(&adw::HeaderBar::new());
             view.set_content(Some(&page));
@@ -354,7 +359,7 @@ impl Window {
                 Err(err) => return w.say(&because(t("source.failed"), &err)),
             };
             let subject = str_of(&message, "subject");
-            let (window, view) = w.beside_window(titled(&subject), (820, 720), "");
+            let (window, view) = w.beside_window(titled(&subject), (820, 720), "", CLOSING);
             let cut = raw.len() > SOURCE_SHOWN;
             let text = String::from_utf8_lossy(&raw[..raw.len().min(SOURCE_SHOWN)]);
             // GTK ends text at a zero byte.
@@ -558,7 +563,7 @@ impl Window {
     /// shown yet.
     fn message_window(self: &Rc<Self>, message: &Value, about: &str) -> adw::Window {
         let subject = str_of(message, "subject");
-        let (window, view) = self.beside_window(titled(&subject), (820, 720), "");
+        let (window, view) = self.beside_window(titled(&subject), (820, 720), "", CLOSING);
         let column = gtk::Box::new(gtk::Orientation::Vertical, 14);
         let title = super::label(titled(&subject), &["title-3"]);
         title.set_wrap(true);

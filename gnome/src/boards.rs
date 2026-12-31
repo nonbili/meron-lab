@@ -427,6 +427,20 @@ impl Window {
         }
     }
 
+    /// The ID of the board to put a page on whose own is gone: the one shown,
+    /// or a new one where there is none.
+    pub fn board_for_pages(self: &Rc<Self>) -> String {
+        if let Some(board) = self.shown_board() {
+            return str_of(&board, "id");
+        }
+        let board = new_board(NAME.t(), &[]);
+        let id = str_of(&board, "id");
+        self.board.boards.borrow_mut().push(board);
+        self.save_boards();
+        self.redraw_strip();
+        id
+    }
+
     pub fn save_boards(self: &Rc<Self>) {
         self.board.stored.set(true);
         let boards = json!(*self.board.boards.borrow());

@@ -604,6 +604,20 @@ tabbar tabbox.single-tab tab:selected:hover {
   padding: 0 6px 0 12px;
   border-bottom: 1px solid var(--border-color);
 }
+/* Where the link under the pointer goes, over the page's corner. */
+.link-address {
+  padding: 3px 8px;
+  font-size: smaller;
+  color: var(--popover-fg-color);
+  background-color: var(--popover-bg-color);
+  border: 1px solid var(--border-color);
+  border-width: 1px 1px 0 0;
+  border-top-right-radius: 6px;
+}
+.link-address:dir(rtl) {
+  border-width: 1px 0 0 1px;
+  border-radius: 6px 0 0 0;
+}
 .kanban-column.minimized .kanban-head {
   padding: 10px 0;
   border-bottom: none;
