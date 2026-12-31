@@ -271,7 +271,7 @@ pub fn offer_menu(part: &impl IsA<gtk::Widget>, over: &gtk::Box) {
         let Some(window) = over.root().and_downcast::<gtk::ApplicationWindow>() else {
             return;
         };
-        let menu = super::menus::popover(&super::main_menu(&window));
+        let menu = super::menus::popover(&super::frame_menu(&window));
         click.set_state(gtk::EventSequenceState::Claimed);
         let spot = gdk::Rectangle::new(at.x() as i32, at.y() as i32, 1, 1);
         super::menus::show_at(&menu, &over, &spot);

@@ -248,8 +248,12 @@ pub(super) fn tools() -> gtk::Box {
         .primary(true)
         .build();
     menu_button.add_css_class("flat");
-    // Made as it opens, with the shortcuts as they are set then.
-    menus::made_as_it_opens(&menu_button, main_menu);
+    // Made as it opens, with what has room in the header then.
+    menu_button.set_create_popup_func(|button| {
+        if let Some(window) = button.root().and_downcast::<gtk::ApplicationWindow>() {
+            button.set_menu_model(Some(&main_menu(&window)));
+        }
+    });
     tools.append(&menu_button);
     tools
 }
@@ -312,63 +316,128 @@ fn about_dialog() -> adw::AboutDialog {
     about
 }
 
-/// Meron's quick menu, the GNOME way: what to add or open, then the app's
-/// own entries at the bottom.
-pub(super) fn main_menu(window: &gtk::ApplicationWindow) -> menus::Groups {
-    let item = |icon: &'static str, text: &str, action: &str| {
-        menus::Item::act(window, icon, text, &format!("win.{action}"), None)
-    };
-    let main = vec![
-        item("system-search-symbolic", t("palette.label"), "palette"),
-        item("document-open-symbolic", t("eml.open"), "open-eml"),
-        item(
-            "list-add-symbolic",
-            t("accounts.actions.addAccount"),
-            "add-account",
-        ),
-        item("meron-smart-folder-symbolic", t("views.add"), "new-view"),
-        item(
-            "meron-board-symbolic",
-            t("kanban.actions.addBoard"),
-            "new-board",
-        ),
-        item(
-            "view-refresh-symbolic",
-            t("threads.actions.syncMailbox"),
-            "sync",
-        ),
-        item("emblem-system-symbolic", t("settings.label"), "preferences"),
-        item("help-about-symbolic", t("about.title"), "about"),
-    ];
-    // Not in Meron's menu.
-    let mut own = vec![item(
-        "input-keyboard-symbolic",
-        t("shortcuts.title"),
-        "shortcuts",
-    )];
-    // Left out where the app has no say in its updates (see wire_updates).
-    if window.lookup_action("updates").is_some() {
-        own.push(item(
-            "software-update-available-symbolic",
-            t("updates.checkForUpdates"),
-            "updates",
-        ));
-    }
-    own.push(item(
-        "application-exit-symbolic",
-        t("store.newer.quit"),
-        "quit",
-    ));
-    let panels: Vec<menus::Item> = panel_names()
+/// Something the main menu offers: its icon, what it says, and the window's
+/// action it does, with what that is given.
+type Entry = (
+    &'static str,
+    &'static str,
+    &'static str,
+    Option<glib::Variant>,
+);
+
+/// What the main menu offers, in groups. Contacts, the calendar and Tasks
+/// come first where their buttons have no room; then what Meron's menu
+/// offers; then the app's settings, its shortcuts and about it; then Quit.
+fn main_entries(window: &gtk::ApplicationWindow) -> Vec<Vec<Entry>> {
+    let panels: Vec<Entry> = panel_names()
         .into_iter()
         .filter(|(_, _, panel)| lacks_room(panel))
-        .map(|(icon, title, panel)| {
-            menus::Item::act(window, icon, title, "win.panel", Some(panel.to_variant()))
-        })
+        .map(|(icon, title, panel)| (icon, title, "win.panel", Some(panel.to_variant())))
         .collect();
-    let mut groups = vec![main, own];
+    let main = vec![
+        (
+            "system-search-symbolic",
+            t("palette.label"),
+            "win.palette",
+            None,
+        ),
+        (
+            "document-open-symbolic",
+            t("eml.open"),
+            "win.open-eml",
+            None,
+        ),
+        (
+            "list-add-symbolic",
+            t("accounts.actions.addAccount"),
+            "win.add-account",
+            None,
+        ),
+        (
+            "meron-smart-folder-symbolic",
+            t("views.add"),
+            "win.new-view",
+            None,
+        ),
+        (
+            "meron-board-symbolic",
+            t("kanban.actions.addBoard"),
+            "win.new-board",
+            None,
+        ),
+        (
+            "view-refresh-symbolic",
+            t("threads.actions.syncMailbox"),
+            "win.sync",
+            None,
+        ),
+    ];
+    let mut own = vec![
+        (
+            "emblem-system-symbolic",
+            t("settings.label"),
+            "win.preferences",
+            None,
+        ),
+        // Not in Meron's menu.
+        (
+            "input-keyboard-symbolic",
+            t("shortcuts.title"),
+            "win.shortcuts",
+            None,
+        ),
+    ];
+    // Left out where the app has no say in its updates (see wire_updates).
+    if window.lookup_action("updates").is_some() {
+        own.push((
+            "software-update-available-symbolic",
+            t("updates.checkForUpdates"),
+            "win.updates",
+            None,
+        ));
+    }
+    own.push(("help-about-symbolic", t("about.title"), "win.about", None));
+    let quit = vec![(
+        "application-exit-symbolic",
+        t("store.newer.quit"),
+        "win.quit",
+        None,
+    )];
+    let mut groups = vec![main, own, quit];
     if !panels.is_empty() {
         groups.insert(0, panels);
     }
     groups
+}
+
+/// The main menu, as GNOME apps have it: GTK's own, with no icons and the
+/// keys beside what they do.
+fn main_menu(window: &gtk::ApplicationWindow) -> gio::Menu {
+    let menu = gio::Menu::new();
+    for group in main_entries(window) {
+        let section = gio::Menu::new();
+        for (_, text, action, target) in group {
+            let item = gio::MenuItem::new(Some(text), None);
+            item.set_action_and_target_value(Some(action), target.as_ref());
+            section.append_item(&item);
+        }
+        menu.append_section(None, &section);
+    }
+    menu
+}
+
+/// The same for a right click on the window's frame, with icons, as the
+/// other right-click menus have.
+pub(super) fn frame_menu(window: &gtk::ApplicationWindow) -> menus::Groups {
+    main_entries(window)
+        .into_iter()
+        .map(|group| {
+            group
+                .into_iter()
+                .map(|(icon, text, action, target)| {
+                    menus::Item::act(window, icon, text, action, target)
+                })
+                .collect()
+        })
+        .collect()
 }

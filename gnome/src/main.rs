@@ -177,7 +177,7 @@ use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use thread_list::{Card, Load, is_feed_thread, list_filter_button, on_double_click, thread_name};
 use webkit::prelude::*;
-use window_actions::{app_version, main_menu, offer_tool, tools};
+use window_actions::{app_version, frame_menu, offer_tool, tools};
 use window_state::WindowState;
 
 /// Development builds get an ID and a profile of their own, as in the desktop
@@ -755,7 +755,7 @@ impl Window {
             adw::LengthUnit::Sp,
         ));
         // Where that leaves too little beside the strip, it goes behind a
-        // button, and the panels' buttons into the menu (see main_menu).
+        // button, and the panels' buttons into the menu (see main_entries).
         let slim = adw::Breakpoint::new(adw::BreakpointCondition::new_length(
             adw::BreakpointConditionLengthType::MaxWidth,
             480.0,
