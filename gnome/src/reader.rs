@@ -1065,6 +1065,7 @@ impl Window {
             let whole = Rc::new(RefCell::new(shown));
             let account = str_of(message, "account_id");
             let web = self.mail_html_view(whole.clone(), &account, &fold);
+            crate::web_page::say_where_links_go(&web, &bodies.address);
             search.add_page(&web, &id, &fold);
             page = Some(web.clone());
             if crate::remote::may_load(message) && blocked {
@@ -1599,10 +1600,13 @@ pub fn is_draft(message: &Value) -> bool {
     message["folder_role"].as_str() == Some("drafts")
 }
 
+/// A message's text, in the size and leading mail_web.rs gives a page.
 pub(crate) fn body_label(text: &str) -> gtk::Label {
+    use crate::prefs;
     let size = gtk::pango::AttrList::new();
-    size.insert(gtk::pango::AttrFloat::new_scale(
-        crate::prefs::message_scale(),
+    size.insert(gtk::pango::AttrFloat::new_scale(prefs::message_scale()));
+    size.insert(gtk::pango::AttrInt::new_line_height_absolute(
+        (prefs::message_line() * f64::from(gtk::pango::SCALE)).round() as i32,
     ));
     let font = crate::prefs::message_font();
     if !font.is_empty() {

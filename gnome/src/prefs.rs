@@ -170,9 +170,43 @@ pub fn css_families(families: &str) -> String {
         .join(", ")
 }
 
+/// How far apart a message's lines are, by the size of its text, as in Meron.
+pub const MESSAGE_LEADING: f64 = 1.45;
+
+/// The interface's own font, which messages are drawn in where nothing else is
+/// chosen: its families, and its size in CSS pixels.
+pub fn interface_font() -> (String, f64) {
+    let name = gtk::Settings::default().and_then(|settings| settings.gtk_font_name());
+    let font = gtk::pango::FontDescription::from_string(name.as_deref().unwrap_or_default());
+    let family = font.family().unwrap_or_default().to_string();
+    let size = f64::from(font.size()) / f64::from(gtk::pango::SCALE);
+    let pixels = if font.is_size_absolute() {
+        size
+    } else {
+        size * 96.0 / 72.0
+    };
+    // One that names no size is drawn at GNOME's usual 11 points.
+    (family, if pixels > 0.0 { pixels } else { 44.0 / 3.0 })
+}
+
+/// How much the desktop enlarges text. WebKit does so to a page by itself.
+fn text_scaling() -> f64 {
+    let dpi = gtk::Settings::default().map_or(-1, |settings| settings.gtk_xft_dpi());
+    if dpi > 0 {
+        f64::from(dpi) / 1024.0 / 96.0
+    } else {
+        1.0
+    }
+}
+
 /// How large message bodies are drawn, for the labels that show them.
 pub fn message_scale() -> f64 {
     SCALE.get()
+}
+
+/// How tall a line of a message is, in a label or a page that sets no other.
+pub fn message_line() -> f64 {
+    interface_font().1 * text_scaling() * message_scale() * MESSAGE_LEADING
 }
 
 /// What becomes of a message too long to show whole, in the order offered.

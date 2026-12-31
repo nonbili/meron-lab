@@ -202,6 +202,15 @@ impl Window {
                 read,
             ));
         }
+        // Its own menu hides the header, and is gone with it.
+        if self.is_bare(&id) {
+            let of = id.clone();
+            choices.push((
+                "view-reveal-symbolic",
+                t("gnome.board.showHeader"),
+                self.doing(move |w| w.set_bare(&of, false)),
+            ));
+        }
         let delete = self.doing(move |w| {
             let (w, id) = (w.clone(), id.clone());
             glib::spawn_future_local(async move { w.ask_to_delete_board(&w.window, &id).await });

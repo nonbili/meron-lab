@@ -223,6 +223,9 @@ pub struct Board {
     pub column_width: Cell<i32>,
     width_line: gtk::Box,
     width_label: gtk::Label,
+    /// The row with the name, the filters and that menu, which a board may
+    /// go without.
+    head: gtk::Box,
     menu_button: gtk::MenuButton,
     narrower: gtk::Button,
     wider: gtk::Button,
@@ -344,23 +347,26 @@ impl Board {
 
     /// Open the choice of columns to add: at the "+" at the end of the row,
     /// scrolled into view, or below the board's menu button where that is
-    /// hidden.
+    /// hidden, or at the top of a board without a header.
     fn offer_columns(&self) {
         if self.add_slot.get_visible() {
             self.add_button.grab_focus();
             self.add_button.popup();
             return;
         }
-        let row = self.menu_button.parent();
-        let at = row
-            .as_ref()
-            .and_then(|row| self.menu_button.compute_bounds(row));
-        let (Some(row), Some(at)) = (row, at) else {
-            return;
+        let (over, at) = if self.head.get_visible() {
+            let Some(at) = self.menu_button.compute_bounds(&self.head) else {
+                return;
+            };
+            (&self.head, at)
+        } else {
+            let middle = self.root.width() as f32 / 2.0;
+            let top = gtk::graphene::Rect::new(middle, 0.0, 1.0, 1.0);
+            (&self.root, top)
         };
         if self.add_button.popover().is_some() {
             self.add_button.set_popover(None::<&gtk::Popover>);
-            self.add_popover.set_parent(&row);
+            self.add_popover.set_parent(over);
         }
         self.add_popover
             .set_pointing_to(Some(&gtk::gdk::Rectangle::new(
@@ -602,6 +608,7 @@ impl Board {
             column_width: Cell::new(COLUMN_WIDTH),
             width_line,
             width_label,
+            head: title_row,
             menu_button,
             narrower,
             wider,
@@ -758,6 +765,14 @@ impl Window {
         actions.add_action(fit);
 
         let w = self.clone();
+        let head = gio::SimpleAction::new("toggle-header", None);
+        head.connect_activate(move |_, _| {
+            let shown = w.board.shown.borrow().clone();
+            w.set_bare(&shown, !w.is_bare(&shown));
+        });
+        actions.add_action(&head);
+
+        let w = self.clone();
         let settings = gio::SimpleAction::new("settings", None);
         settings.connect_activate(move |_, _| w.board_settings());
         actions.add_action(&settings);
@@ -830,11 +845,19 @@ impl Window {
                     "board.lock-scroll",
                 ),
             ],
-            vec![item(
-                "emblem-system-symbolic",
-                t("kanban.board.settings"),
-                "board.settings",
-            )],
+            vec![
+                // Back from the board's menu in the strip.
+                item(
+                    "view-conceal-symbolic",
+                    t("gnome.board.hideHeader"),
+                    "board.toggle-header",
+                ),
+                item(
+                    "emblem-system-symbolic",
+                    t("kanban.board.settings"),
+                    "board.settings",
+                ),
+            ],
         ]
     }
 
@@ -852,6 +875,21 @@ impl Window {
             .set_sensitive(width > COLUMN_WIDTH_RANGE.0);
         self.board.wider.set_sensitive(width < COLUMN_WIDTH_RANGE.1);
         self.fit_columns();
+    }
+
+    /// Show the board's header, unless it goes without.
+    pub(super) fn show_board_head(&self) {
+        let bare = self.is_bare(&self.board.shown.borrow());
+        self.board.head.set_visible(!bare);
+    }
+
+    /// What the board's header has its columns show, and whether only what has
+    /// attachments. Everything without one: nothing would tell of a filter.
+    pub(super) fn board_filter(&self) -> (Filter, bool) {
+        if self.is_bare(&self.board.shown.borrow()) {
+            return (Filter::All, false);
+        }
+        (self.board.filter.get(), self.board.attachments_only.get())
     }
 
     /// Give the columns their width, as the board shown has them.
@@ -1129,7 +1167,6 @@ impl Window {
         }
     }
 
-    /// Show the board chosen, as it is stored now.
     /// The conversations of the column `list` is in.
     pub(super) fn board_threads(&self, list: &gtk::ListBox) -> Option<Vec<Value>> {
         let columns = self.board.columns.borrow();
@@ -1163,6 +1200,7 @@ impl Window {
             .map(|column| (column.list.clone(), column.threads.borrow().clone()))
     }
 
+    /// Show the board chosen, as it is stored now.
     pub(super) fn open_board(self: &Rc<Self>) {
         let Some(board) = self.shown_board() else {
             return;
@@ -1497,6 +1535,7 @@ impl Window {
             }
             before = Some(widget);
         }
+        self.show_board_head();
         self.fit_columns();
     }
 

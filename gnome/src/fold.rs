@@ -1170,8 +1170,7 @@ impl FoldBox {
         if self.fold().is_whole() {
             return 0;
         }
-        let metrics = self.pango_context().metrics(None, None);
-        let line = metrics.height() / gtk::pango::SCALE;
+        let line = crate::prefs::message_line().round() as i32;
         folded_line_count(self.imp().content_height.get(), line.max(1))
     }
 
@@ -1302,6 +1301,8 @@ pub struct Bodies {
     top_cover: Cell<i32>,
     /// What floats over the view's bottom, such as the quick reply.
     bottom_cover: RefCell<glib::WeakRef<gtk::Widget>>,
+    /// Says where the link under the pointer goes, in the view's corner.
+    pub address: gtk::Label,
     /// The search matches the reader folded its bodies over.
     dismissed: Dismissed,
 }
@@ -1333,6 +1334,8 @@ impl Bodies {
         floating.add_css_class("floating");
         let overlay = gtk::Overlay::builder().child(scroll).build();
         overlay.add_overlay(&floating);
+        let address = crate::web_page::address();
+        overlay.add_overlay(&address);
         let this = Rc::new(Self {
             stays_at_end,
             pinned: Cell::new(stays_at_end),
@@ -1347,6 +1350,7 @@ impl Bodies {
             updating: Cell::new(false),
             top_cover: Cell::new(0),
             bottom_cover: RefCell::default(),
+            address,
             dismissed: Dismissed::default(),
         });
 
@@ -1505,6 +1509,10 @@ impl Bodies {
         self.top_cover.set(top);
         self.bottom_cover
             .replace(bottom.upcast_ref::<gtk::Widget>().downgrade());
+        // It is said over what floats at the end too, which came later.
+        if let Some(overlay) = self.overlay.upgrade() {
+            self.address.insert_before(&overlay, gtk::Widget::NONE);
+        }
     }
 
     /// How much of the view's bottom lies below the top of what floats over

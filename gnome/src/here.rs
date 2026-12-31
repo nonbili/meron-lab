@@ -32,6 +32,8 @@ pub const WEB_PROFILES: &str = "web_profiles";
 /// The boards whose columns share the window's width, by ID. Not kept with the
 /// boards: Meron's other apps would drop what they don't know of one.
 pub const FITTED_BOARDS: &str = "fitted_boards";
+/// The boards without their header, by ID.
+pub const BARE_BOARDS: &str = "bare_boards";
 /// The origins that asked to notify, and whether each may.
 pub const WEB_NOTIFIERS: &str = "web_notifiers";
 

@@ -363,7 +363,10 @@ impl Window {
                     "favorite flag",
                 ),
             ];
-            for (at, (label, icon, words)) in filters.into_iter().enumerate() {
+            let bare = self.is_bare(&self.board.shown.borrow());
+            // They are its header's, and hold only while it is there.
+            let filters = filters.into_iter().filter(|_| !bare);
+            for (at, (label, icon, words)) in filters.enumerate() {
                 let shown = self.board.filters[at].is_active();
                 all.push(
                     doing(&label, icon, words, Rc::new(move |w| w.filter_board(at))).active(shown),
@@ -381,6 +384,21 @@ impl Window {
                 "board folder",
                 "board.add-column",
             ));
+            all.push(if bare {
+                action(
+                    t("gnome.board.showHeader"),
+                    "view-reveal-symbolic",
+                    "board toolbar",
+                    "board.toggle-header",
+                )
+            } else {
+                action(
+                    t("gnome.board.hideHeader"),
+                    "view-conceal-symbolic",
+                    "board toolbar",
+                    "board.toggle-header",
+                )
+            });
             all.push(action(
                 t("kanban.board.settings"),
                 "meron-board-symbolic",

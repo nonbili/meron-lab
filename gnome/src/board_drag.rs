@@ -1,11 +1,9 @@
 //! Dragging on the board: cards between columns, and columns to another place.
 
+use super::Window;
 use super::board::Column;
 use super::boards::{Card, ColumnSpec, Dropped, dropped};
-use super::i18n::t;
-use super::menus::Item;
 use super::web_columns::Placed;
-use super::{Window, menus};
 use adw::prelude::*;
 use gtk::glib;
 use std::cell::Cell;
@@ -326,54 +324,6 @@ impl Window {
         // Before a web page takes what is dragged over it for its own.
         target.set_propagation_phase(gtk::PropagationPhase::Capture);
         self.board.columns_box.add_controller(target);
-    }
-
-    /// `items`, and before the last of them to move `column` a place to
-    /// either side, which dragging it needs a pointer for.
-    pub(super) fn with_moves(
-        self: &Rc<Self>,
-        column: &gtk::Box,
-        mut items: menus::Groups,
-    ) -> menus::Groups {
-        let mirrored = column.direction() == gtk::TextDirection::Rtl;
-        let beside = move |w: &Window, column: &gtk::Box, right: bool| {
-            let drawn = w.board.columns_drawn();
-            let at = drawn.iter().position(|other| other == column)?;
-            let to = match right != mirrored {
-                true => at + 1,
-                false => at.checked_sub(1)?,
-            };
-            drawn.get(to).cloned()
-        };
-        let mut moves = Vec::new();
-        for (icon, text, right) in [
-            (
-                "go-previous-symbolic",
-                t("kanban.actions.moveColumnLeft"),
-                false,
-            ),
-            (
-                "go-next-symbolic",
-                t("kanban.actions.moveColumnRight"),
-                true,
-            ),
-        ] {
-            if beside(self, column, right).is_none() {
-                continue;
-            }
-            let (w, column) = (Rc::downgrade(self), column.downgrade());
-            moves.push(Item::new(icon, text, move || {
-                if let (Some(w), Some(column)) = (w.upgrade(), column.upgrade())
-                    && let Some(landing) = beside(&w, &column, right)
-                {
-                    w.move_column(&column, &landing, right != mirrored);
-                }
-            }));
-        }
-        if !moves.is_empty() {
-            items.insert(items.len().saturating_sub(1), moves);
-        }
-        items
     }
 
     /// Put a column before or after another, as the board and the web columns

@@ -1628,7 +1628,7 @@ fn placeholder() -> adw::StatusPage {
 }
 
 /// One post in full, rendered by WebKitGTK. Links open in the default browser.
-fn post_view(post: &Value, session: &webkit::NetworkSession) -> webkit::WebView {
+fn post_view(post: &Value, session: &webkit::NetworkSession) -> gtk::Overlay {
     let web = webkit::WebView::builder().network_session(session).build();
     web.set_vexpand(true);
     if let Some(settings) = WebViewExt::settings(&web) {
@@ -1640,8 +1640,9 @@ fn post_view(post: &Value, session: &webkit::NetworkSession) -> webkit::WebView 
         (!link.is_empty()).then_some(link.as_str()),
     );
     open_links_outside(&web);
-    crate::mail_web::show_where_links_go(&web);
-    web
+    let (shown, address) = web_page::with_address(&web);
+    web_page::say_where_links_go(&web, &address);
+    shown
 }
 
 /// Links clicked in a web view open in the default browser, never inside it.
@@ -1809,18 +1810,15 @@ fn split_author(subject: &str) -> (String, String) {
     }
 }
 
-/// "14:05" today, "Mon" this week, "3 Dec" this year, else "3 Dec 2025".
+/// "14:05" today, "3 Dec" this year, else "3 Dec 2025".
 fn short_date(unix: i64) -> String {
     use chrono::{Datelike, Local, TimeZone};
     let Some(when) = Local.timestamp_opt(unix, 0).single() else {
         return String::new();
     };
     let now = Local::now();
-    let days = (now.date_naive() - when.date_naive()).num_days();
-    if days == 0 {
+    if when.date_naive() == now.date_naive() {
         region::time(when.time())
-    } else if (1..7).contains(&days) {
-        date(when, "%a")
     } else if when.year() == now.year() {
         date(when, "%-d %b")
     } else {

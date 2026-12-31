@@ -2,7 +2,7 @@
 //! what each shows and looks like, and what dropping a card on a column does.
 
 use super::chat_sources::{Source, chat_account_of, is_chat};
-use super::here::FITTED_BOARDS;
+use super::here::{BARE_BOARDS, FITTED_BOARDS};
 use super::i18n::{Msg, because, msg, t, tf};
 use super::menus::{self, Item};
 use super::web_columns::Placed;
@@ -492,6 +492,7 @@ impl Window {
                     // There may be more of them than the screen has room for.
                     gtk::ScrolledWindow::builder()
                         .hscrollbar_policy(gtk::PolicyType::Never)
+                        .propagate_natural_width(true)
                         .propagate_natural_height(true)
                         .max_content_height(360)
                         .child(&menus::list(menu, &groups))
@@ -545,22 +546,50 @@ impl Window {
 
     /// Whether the columns of the board on screen share the window's width.
     pub fn is_fitted(&self) -> bool {
-        let fitted = self.here.get(FITTED_BOARDS);
-        let shown = self.board.shown.borrow();
-        fitted
-            .as_array()
-            .is_some_and(|all| all.iter().any(|id| *id == json!(*shown)))
+        self.is_among(FITTED_BOARDS, &self.board.shown.borrow())
     }
 
     /// Have the columns of a board share the window's width, or not.
     pub fn save_fitted(&self, id: &str, on: bool) {
-        let mut all = self.here.get(FITTED_BOARDS);
+        self.keep_among(FITTED_BOARDS, id, on);
+    }
+
+    /// Whether a board is shown without its header.
+    pub fn is_bare(&self, id: &str) -> bool {
+        self.is_among(BARE_BOARDS, id)
+    }
+
+    /// Show a board without its header, or with it.
+    pub fn set_bare(self: &Rc<Self>, id: &str, bare: bool) {
+        // Kept by the board's ID, which a board not stored yet loses.
+        if !self.board.stored.get() {
+            self.save_boards();
+        }
+        self.keep_among(BARE_BOARDS, id, bare);
+        if *self.board.shown.borrow() == id {
+            self.show_board_head();
+            // The filters in it hold only while it is there.
+            if self.on_board() {
+                self.clone().load_board();
+            }
+        }
+    }
+
+    /// Whether `key`, which lists boards of this computer, has one.
+    fn is_among(&self, key: &str, id: &str) -> bool {
+        let all = self.here.get(key);
+        all.as_array()
+            .is_some_and(|all| all.iter().any(|one| one == id))
+    }
+
+    fn keep_among(&self, key: &str, id: &str, on: bool) {
+        let mut all = self.here.get(key);
         let mut all = all.as_array_mut().map(std::mem::take).unwrap_or_default();
         all.retain(|other| other != id);
         if on {
             all.push(json!(id));
         }
-        if let Err(err) = self.here.set(FITTED_BOARDS, json!(all)) {
+        if let Err(err) = self.here.set(key, json!(all)) {
             eprintln!("meron-gnome: cannot save the board's layout: {err}");
         }
     }
@@ -703,6 +732,7 @@ impl Window {
         self.save_boards();
         self.forget_web_columns(id);
         self.save_fitted(id, false);
+        self.keep_among(BARE_BOARDS, id, false);
         if shown {
             match next {
                 Some(next) => self.show_board_of(&next),
@@ -1063,33 +1093,6 @@ impl Window {
             }
         });
         group.add(&badge);
-
-        let place = adw::ActionRow::builder()
-            .title(t("common.dragToReorder"))
-            .build();
-        for (icon, tooltip, step) in [
-            ("go-up-symbolic", t("rules.moveUp"), -1),
-            ("go-down-symbolic", t("rules.moveDown"), 1),
-        ] {
-            let button = gtk::Button::builder()
-                .icon_name(icon)
-                .tooltip_text(tooltip)
-                .valign(gtk::Align::Center)
-                .css_classes(["flat"])
-                .build();
-            let (w, id, changed) = (Rc::downgrade(self), id.clone(), on_changed.clone());
-            button.connect_clicked(move |_| {
-                if let Some(w) = w.upgrade() {
-                    w.move_board(&id, step);
-                    if let Some(cb) = &changed {
-                        cb();
-                    }
-                }
-            });
-            place.add_suffix(&button);
-        }
-        place.set_visible(self.board.boards.borrow().len() > 1);
-        group.add(&place);
 
         let end = adw::PreferencesGroup::new();
         let delete = adw::ButtonRow::builder()

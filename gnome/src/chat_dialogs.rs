@@ -1346,28 +1346,6 @@ impl Window {
             });
         }
 
-        let place = adw::ActionRow::builder()
-            .title(t("settings.account.position"))
-            .build();
-        for (icon, tooltip, step) in [
-            ("go-up-symbolic", t("rules.moveUp"), -1),
-            ("go-down-symbolic", t("rules.moveDown"), 1),
-        ] {
-            let button = gtk::Button::builder()
-                .icon_name(icon)
-                .tooltip_text(tooltip)
-                .valign(gtk::Align::Center)
-                .css_classes(["flat"])
-                .build();
-            let (w, id) = (Rc::downgrade(self), id.clone());
-            button.connect_clicked(move |_| {
-                if let Some(w) = w.upgrade() {
-                    w.move_account(&id, step);
-                }
-            });
-            place.add_suffix(&button);
-        }
-        prefs_group.add(&place);
         page.add(&prefs_group);
 
         let end = adw::PreferencesGroup::new();

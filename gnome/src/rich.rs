@@ -840,7 +840,7 @@ impl Rich {
             ),
             (
                 LINK,
-                "insert-link-symbolic",
+                "meron-link-symbolic",
                 with_keys("composer.toolbar.link", "Ctrl+K"),
             ),
         ] {

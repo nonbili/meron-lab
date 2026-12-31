@@ -57,7 +57,7 @@ fn look_icon(look: Look) -> &'static str {
         Look::Strikethrough => "format-text-strikethrough-symbolic",
         Look::Code => "text-x-generic-symbolic",
         Look::Spoiler => "view-conceal-symbolic",
-        Look::Link => "insert-link-symbolic",
+        Look::Link => "meron-link-symbolic",
         Look::Quote => "format-indent-more-symbolic",
     }
 }

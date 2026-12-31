@@ -299,7 +299,6 @@ row.menu-open:not(:selected):not(.picked) {
   border-radius: 999px;
   background: alpha(currentColor, 0.1);
 }
-/* A message's own menu keeps its time line as low as it was. */
 /* What a menu offers: closer together than buttons are. */
 .menu-list > contents {
   padding: 6px 0;
@@ -365,6 +364,7 @@ popover > contents .folder-scroll {
 .gallery-caption {
   padding: 8px 18px 12px;
 }
+/* A message's own menu keeps its time line as low as it was. */
 .message-menu,
 .message-menu > button {
   min-height: 20px;
@@ -609,7 +609,8 @@ tabbar tabbox.single-tab tab:selected:hover {
   padding: 3px 8px;
   font-size: smaller;
   color: var(--popover-fg-color);
-  background-color: var(--popover-bg-color);
+  /* Apart from the page, which is often as white as a popover. */
+  background-color: color-mix(in srgb, var(--popover-fg-color) 12%, var(--popover-bg-color));
   border: 1px solid var(--border-color);
   border-width: 1px 1px 0 0;
   border-top-right-radius: 6px;

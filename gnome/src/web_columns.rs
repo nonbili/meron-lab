@@ -31,6 +31,9 @@ pub struct Spec {
     pub id: String,
     board: String,
     pub url: String,
+    /// Where its page went on to, for the next start; empty while at its own
+    /// address.
+    at: String,
     /// What it is called; its site, when empty.
     name: String,
     /// The profile its cookies and storage are in; one for its site alone,
@@ -58,6 +61,9 @@ impl Spec {
             id: text("id"),
             board: text("board"),
             url: text("url"),
+            at: Some(text("at"))
+                .filter(|at| host(at).is_some())
+                .unwrap_or_default(),
             name: text("name"),
             profile: text("profile"),
             // It names a folder too.
@@ -82,6 +88,7 @@ impl Spec {
             "id": self.id,
             "board": self.board,
             "url": self.url,
+            "at": self.at,
             "name": self.name,
             "profile": self.profile,
             "kept_with": self.kept_with,
@@ -92,6 +99,20 @@ impl Spec {
             "paused": self.paused,
             "after": self.after,
         })
+    }
+
+    /// Its page went on to `at`. Whether that is somewhere else.
+    fn moved_to(&mut self, at: &str) -> bool {
+        // What isn't on the web, such as an empty page, is no place to start.
+        if host(at).is_none() {
+            return false;
+        }
+        let at = if at == self.url { "" } else { at };
+        let moved = self.at != at;
+        if moved {
+            self.at = at.to_string();
+        }
+        moved
     }
 
     /// What it is called.
@@ -143,6 +164,7 @@ impl Spec {
         let stays = self.profile.is_empty() && at.and_then(site) == site(url);
         Spec {
             url: url.to_string(),
+            at: String::new(),
             name: String::new(),
             kept_with: if stays {
                 self.kept_site()
@@ -240,6 +262,15 @@ pub struct Left {
 }
 
 impl Left {
+    /// Where the page of `spec` was as the app ended; None at its own address.
+    fn kept(spec: &Spec) -> Option<Left> {
+        (!spec.at.is_empty()).then(|| Left {
+            state: None,
+            title: String::new(),
+            at: spec.at.clone(),
+        })
+    }
+
     /// Where `page` is; None where it got nowhere yet.
     pub fn of(page: &webkit::WebView) -> Option<Left> {
         let at = page.uri().filter(|url| host(url).is_some())?;
@@ -378,7 +409,12 @@ pub struct WebColumns {
     /// The column to show once the boards are read, as a notification started
     /// the app.
     pub awaited: RefCell<Option<String>>,
+    /// Saves where pages went on to, once they stay there.
+    moved: Cell<Option<glib::SourceId>>,
 }
+
+/// How long that waits: a page may change its address as it is scrolled.
+const MOVED: std::time::Duration = std::time::Duration::from_millis(500);
 
 impl WebColumns {
     fn of_board(&self, board: &str) -> Vec<Spec> {
@@ -425,6 +461,39 @@ impl Window {
         let specs: Vec<Value> = specs.iter().map(Spec::value).collect();
         if let Err(err) = self.here.set(WEB_COLUMNS, json!(specs)) {
             eprintln!("meron-gnome: cannot save the web columns: {err}");
+        }
+    }
+
+    /// Keep where a column's page went on to, for the next start.
+    fn web_page_moved(self: &Rc<Self>, id: &str, at: &str) {
+        let web = &self.board.web;
+        {
+            let mut specs = web.specs.borrow_mut();
+            let Some(spec) = specs.iter_mut().find(|spec| spec.id == id) else {
+                return;
+            };
+            if !spec.moved_to(at) {
+                return;
+            }
+        }
+        let w = Rc::downgrade(self);
+        let save = glib::timeout_add_local_once(MOVED, move || {
+            if let Some(w) = w.upgrade() {
+                // It ran, so there is nothing left to remove.
+                w.board.web.moved.take();
+                w.save_web_columns();
+            }
+        });
+        if let Some(before) = web.moved.replace(Some(save)) {
+            before.remove();
+        }
+    }
+
+    /// Save where pages went on to now, as the app ends.
+    pub(super) fn keep_web_places(&self) {
+        if let Some(waiting) = self.board.web.moved.take() {
+            waiting.remove();
+            self.save_web_columns();
         }
     }
 
@@ -583,6 +652,7 @@ impl Window {
         let (shown, address) = with_address(&slot);
         widget.append(&shown);
         let paused = Cell::new(spec.paused);
+        let left = RefCell::new(Left::kept(&spec));
         let column = Rc::new(WebColumn {
             spec,
             widget,
@@ -593,7 +663,7 @@ impl Window {
             badge,
             back: back.clone(),
             page: RefCell::default(),
-            left: RefCell::default(),
+            left,
             minimized: Rc::default(),
             paused,
             from_link: Cell::default(),
@@ -832,10 +902,15 @@ impl Window {
                 c.icon.set_paintable(Some(&icon));
             }
         });
-        let c = Rc::downgrade(column);
+        let (w, c) = (Rc::downgrade(self), Rc::downgrade(column));
         page.connect_uri_notify(move |page| {
-            if let Some(c) = c.upgrade() {
-                c.back.set_sensitive(c.is_loaded() && page.can_go_back());
+            let Some(c) = c.upgrade() else { return };
+            c.back.set_sensitive(c.is_loaded() && page.can_go_back());
+            // Not one let go of already.
+            if c.page.borrow().as_ref() == Some(page)
+                && let (Some(w), Some(at)) = (w.upgrade(), page.uri())
+            {
+                w.web_page_moved(&c.spec.id, &at);
             }
         });
         let c = Rc::downgrade(column);
@@ -878,7 +953,12 @@ impl Window {
                     let left = column.left.take();
                     go_on(&page, left, &column.spec.url);
                 }
-                Err(err) => w.web_page_failed(&column, &err),
+                Err(err) => {
+                    // It got nowhere, so it still goes on from there.
+                    let left = column.left.take();
+                    w.web_page_failed(&column, &err);
+                    column.left.replace(left);
+                }
             }
         });
     }
@@ -915,7 +995,7 @@ impl Window {
         menu.set_create_popup_func(move |menu| {
             let column = w.upgrade().and_then(|w| Some((w.web_column(&id)?, w)));
             if let Some((column, w)) = column {
-                let items = w.with_moves(&column.widget, w.web_column_items(&column));
+                let items = w.web_column_items(&column);
                 menu.set_popover(Some(&menus::popover(&items)));
             }
         });
@@ -974,7 +1054,7 @@ impl Window {
                 },
             ),
             item(
-                "insert-link-symbolic",
+                "meron-link-symbolic",
                 t("feeds.copyUrl"),
                 Window::copy_web_address,
             ),
@@ -1061,6 +1141,7 @@ impl Window {
                 // There may be more of them than the screen has room for.
                 gtk::ScrolledWindow::builder()
                     .hscrollbar_policy(gtk::PolicyType::Never)
+                    .propagate_natural_width(true)
                     .propagate_natural_height(true)
                     .max_content_height(360)
                     .child(&menus::list(menu, &groups))
@@ -1430,6 +1511,7 @@ impl Window {
             Some(column) => self.change_web_column(&column.id, |spec| {
                 if spec.url != url || spec.profile != profile {
                     spec.kept_with.clear();
+                    spec.at.clear();
                 }
                 spec.linked &= spec.url == url;
                 (spec.url, spec.name, spec.profile) = (url, name, profile);
@@ -1441,6 +1523,7 @@ impl Window {
                     id: id.clone(),
                     board: self.board.shown.borrow().clone(),
                     url,
+                    at: String::new(),
                     name,
                     profile,
                     kept_with: String::new(),
@@ -1527,6 +1610,28 @@ mod tests {
             Spec::read(&json!({ "id": "a", "url": "file:///etc" })),
             None
         );
+    }
+
+    #[test]
+    fn a_page_goes_on_from_where_it_was() {
+        let [inbox, ..] = mail();
+        let mut spec = page("one", &inbox);
+        assert!(Left::kept(&spec).is_none());
+        assert!(spec.moved_to("https://x.com/nonbili"));
+        assert!(!spec.moved_to("https://x.com/nonbili"));
+        assert!(!spec.moved_to("about:blank"));
+        let again = Spec::read(&spec.value()).unwrap();
+        assert_eq!(again, spec);
+        assert_eq!(again.url, "https://x.com");
+        assert_eq!(Left::kept(&again).unwrap().at, "https://x.com/nonbili");
+        // What a link opens is somewhere of its own.
+        assert_eq!(spec.led_aside("https://x.com/a", None).at, "");
+        // Back at its own address.
+        assert!(spec.moved_to("https://x.com"));
+        assert!(Left::kept(&spec).is_none());
+        let mut value = spec.value();
+        value["at"] = json!("file:///etc");
+        assert_eq!(Spec::read(&value).unwrap().at, "");
     }
 
     #[test]

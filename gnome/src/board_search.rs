@@ -296,9 +296,10 @@ impl Window {
     /// What a column shows: by its own menu, or the board's filters.
     pub(super) fn column_filter(&self, column: &Column) -> (Filter, bool) {
         let own = self.own_filter(&column.spec);
+        let (filter, attachments) = self.board_filter();
         (
-            own.filter.unwrap_or(self.board.filter.get()),
-            own.attachments.unwrap_or(self.board.attachments_only.get()),
+            own.filter.unwrap_or(filter),
+            own.attachments.unwrap_or(attachments),
         )
     }
 }

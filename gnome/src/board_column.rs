@@ -231,7 +231,7 @@ impl Window {
         let (w, c) = (Rc::downgrade(self), Rc::downgrade(column));
         column.menu.set_create_popup_func(move |button| {
             if let (Some(w), Some(c)) = (w.upgrade(), c.upgrade()) {
-                let items = w.with_moves(&c.widget, w.column_items(&c));
+                let items = w.column_items(&c);
                 button.set_popover(Some(&menus::popover(&items)));
             }
         });
@@ -242,7 +242,7 @@ impl Window {
                 return;
             };
             click.set_state(gtk::EventSequenceState::Claimed);
-            let menu = menus::popover(&w.with_moves(&c.widget, w.column_items(&c)));
+            let menu = menus::popover(&w.column_items(&c));
             menu.set_halign(gtk::Align::Start);
             w.popup_over(over.upcast_ref(), (x, y), &menu);
         });
@@ -501,14 +501,14 @@ impl Window {
             t("chats.noResults").to_string()
         };
         // Chats have no stars: filtered by them, there are none to show.
-        let says = match board.filter.get() {
+        let says = match self.board_filter().0 {
             Filter::Starred if !all.is_empty() => t("empty.noStarredItems").to_string(),
             Filter::Unread if !all.is_empty() && words.is_empty() => {
                 t("kanban.emptyUnreadColumn").to_string()
             }
             _ => says,
         };
-        let chats = self.chats_passing(all, board.filter.get(), words);
+        let chats = self.chats_passing(all, self.board_filter().0, words);
         let shown = column.threads.borrow().clone();
         if shown != chats || chats.is_empty() {
             self.clone().fill_list(&column.list, &shown, &chats);

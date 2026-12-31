@@ -247,6 +247,7 @@ impl Window {
     /// the app goes on for as long as one is open, and closing one with a
     /// dialog open only closes the dialog.
     pub fn end_beside(&self) {
+        self.keep_web_places();
         self.beside.destroy_all();
     }
 

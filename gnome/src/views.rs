@@ -277,20 +277,6 @@ impl Window {
             t("views.edit"),
             act(|w, id| w.edit_view(id)),
         ));
-        if at > 0 {
-            choices.push((
-                "go-up-symbolic",
-                t("rules.moveUp"),
-                act(|w, id| w.move_view(id, -1)),
-            ));
-        }
-        if at + 1 < views.len() {
-            choices.push((
-                "go-down-symbolic",
-                t("rules.moveDown"),
-                act(|w, id| w.move_view(id, 1)),
-            ));
-        }
         choices.push((
             "user-trash-symbolic",
             t("views.delete"),

@@ -273,26 +273,37 @@ impl Window {
         let web = webkit::WebView::builder()
             .network_session(&self.mail_session(account))
             .build();
+        // The text of a mail that doesn't style its own reads like a plain one's
+        // (body_label in reader.rs).
+        let (usual, size) = crate::prefs::interface_font();
+        let font = match crate::prefs::message_font() {
+            chosen if chosen.is_empty() => format!("{usual}, sans-serif"),
+            chosen => chosen,
+        };
         if let Some(settings) = WebViewExt::settings(&web) {
             // The mail's own scripts never run; only the measuring and the
             // quote toggle below do.
             settings.set_enable_javascript_markup(false);
+            // What a table goes back to, in a mail without a doctype.
+            settings.set_default_font_size(size.round() as u32);
         }
         web.set_hexpand(true);
         web.set_size_request(-1, 120);
         web.set_zoom_level(self.prefs.message_scale());
         if let Some(content) = web.user_content_manager() {
-            let font = crate::prefs::css_families(&crate::prefs::message_font());
-            if !font.is_empty() {
-                // The reader's own style: what the mail sets goes before it.
-                content.add_style_sheet(&webkit::UserStyleSheet::new(
-                    &format!("html, body {{ font-family: {font}; }}"),
-                    webkit::UserContentInjectedFrames::TopFrame,
-                    webkit::UserStyleLevel::User,
-                    &[],
-                    &[],
-                ));
-            }
+            // The reader's own style: what the mail sets goes before it.
+            content.add_style_sheet(&webkit::UserStyleSheet::new(
+                &format!(
+                    "html {{ font-size: {size}px; line-height: {}; }}
+                    html, body {{ font-family: {}; }}",
+                    crate::prefs::MESSAGE_LEADING,
+                    crate::prefs::css_families(&font),
+                ),
+                webkit::UserContentInjectedFrames::TopFrame,
+                webkit::UserStyleLevel::User,
+                &[],
+                &[],
+            ));
             content.add_style_sheet(&webkit::UserStyleSheet::new(
                 WHOLE_PAGE_CSS,
                 webkit::UserContentInjectedFrames::TopFrame,
@@ -377,7 +388,6 @@ impl Window {
         web.load_html(&whole.borrow(), Some(MAIL_BASE));
         follow_links_within(&web);
         crate::open_links_outside(&web);
-        show_where_links_go(&web);
         // Its process can end by itself, and leaves a still picture. Not for
         // ever, where the mail is what ends it.
         let again = Cell::new(2);
@@ -413,35 +423,6 @@ impl Window {
         });
         web
     }
-}
-
-/// Says where the link under the pointer goes, which its text may not tell,
-/// or tell wrong.
-pub fn show_where_links_go(web: &webkit::WebView) {
-    let under = Rc::new(RefCell::new(None::<glib::GString>));
-    let known = under.clone();
-    web.connect_mouse_target_changed(move |web, target, _| {
-        let link = target
-            .link_uri()
-            .filter(|link| target.context_is_link() && !link.starts_with(MAIL_BASE));
-        if *known.borrow() == link {
-            return;
-        }
-        let shown = link.is_some();
-        known.replace(link);
-        // What the page itself has to say of a part is told by WebKit.
-        if shown {
-            web.set_has_tooltip(true);
-        }
-        web.trigger_tooltip_query();
-    });
-    web.connect_query_tooltip(move |_, _, _, _, tooltip| match &*under.borrow() {
-        Some(link) => {
-            tooltip.set_text(Some(link));
-            true
-        }
-        None => false,
-    });
 }
 
 /// Links to a part of the same mail, as in "Jump to the terms", go there: the

@@ -646,16 +646,6 @@ impl Page {
             t("buttons.edit"),
             run(|this, rule| this.edit(rule.clone(), t("rules.edit"))),
         ));
-        choices.push((
-            "go-up-symbolic",
-            t("rules.moveUp"),
-            run(|this, rule| this.shift(rule, -1)),
-        ));
-        choices.push((
-            "go-down-symbolic",
-            t("rules.moveDown"),
-            run(|this, rule| this.shift(rule, 1)),
-        ));
         choices.push(("send-to-symbolic", t("common.share"), run(Page::share)));
         choices.push((
             "user-trash-symbolic",
@@ -721,16 +711,6 @@ impl Page {
         next.insert(to, rule);
         self.save_quietly(next);
         true
-    }
-
-    fn shift(self: &Rc<Self>, rule: &Value, by: isize) {
-        let next = self
-            .at(&str_of(rule, "id"))
-            .and_then(|at| at.checked_add_signed(by));
-        let to = next.and_then(|at| self.rules.borrow().get(at).map(|rule| str_of(rule, "id")));
-        if let Some(to) = to {
-            self.move_to(&str_of(rule, "id"), &to);
-        }
     }
 
     fn share(self: &Rc<Self>, rule: &Value) {

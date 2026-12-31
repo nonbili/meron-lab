@@ -593,7 +593,7 @@ impl Pane {
             ));
             let (url, clipboard) = (link.to_string(), card.clipboard());
             choices.push((
-                "insert-link-symbolic",
+                "meron-link-symbolic",
                 t("chat.actions.copyLinkAddress"),
                 Rc::new(move || clipboard.set_text(&url)),
             ));

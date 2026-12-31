@@ -3,6 +3,7 @@
 
 use super::here::WEB_NOTIFIERS;
 use super::i18n::{because, t};
+use super::mail_web::MAIL_BASE;
 use super::web_columns::Spec;
 use super::{ICON_NAME, Window, ask, notifies_by_freedesktop, open_uri, str_of};
 use adw::prelude::*;
@@ -224,22 +225,21 @@ fn open_outside(web: &webkit::WebView, url: &str) {
     }
 }
 
-/// Have the menu of a link open it as a click would. WebKit's own items open
-/// windows, and don't say that the user chose them.
+/// Have the menu of a link offer other places to open it: a click opens it
+/// here. WebKit's own items open windows, and don't say that the user chose
+/// them.
 fn offer_for_links(web: &webkit::WebView, open: &Open) {
     let open = open.clone();
     web.connect_context_menu(move |web, menu, hit| {
-        use webkit::ContextMenuAction::{OpenLink, OpenLinkInNewWindow};
+        use webkit::ContextMenuAction::{DownloadLinkToDisk, OpenLink, OpenLinkInNewWindow};
         let Some(link) = hit.link_uri().filter(|_| hit.context_is_link()) else {
             return false;
         };
-        let goes = goes(&link, true);
-        let on_web = host(&link).is_some();
         for item in menu.items() {
-            let stock = item.stock_action();
-            // WebKit's own does for what is of this page alone.
-            let kept = goes == Goes::Here && !on_web;
-            if stock == OpenLinkInNewWindow || (stock == OpenLink && !kept) {
+            if matches!(
+                item.stock_action(),
+                OpenLink | OpenLinkInNewWindow | DownloadLinkToDisk
+            ) {
                 menu.remove(&item);
             }
         }
@@ -256,33 +256,19 @@ fn offer_for_links(web: &webkit::WebView, open: &Open) {
                 at,
             );
         };
-        let url = link.to_string();
-        match goes {
-            Goes::Here if on_web => {
-                let to = led_to(&link);
-                let (open, column) = (open.clone(), to.clone());
-                item(
-                    0,
-                    t("chat.actions.openLink"),
-                    Box::new(move |web| web.load_uri(&url)),
-                );
-                item(
-                    1,
-                    t("gnome.web.openInColumn"),
-                    Box::new(move |web| open(web, &column, Aside::Column)),
-                );
-                item(
-                    2,
-                    t("gnome.web.openInBrowser"),
-                    Box::new(move |web| open_outside(web, &to)),
-                );
-            }
-            Goes::Outside => item(
+        if host(&link).is_some() {
+            let to = led_to(&link);
+            let (open, column) = (open.clone(), to.clone());
+            item(
                 0,
-                t("chat.actions.openLink"),
-                Box::new(move |web| open_outside(web, &url)),
-            ),
-            _ => {}
+                t("gnome.web.openInColumn"),
+                Box::new(move |web| open(web, &column, Aside::Column)),
+            );
+            item(
+                1,
+                t("gnome.web.openInBrowser"),
+                Box::new(move |web| open_outside(web, &to)),
+            );
         }
         // Nothing left to offer: no empty menu.
         menu.n_items() == 0
@@ -291,28 +277,37 @@ fn offer_for_links(web: &webkit::WebView, open: &Open) {
 
 /// `shown` with a place in its corner for where links go.
 pub fn with_address(shown: &impl IsA<gtk::Widget>) -> (gtk::Overlay, gtk::Label) {
-    let address = gtk::Label::builder()
+    let address = address();
+    let over = gtk::Overlay::builder().child(shown).build();
+    over.add_overlay(&address);
+    (over, address)
+}
+
+/// What says where links go, to be put over what they are in.
+pub fn address() -> gtk::Label {
+    gtk::Label::builder()
         .halign(gtk::Align::Start)
         .valign(gtk::Align::End)
         .ellipsize(gtk::pango::EllipsizeMode::End)
         .can_target(false)
         .visible(false)
         .css_classes(["link-address"])
-        .build();
-    let over = gtk::Overlay::builder().child(shown).build();
-    over.add_overlay(&address);
-    (over, address)
+        .build()
 }
 
 /// How much of an address is said: more than there is room for.
 const LONGEST_ADDRESS: usize = 500;
 
-/// Say in `address` where the link under the pointer in `web` goes.
+/// Say in `address` where the link under the pointer in `web` goes, which its
+/// text may not tell, or tell wrong.
 pub fn say_where_links_go(web: &webkit::WebView, address: &gtk::Label) {
     let says = address.downgrade();
     web.connect_mouse_target_changed(move |_, target, _| {
         let Some(says) = says.upgrade() else { return };
-        let link = target.link_uri().filter(|_| target.context_is_link());
+        // Not one to a part of the same mail.
+        let link = target
+            .link_uri()
+            .filter(|link| target.context_is_link() && !link.starts_with(MAIL_BASE));
         says.set_visible(link.is_some());
         if let Some(link) = link {
             // One may hold a whole file.

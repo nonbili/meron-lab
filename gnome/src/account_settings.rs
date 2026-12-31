@@ -307,30 +307,6 @@ impl Window {
             how.add(&self.sent_copy_row(&account));
             how.add(&self.invite_calendar_row(&account));
         }
-        if self.core.offers("account.reorder") {
-            let place = adw::ActionRow::builder()
-                .title(t("settings.account.position"))
-                .build();
-            for (icon, tooltip, step) in [
-                ("go-up-symbolic", t("rules.moveUp"), -1),
-                ("go-down-symbolic", t("rules.moveDown"), 1),
-            ] {
-                let button = gtk::Button::builder()
-                    .icon_name(icon)
-                    .tooltip_text(tooltip)
-                    .valign(gtk::Align::Center)
-                    .css_classes(["flat"])
-                    .build();
-                let (w, id) = (Rc::downgrade(self), id.to_string());
-                button.connect_clicked(move |_| {
-                    if let Some(w) = w.upgrade() {
-                        w.move_account(&id, step);
-                    }
-                });
-                place.add_suffix(&button);
-            }
-            how.add(&place);
-        }
         page.add(&how);
         if !feeds {
             page.add(&self.look_group(&account));

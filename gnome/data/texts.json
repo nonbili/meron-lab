@@ -27,7 +27,9 @@
     "gnome.web.pages": "Web pages",
     "gnome.web.notifiersHint": "Sites on your boards appear here once they ask to notify you.",
     "gnome.web.clearAllHint": "This signs you out of every web page, including those no longer on a board.",
-    "gnome.board.fitColumns": "Fit columns to window"
+    "gnome.board.fitColumns": "Fit columns to window",
+    "gnome.board.hideHeader": "Hide board header",
+    "gnome.board.showHeader": "Show board header"
   },
   "ar": {
     "gnome.web.page": "صفحة ويب",
@@ -57,7 +59,9 @@
     "gnome.web.pages": "صفحات الويب",
     "gnome.web.notifiersHint": "تظهر المواقع الموجودة على لوحاتك هنا بمجرد أن تطلب إرسال إشعارات إليك.",
     "gnome.web.clearAllHint": "سيؤدي هذا إلى تسجيل خروجك من كل صفحات الويب، بما فيها التي لم تعد على أي لوحة.",
-    "gnome.board.fitColumns": "ملاءمة الأعمدة مع النافذة"
+    "gnome.board.fitColumns": "ملاءمة الأعمدة مع النافذة",
+    "gnome.board.hideHeader": "إخفاء ترويسة اللوحة",
+    "gnome.board.showHeader": "إظهار ترويسة اللوحة"
   },
   "de": {
     "gnome.web.page": "Webseite",
@@ -87,7 +91,9 @@
     "gnome.web.pages": "Webseiten",
     "gnome.web.notifiersHint": "Websites auf Ihren Boards erscheinen hier, sobald sie Sie benachrichtigen möchten.",
     "gnome.web.clearAllHint": "Dadurch werden Sie auf allen Webseiten abgemeldet, auch auf denen, die auf keinem Board mehr sind.",
-    "gnome.board.fitColumns": "Spalten an Fenster anpassen"
+    "gnome.board.fitColumns": "Spalten an Fenster anpassen",
+    "gnome.board.hideHeader": "Board-Kopfzeile ausblenden",
+    "gnome.board.showHeader": "Board-Kopfzeile einblenden"
   },
   "el": {
     "gnome.web.page": "Ιστοσελίδα",
@@ -117,7 +123,9 @@
     "gnome.web.pages": "Ιστοσελίδες",
     "gnome.web.notifiersHint": "Οι ιστότοποι στους πίνακές σας εμφανίζονται εδώ μόλις ζητήσουν να σας ειδοποιούν.",
     "gnome.web.clearAllHint": "Θα αποσυνδεθείτε από κάθε ιστοσελίδα, ακόμη και από όσες δεν είναι πλέον σε πίνακα.",
-    "gnome.board.fitColumns": "Προσαρμογή στηλών στο παράθυρο"
+    "gnome.board.fitColumns": "Προσαρμογή στηλών στο παράθυρο",
+    "gnome.board.hideHeader": "Απόκρυψη κεφαλίδας πίνακα",
+    "gnome.board.showHeader": "Εμφάνιση κεφαλίδας πίνακα"
   },
   "es": {
     "gnome.web.page": "Página web",
@@ -147,7 +155,9 @@
     "gnome.web.pages": "Páginas web",
     "gnome.web.notifiersHint": "Los sitios de tus tableros aparecen aquí cuando piden enviarte notificaciones.",
     "gnome.web.clearAllHint": "Se cerrará tu sesión en todas las páginas web, incluidas las que ya no están en un tablero.",
-    "gnome.board.fitColumns": "Ajustar columnas a la ventana"
+    "gnome.board.fitColumns": "Ajustar columnas a la ventana",
+    "gnome.board.hideHeader": "Ocultar encabezado del tablero",
+    "gnome.board.showHeader": "Mostrar encabezado del tablero"
   },
   "et": {
     "gnome.web.page": "Veebileht",
@@ -177,7 +187,9 @@
     "gnome.web.pages": "Veebilehed",
     "gnome.web.notifiersHint": "Sinu tahvlite saidid ilmuvad siia, kui nad soovivad sulle teavitusi saata.",
     "gnome.web.clearAllHint": "See logib sind välja kõigilt veebilehtedelt, ka neilt, mida enam ühelgi tahvlil pole.",
-    "gnome.board.fitColumns": "Sobita veerud aknasse"
+    "gnome.board.fitColumns": "Sobita veerud aknasse",
+    "gnome.board.hideHeader": "Peida stendi päis",
+    "gnome.board.showHeader": "Näita stendi päist"
   },
   "fr": {
     "gnome.web.page": "Page web",
@@ -207,7 +219,9 @@
     "gnome.web.pages": "Pages web",
     "gnome.web.notifiersHint": "Les sites de vos tableaux apparaissent ici dès qu’ils demandent à vous envoyer des notifications.",
     "gnome.web.clearAllHint": "Vous serez déconnecté de toutes les pages web, y compris celles qui ne sont plus sur un tableau.",
-    "gnome.board.fitColumns": "Ajuster les colonnes à la fenêtre"
+    "gnome.board.fitColumns": "Ajuster les colonnes à la fenêtre",
+    "gnome.board.hideHeader": "Masquer l’en-tête du tableau",
+    "gnome.board.showHeader": "Afficher l’en-tête du tableau"
   },
   "hu": {
     "gnome.web.page": "Weboldal",
@@ -237,7 +251,9 @@
     "gnome.web.pages": "Weboldalak",
     "gnome.web.notifiersHint": "A tábláin lévő webhelyek akkor jelennek meg itt, ha értesítést szeretnének küldeni.",
     "gnome.web.clearAllHint": "Ezzel kijelentkezik minden weboldalról, azokról is, amelyek már nincsenek táblán.",
-    "gnome.board.fitColumns": "Oszlopok ablakhoz igazítása"
+    "gnome.board.fitColumns": "Oszlopok ablakhoz igazítása",
+    "gnome.board.hideHeader": "Tábla fejlécének elrejtése",
+    "gnome.board.showHeader": "Tábla fejlécének megjelenítése"
   },
   "id": {
     "gnome.web.page": "Halaman web",
@@ -267,7 +283,9 @@
     "gnome.web.pages": "Halaman web",
     "gnome.web.notifiersHint": "Situs di papan Anda muncul di sini setelah meminta izin mengirim notifikasi.",
     "gnome.web.clearAllHint": "Anda akan keluar dari semua halaman web, termasuk yang sudah tidak ada di papan.",
-    "gnome.board.fitColumns": "Sesuaikan kolom dengan jendela"
+    "gnome.board.fitColumns": "Sesuaikan kolom dengan jendela",
+    "gnome.board.hideHeader": "Sembunyikan header papan",
+    "gnome.board.showHeader": "Tampilkan header papan"
   },
   "it": {
     "gnome.web.page": "Pagina web",
@@ -297,7 +315,9 @@
     "gnome.web.pages": "Pagine web",
     "gnome.web.notifiersHint": "I siti delle tue bacheche compaiono qui quando chiedono di inviarti notifiche.",
     "gnome.web.clearAllHint": "Verrai disconnesso da tutte le pagine web, comprese quelle non più in una bacheca.",
-    "gnome.board.fitColumns": "Adatta le colonne alla finestra"
+    "gnome.board.fitColumns": "Adatta le colonne alla finestra",
+    "gnome.board.hideHeader": "Nascondi intestazione bacheca",
+    "gnome.board.showHeader": "Mostra intestazione bacheca"
   },
   "ja": {
     "gnome.web.page": "ウェブページ",
@@ -327,7 +347,9 @@
     "gnome.web.pages": "ウェブページ",
     "gnome.web.notifiersHint": "ボード上のサイトが通知の許可を求めると、ここに表示されます。",
     "gnome.web.clearAllHint": "ボードから外したものも含め、すべてのウェブページからログアウトします。",
-    "gnome.board.fitColumns": "列をウィンドウに合わせる"
+    "gnome.board.fitColumns": "列をウィンドウに合わせる",
+    "gnome.board.hideHeader": "ボードのヘッダーを隠す",
+    "gnome.board.showHeader": "ボードのヘッダーを表示"
   },
   "ko": {
     "gnome.web.page": "웹 페이지",
@@ -357,7 +379,9 @@
     "gnome.web.pages": "웹 페이지",
     "gnome.web.notifiersHint": "보드에 있는 사이트가 알림을 요청하면 여기에 표시됩니다.",
     "gnome.web.clearAllHint": "더 이상 보드에 없는 페이지를 포함해 모든 웹 페이지에서 로그아웃됩니다.",
-    "gnome.board.fitColumns": "열을 창에 맞추기"
+    "gnome.board.fitColumns": "열을 창에 맞추기",
+    "gnome.board.hideHeader": "보드 헤더 숨기기",
+    "gnome.board.showHeader": "보드 헤더 표시"
   },
   "lv": {
     "gnome.web.page": "Tīmekļa lapa",
@@ -387,7 +411,9 @@
     "gnome.web.pages": "Tīmekļa lapas",
     "gnome.web.notifiersHint": "Jūsu dēļu vietnes parādās šeit, kad tās lūdz atļauju sūtīt paziņojumus.",
     "gnome.web.clearAllHint": "Jūs tiksiet izrakstīts no visām tīmekļa lapām, arī no tām, kuru vairs nav nevienā dēlī.",
-    "gnome.board.fitColumns": "Pielāgot kolonnas logam"
+    "gnome.board.fitColumns": "Pielāgot kolonnas logam",
+    "gnome.board.hideHeader": "Paslēpt tāfeles galveni",
+    "gnome.board.showHeader": "Rādīt tāfeles galveni"
   },
   "nl": {
     "gnome.web.page": "Webpagina",
@@ -417,7 +443,9 @@
     "gnome.web.pages": "Webpagina’s",
     "gnome.web.notifiersHint": "Sites op je borden verschijnen hier zodra ze je meldingen willen sturen.",
     "gnome.web.clearAllHint": "Je wordt afgemeld bij alle webpagina’s, ook die niet meer op een bord staan.",
-    "gnome.board.fitColumns": "Kolommen aan venster aanpassen"
+    "gnome.board.fitColumns": "Kolommen aan venster aanpassen",
+    "gnome.board.hideHeader": "Bordkoptekst verbergen",
+    "gnome.board.showHeader": "Bordkoptekst tonen"
   },
   "pl": {
     "gnome.web.page": "Strona internetowa",
@@ -447,7 +475,9 @@
     "gnome.web.pages": "Strony internetowe",
     "gnome.web.notifiersHint": "Witryny z Twoich tablic pojawiają się tutaj, gdy poproszą o wysyłanie powiadomień.",
     "gnome.web.clearAllHint": "Spowoduje to wylogowanie ze wszystkich stron, także tych, których nie ma już na żadnej tablicy.",
-    "gnome.board.fitColumns": "Dopasuj kolumny do okna"
+    "gnome.board.fitColumns": "Dopasuj kolumny do okna",
+    "gnome.board.hideHeader": "Ukryj nagłówek tablicy",
+    "gnome.board.showHeader": "Pokaż nagłówek tablicy"
   },
   "pt": {
     "gnome.web.page": "Página web",
@@ -477,7 +507,9 @@
     "gnome.web.pages": "Páginas web",
     "gnome.web.notifiersHint": "Os sites dos seus quadros aparecem aqui quando pedem para lhe enviar notificações.",
     "gnome.web.clearAllHint": "Isto termina a sua sessão em todas as páginas web, incluindo as que já não estão num quadro.",
-    "gnome.board.fitColumns": "Ajustar colunas à janela"
+    "gnome.board.fitColumns": "Ajustar colunas à janela",
+    "gnome.board.hideHeader": "Ocultar cabeçalho do quadro",
+    "gnome.board.showHeader": "Mostrar cabeçalho do quadro"
   },
   "pt_BR": {
     "gnome.web.page": "Página da web",
@@ -507,7 +539,9 @@
     "gnome.web.pages": "Páginas da web",
     "gnome.web.notifiersHint": "Os sites dos seus quadros aparecem aqui quando pedem para enviar notificações.",
     "gnome.web.clearAllHint": "Isso desconecta você de todas as páginas da web, inclusive das que não estão mais em um quadro.",
-    "gnome.board.fitColumns": "Ajustar colunas à janela"
+    "gnome.board.fitColumns": "Ajustar colunas à janela",
+    "gnome.board.hideHeader": "Ocultar cabeçalho do quadro",
+    "gnome.board.showHeader": "Mostrar cabeçalho do quadro"
   },
   "ru": {
     "gnome.web.page": "Веб-страница",
@@ -537,7 +571,9 @@
     "gnome.web.pages": "Веб-страницы",
     "gnome.web.notifiersHint": "Сайты с ваших досок появляются здесь, когда запрашивают отправку уведомлений.",
     "gnome.web.clearAllHint": "Вы выйдете из всех веб-страниц, включая те, которых уже нет на досках.",
-    "gnome.board.fitColumns": "Подогнать столбцы по ширине окна"
+    "gnome.board.fitColumns": "Подогнать столбцы по ширине окна",
+    "gnome.board.hideHeader": "Скрыть заголовок доски",
+    "gnome.board.showHeader": "Показать заголовок доски"
   },
   "sv": {
     "gnome.web.page": "Webbsida",
@@ -567,7 +603,9 @@
     "gnome.web.pages": "Webbsidor",
     "gnome.web.notifiersHint": "Webbplatser på dina tavlor visas här när de har bett om att få skicka aviseringar.",
     "gnome.web.clearAllHint": "Du loggas ut från alla webbsidor, även de som inte längre finns på en tavla.",
-    "gnome.board.fitColumns": "Anpassa kolumner till fönstret"
+    "gnome.board.fitColumns": "Anpassa kolumner till fönstret",
+    "gnome.board.hideHeader": "Dölj tavlans sidhuvud",
+    "gnome.board.showHeader": "Visa tavlans sidhuvud"
   },
   "th": {
     "gnome.web.page": "หน้าเว็บ",
@@ -597,7 +635,9 @@
     "gnome.web.pages": "หน้าเว็บ",
     "gnome.web.notifiersHint": "เว็บไซต์บนบอร์ดของคุณจะแสดงที่นี่เมื่อขอส่งการแจ้งเตือนถึงคุณ",
     "gnome.web.clearAllHint": "คุณจะออกจากระบบในทุกหน้าเว็บ รวมถึงหน้าที่ไม่อยู่บนบอร์ดแล้ว",
-    "gnome.board.fitColumns": "ปรับคอลัมน์ให้พอดีกับหน้าต่าง"
+    "gnome.board.fitColumns": "ปรับคอลัมน์ให้พอดีกับหน้าต่าง",
+    "gnome.board.hideHeader": "ซ่อนส่วนหัวของบอร์ด",
+    "gnome.board.showHeader": "แสดงส่วนหัวของบอร์ด"
   },
   "tr": {
     "gnome.web.page": "Web sayfası",
@@ -627,7 +667,9 @@
     "gnome.web.pages": "Web sayfaları",
     "gnome.web.notifiersHint": "Panolarınızdaki siteler, size bildirim göndermek istediklerinde burada görünür.",
     "gnome.web.clearAllHint": "Artık bir panoda olmayanlar dahil tüm web sayfalarında oturumunuz kapatılır.",
-    "gnome.board.fitColumns": "Sütunları pencereye sığdır"
+    "gnome.board.fitColumns": "Sütunları pencereye sığdır",
+    "gnome.board.hideHeader": "Pano başlığını gizle",
+    "gnome.board.showHeader": "Pano başlığını göster"
   },
   "uk": {
     "gnome.web.page": "Вебсторінка",
@@ -657,7 +699,9 @@
     "gnome.web.pages": "Вебсторінки",
     "gnome.web.notifiersHint": "Сайти з ваших дощок з’являються тут, коли просять надсилати сповіщення.",
     "gnome.web.clearAllHint": "Ви вийдете з усіх вебсторінок, зокрема з тих, яких уже немає на дошках.",
-    "gnome.board.fitColumns": "Припасувати стовпці до вікна"
+    "gnome.board.fitColumns": "Припасувати стовпці до вікна",
+    "gnome.board.hideHeader": "Приховати заголовок дошки",
+    "gnome.board.showHeader": "Показати заголовок дошки"
   },
   "vi": {
     "gnome.web.page": "Trang web",
@@ -687,7 +731,9 @@
     "gnome.web.pages": "Trang web",
     "gnome.web.notifiersHint": "Các trang web trên bảng của bạn xuất hiện ở đây khi chúng yêu cầu gửi thông báo.",
     "gnome.web.clearAllHint": "Bạn sẽ bị đăng xuất khỏi mọi trang web, kể cả những trang không còn trên bảng nào.",
-    "gnome.board.fitColumns": "Vừa cột với cửa sổ"
+    "gnome.board.fitColumns": "Vừa cột với cửa sổ",
+    "gnome.board.hideHeader": "Ẩn tiêu đề bảng",
+    "gnome.board.showHeader": "Hiện tiêu đề bảng"
   },
   "zh_Hans": {
     "gnome.web.page": "网页",
@@ -717,7 +763,9 @@
     "gnome.web.pages": "网页",
     "gnome.web.notifiersHint": "看板上的网站请求向你发送通知后，会显示在这里。",
     "gnome.web.clearAllHint": "这会使你退出所有网页，包括已不在看板上的网页。",
-    "gnome.board.fitColumns": "使列适应窗口"
+    "gnome.board.fitColumns": "使列适应窗口",
+    "gnome.board.hideHeader": "隐藏看板标题栏",
+    "gnome.board.showHeader": "显示看板标题栏"
   },
   "zh_Hant": {
     "gnome.web.page": "網頁",
@@ -747,6 +795,8 @@
     "gnome.web.pages": "網頁",
     "gnome.web.notifiersHint": "看板上的網站要求傳送通知給你後，會顯示在這裡。",
     "gnome.web.clearAllHint": "這會將你登出所有網頁，包括已不在看板上的網頁。",
-    "gnome.board.fitColumns": "使欄位符合視窗"
+    "gnome.board.fitColumns": "使欄位符合視窗",
+    "gnome.board.hideHeader": "隱藏看板標題列",
+    "gnome.board.showHeader": "顯示看板標題列"
   }
 }
