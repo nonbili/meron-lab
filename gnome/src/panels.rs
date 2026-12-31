@@ -221,6 +221,13 @@ impl Panels {
             .build();
         done_expander.add_css_class("task-done-section");
         let open_scroll = scrolled(&tasks_list);
+        // A list longer than its room would have each task as short as it can
+        // be, with a few lines for the notes of the one open for editing.
+        for scroll in [&open_scroll, &done_scroll] {
+            if let Some(view) = scroll.child().and_downcast::<gtk::Viewport>() {
+                view.set_vscroll_policy(gtk::ScrollablePolicy::Natural);
+            }
+        }
         let tasks_box = gtk::Box::new(gtk::Orientation::Vertical, 0);
         tasks_box.append(&tasks_entry);
         tasks_box.append(&open_scroll);
@@ -546,6 +553,20 @@ impl Panels {
             day += Duration::days(1);
         }
     }
+}
+
+/// How many lines of its notes a closed task shows, as in Meron.
+const NOTES_LINES: usize = 4;
+
+/// A task's notes as one paragraph, its lines kept: a label counts the lines
+/// it may show for each paragraph anew. What is past them is left out.
+fn notes_in_brief(notes: &str) -> String {
+    let lines: Vec<&str> = notes.trim_end().lines().collect();
+    let mut brief = lines[..lines.len().min(NOTES_LINES)].join("\u{2028}");
+    if lines.len() > NOTES_LINES {
+        brief.push('…');
+    }
+    brief
 }
 
 impl Window {
@@ -1075,15 +1096,20 @@ impl Window {
         title.set_wrap_mode(gtk::pango::WrapMode::WordChar);
         title.set_ellipsize(gtk::pango::EllipsizeMode::None);
         let text = gtk::Box::new(gtk::Orientation::Vertical, 0);
-        text.set_valign(gtk::Align::Center);
+        // Its first line level with the box to tick, which is taller.
+        text.set_valign(gtk::Align::Start);
+        text.set_margin_top(4);
         text.set_hexpand(true);
         text.append(&title);
         let notes = str_of(task, "notes");
         if !notes.is_empty() {
-            let notes = label(&notes, &["caption", "dim-label"]);
+            let notes = label(
+                &notes_in_brief(&notes),
+                &["caption", "dim-label", "task-brief"],
+            );
             notes.set_wrap(true);
             notes.set_wrap_mode(gtk::pango::WrapMode::WordChar);
-            notes.set_lines(4);
+            notes.set_lines(NOTES_LINES as i32);
             notes.set_ellipsize(gtk::pango::EllipsizeMode::End);
             text.append(&notes);
         }
@@ -1240,17 +1266,14 @@ impl Window {
         let done = task["done"].as_bool().unwrap_or(false);
         let check = gtk::CheckButton::builder()
             .active(done)
-            .valign(gtk::Align::Center)
+            .valign(gtk::Align::Start)
             .build();
-        check.add_css_class("selection-mode");
         check.set_sensitive(!read_only);
         let task_id = str_of(task, "id");
         let editing = *self.panels.editing.borrow() == task_id;
         let row_box = gtk::Box::new(gtk::Orientation::Horizontal, 10);
         row_box.append(&check);
         let editor = editing.then(|| {
-            check.set_valign(gtk::Align::Start);
-            check.set_margin_top(6);
             let editor = match previous.take() {
                 Some(editor) => {
                     if let Some(parent) = editor.widget.parent().and_downcast::<gtk::Box>() {
@@ -1260,6 +1283,8 @@ impl Window {
                 }
                 None => self.clone().task_editor(task),
             };
+            // Its title where it is with the task closed.
+            editor.widget.set_margin_top(2);
             row_box.append(&editor.widget);
             editor
         });
@@ -1541,6 +1566,17 @@ fn short_day(unix: i64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn notes_are_one_paragraph_of_few_lines() {
+        assert_eq!(notes_in_brief("a\r\n\nb\n\n"), "a\u{2028}\u{2028}b");
+        assert_eq!(notes_in_brief("a\nb\nc\nd"), "a\u{2028}b\u{2028}c\u{2028}d");
+        assert_eq!(
+            notes_in_brief("a\nb\nc\nd\ne"),
+            "a\u{2028}b\u{2028}c\u{2028}d…"
+        );
+        assert_eq!(notes_in_brief("\n"), "");
+    }
 
     #[test]
     fn every_day_starts_after_the_one_before() {

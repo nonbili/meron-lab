@@ -885,6 +885,11 @@ button.agenda-row {
   border-radius: 10px;
   padding: 6px 8px;
 }
+/* Small, so dimmed less than other text, to about Meron's strength. More so
+   still where high contrast is asked for. */
+.task-brief {
+  opacity: calc(var(--dim-opacity) + 15%);
+}
 .task-delete {
   min-width: 26px;
   min-height: 26px;

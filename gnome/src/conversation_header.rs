@@ -3,7 +3,9 @@
 
 use super::i18n::{plain, t};
 use super::marks::Mark;
-use super::reader::{MailThread, Place, Redraw, ShowFormatted, round_button, taking_part};
+use super::reader::{
+    MailThread, Place, Redraw, ShowFormatted, round_button, selectable_once_clicked, taking_part,
+};
 use super::stack::Stack;
 use super::{Window, label, str_of};
 use crate::compose::Draft;
@@ -50,6 +52,7 @@ impl Window {
             .wrap_mode(gtk::pango::WrapMode::WordChar)
             .css_classes(["title-3"])
             .build();
+        selectable_once_clicked(&title);
         let names = gtk::Box::new(gtk::Orientation::Vertical, 2);
         names.set_valign(gtk::Align::Center);
         names.set_hexpand(true);

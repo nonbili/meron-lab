@@ -1623,6 +1623,25 @@ pub(crate) fn body_label(text: &str) -> gtk::Label {
         .build()
 }
 
+/// Lets the text of `label` be selected, and copied. It takes the focus only
+/// once clicked: given it otherwise, as a conversation opens, it would come up
+/// all selected.
+pub(crate) fn selectable_once_clicked(label: &gtk::Label) {
+    label.set_selectable(true);
+    label.set_can_focus(false);
+    let click = gtk::GestureClick::builder()
+        .button(0)
+        .propagation_phase(gtk::PropagationPhase::Capture)
+        .build();
+    // Before the label's own handling of the click, which takes the focus.
+    click.connect_pressed(|click, _, _, _| {
+        if let Some(label) = click.widget() {
+            label.set_can_focus(true);
+        }
+    });
+    label.add_controller(click);
+}
+
 /// A plain body, its quoted tail (where the core found one) folded behind a
 /// "•••" toggle, as in Meron.
 pub(crate) fn plain_body(message: &Value, fold: &FoldBox, search: Option<&ThreadSearch>) {

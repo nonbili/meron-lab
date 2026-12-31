@@ -116,6 +116,7 @@ pub fn panel(subject: &str, messages: &[Value], own: &[String], actions: &Action
         .max_width_chars(28)
         .css_classes(["title-4"])
         .build();
+    crate::reader::selectable_once_clicked(&title);
     panel.append(&title);
 
     // People.
