@@ -328,7 +328,10 @@ impl Lock {
             changed: RefCell::default(),
             lock: button(),
             sign: button(),
-            notes: gtk::Box::new(gtk::Orientation::Vertical, 0),
+            notes: gtk::Box::builder()
+                .orientation(gtk::Orientation::Vertical)
+                .visible(false)
+                .build(),
             timer: RefCell::default(),
             asked: Cell::new(0),
             parent_known: Cell::new(false),
@@ -550,6 +553,8 @@ impl Lock {
         for (who, key) in keys.changed.iter().filter(|_| on) {
             self.notes.append(&self.changed_note(who, key));
         }
+        // Empty, it would still take the spacing around it.
+        self.notes.set_visible(self.notes.first_child().is_some());
     }
 
     fn changed_note(&self, who: &str, key: &str) -> gtk::Box {

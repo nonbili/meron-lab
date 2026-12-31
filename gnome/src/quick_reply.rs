@@ -1,6 +1,6 @@
 //! The reply box under a conversation.
 
-use super::i18n::{because, send_with, t};
+use super::i18n::{because, send_with, t, tf};
 use super::lock::{Lock, Route, Secrecy};
 use super::reader::{MailThread, Redraw, recipients_line, round_button, sender_name};
 use super::{Window, label, str_of};
@@ -25,6 +25,9 @@ struct Begun {
     locked: bool,
     /// It was to go out without the signature.
     unsigned: bool,
+    /// The address chosen to send it from, empty for the account's own.
+    /// As in Meron, later replies to the conversation go out from it too.
+    from: Option<String>,
 }
 
 impl Begun {
@@ -267,8 +270,7 @@ impl Window {
     ) -> gtk::Box {
         let text = gtk::TextView::builder()
             .wrap_mode(gtk::WrapMode::WordChar)
-            .top_margin(4)
-            .bottom_margin(4)
+            .top_margin(2)
             .left_margin(6)
             .right_margin(14)
             .accepts_tab(false)
@@ -278,7 +280,7 @@ impl Window {
         // Whom it goes to is said below.
         let hint = label(t("composer.placeholders.quickMessage"), &["dim-label"]);
         hint.set_margin_start(6);
-        hint.set_margin_top(4);
+        hint.set_margin_top(2);
         hint.set_valign(gtk::Align::Start);
         hint.set_can_target(false);
         let overlay = gtk::Overlay::builder().child(&text).build();
@@ -334,6 +336,20 @@ impl Window {
         }
         // Whom Reply all would add, copied in from the recipients' line.
         let added: Rc<RefCell<Vec<String>>> = Rc::default();
+        let identities = {
+            let accounts = self.accounts.borrow();
+            let account = self.account(&reply.account);
+            account.map_or_else(Vec::new, |account| identities(&account, &accounts))
+        };
+        // The address chosen for it, unless that is gone since.
+        let from =
+            Rc::new(RefCell::new(begun.from.filter(|from| {
+                identities.iter().any(|(address, _)| address == from)
+            })));
+        let sent_from = {
+            let (from, usual) = (from.clone(), reply.from.clone());
+            move || from.borrow().clone().unwrap_or_else(|| usual.clone())
+        };
 
         // The files sit in the reply's card, above what is written.
         let card = gtk::Box::new(gtk::Orientation::Vertical, 4);
@@ -399,9 +415,10 @@ impl Window {
         // Encrypted when what it answers was, or everyone has a key.
         let lock = {
             let (reply, added) = (reply.clone(), added.clone());
+            let sent_from = sent_from.clone();
             Lock::new(self, reply.secrecy.clone(), move || Route {
                 account: reply.account.clone(),
-                from: reply.from.clone(),
+                from: sent_from(),
                 to: vec![
                     reply.to.clone(),
                     crate::compose::cc_with(&reply.cc, &added.borrow()),
@@ -441,6 +458,7 @@ impl Window {
             let lock = lock.clone();
             let (reply, added) = (reply.clone(), added.clone());
             let signs = signs.downgrade();
+            let sent_from = sent_from.clone();
             move || {
                 let signed = signs.upgrade().is_none_or(|signs| signs.is_active());
                 let signature = if signed { signature.as_str() } else { "" };
@@ -450,6 +468,7 @@ impl Window {
                 let files = files.files();
                 let blank = text.trim().is_empty() && files.is_empty();
                 let draft = Draft {
+                    from: sent_from(),
                     body: if blank {
                         String::new()
                     } else {
@@ -517,6 +536,15 @@ impl Window {
         let (recipients, plain_again) =
             recipients_line(reply, extras, added.clone(), full.clone(), &lock).unzip();
 
+        let (sender, usual_sender) = {
+            let (lock, on_choice) = (lock.clone(), can_send.clone());
+            sender_line(identities, &reply.from, from.clone(), move || {
+                lock.rerouted();
+                on_choice();
+            })
+        }
+        .unzip();
+
         // The next reply answers the conversation again.
         let done_with = chosen.is_some().then(|| place.clone());
         let moved_on = done_with.clone();
@@ -545,6 +573,7 @@ impl Window {
             let signs = moving_signs.upgrade();
             let opened = w.compose_from(
                 Draft {
+                    from: sent_from(),
                     body,
                     attachments: moving_files.files(),
                     cc: crate::compose::cc_with(&draft.cc, &moving_added.borrow()),
@@ -571,6 +600,9 @@ impl Window {
                 if let Some(plain_again) = &moved_plain {
                     plain_again();
                 }
+                if let Some(usual_sender) = &usual_sender {
+                    usual_sender();
+                }
                 moving_lock.restart(draft.secrecy.clone());
                 let fresh = starting();
                 moving_slot.replace(fresh);
@@ -592,7 +624,7 @@ impl Window {
         let (files, attaching) = (attachments.clone(), attach.clone());
         // Whom it goes to opens the full editor, or changes the Cc: not while
         // the reply goes out.
-        let addressing = recipients.clone();
+        let addressing: Vec<gtk::Widget> = recipients.iter().chain(&sender).cloned().collect();
         let sending_lock = lock.clone();
         let sending_signs = signs.downgrade();
         let (reply_secrecy, quoted) = (reply.secrecy.clone(), reply.quote.clone());
@@ -612,6 +644,7 @@ impl Window {
                 let mut begun = Begun {
                     text: text.to_string(),
                     files: files.files(),
+                    from: from.borrow().clone(),
                     ..Begun::default()
                 };
                 let keeper = slot.replace(Keeper::new(&w.core));
@@ -668,7 +701,7 @@ impl Window {
             writing.set_editable(false);
             to_full.set_sensitive(false);
             attaching.set_sensitive(false);
-            if let Some(addressing) = &addressing {
+            for addressing in &addressing {
                 addressing.set_sensitive(false);
             }
             files.set_locked(true);
@@ -727,7 +760,7 @@ impl Window {
                 writing.set_editable(true);
                 to_full.set_sensitive(true);
                 attaching.set_sensitive(true);
-                if let Some(addressing) = &addressing {
+                for addressing in &addressing {
                     addressing.set_sensitive(true);
                 }
                 files.set_locked(false);
@@ -848,12 +881,16 @@ impl Window {
         // line of their own below it, with whom the reply goes to against
         // the send button.
         let bar = gtk::Box::new(gtk::Orientation::Horizontal, 4);
+        bar.add_css_class("reply-bar");
         bar.append(&attach);
         bar.append(&actions);
         let [sign, padlock] = lock.buttons();
         bar.append(padlock);
         bar.append(sign);
         bar.append(&signs);
+        if let Some(sender) = &sender {
+            bar.append(sender);
+        }
         let gap = gtk::Box::new(gtk::Orientation::Horizontal, 0);
         gap.set_hexpand(true);
         bar.append(&gap);
@@ -875,6 +912,116 @@ impl Window {
         can_send();
         card
     }
+}
+
+/// The addresses `account` sends from, empty for its own, each as it is shown:
+/// with its name, and what it goes out through when not the account's server.
+fn identities(account: &Value, accounts: &[Value]) -> Vec<(String, String)> {
+    let named = |name: &str, email: &str| crate::compose::named_address(name, email);
+    let own_name = str_of(account, "sender_name");
+    let own = named(&own_name, &str_of(account, "email"));
+    let aliases = account["aliases"].as_array().into_iter().flatten();
+    let aliases = aliases.map(|alias| {
+        let email = str_of(alias, "email");
+        let name = match str_of(alias, "name") {
+            name if name.trim().is_empty() => own_name.clone(),
+            name => name,
+        };
+        let mut shown = named(&name, &email);
+        if let Some(through) = crate::account_settings::through(alias, accounts) {
+            let via = tf("composer.fields.sendsVia", &[("account", &through)]);
+            shown = format!("{shown} · {via}");
+        }
+        (email, shown)
+    });
+    std::iter::once((String::new(), own))
+        .chain(aliases)
+        .collect()
+}
+
+/// The address a quick reply goes out from, opening a menu of the others, and
+/// what goes back to the `usual` one. None with a single address, as in Meron.
+/// `from` is the one chosen.
+fn sender_line(
+    identities: Vec<(String, String)>,
+    usual: &str,
+    from: Rc<RefCell<Option<String>>>,
+    chosen: impl Fn() + 'static,
+) -> Option<(gtk::Widget, Rc<dyn Fn()>)> {
+    if identities.len() < 2 {
+        return None;
+    }
+    let shown = gtk::Label::builder()
+        .ellipsize(gtk::pango::EllipsizeMode::End)
+        .css_classes(["caption", "dim-label"])
+        .build();
+    let list = gtk::Box::new(gtk::Orientation::Vertical, 0);
+    let popover = gtk::Popover::builder()
+        .child(&list)
+        .has_arrow(false)
+        .css_classes(["menu-list"])
+        .build();
+    let button = gtk::MenuButton::builder()
+        .child(&shown)
+        .popover(&popover)
+        .direction(gtk::ArrowType::Up)
+        .valign(gtk::Align::Center)
+        .tooltip_text(t("composer.actions.chooseSendAddress"))
+        .css_classes(["flat", "recipients"])
+        .build();
+    let mut items = Vec::new();
+    for (address, name) in identities {
+        let check = gtk::Image::from_icon_name("object-select-symbolic");
+        let row = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+        row.append(&check);
+        row.append(&label(&name, &[]));
+        let item = gtk::Button::builder()
+            .child(&row)
+            .css_classes(["flat"])
+            .build();
+        list.append(&item);
+        items.push((item, address, name, check));
+    }
+    let show: Rc<dyn Fn()> = {
+        let (from, usual) = (from.clone(), usual.to_string());
+        let lines: Vec<_> = items
+            .iter()
+            .map(|(_, address, name, check)| (address.clone(), name.clone(), check.clone()))
+            .collect();
+        Rc::new(move || {
+            let now = from.borrow().clone().unwrap_or_else(|| usual.clone());
+            for (address, name, check) in &lines {
+                let is_it = address.eq_ignore_ascii_case(&now);
+                check.set_opacity(if is_it { 1.0 } else { 0.0 });
+                if is_it {
+                    shown.set_markup(&format!(
+                        "<b>{}</b> {}",
+                        glib::markup_escape_text(t("composer.fields.from")),
+                        glib::markup_escape_text(name)
+                    ));
+                }
+            }
+        })
+    };
+    show();
+    let chosen = Rc::new(chosen);
+    for (item, address, ..) in items {
+        let (from, show, chosen) = (from.clone(), show.clone(), chosen.clone());
+        let menu = popover.downgrade();
+        item.connect_clicked(move |_| {
+            if let Some(menu) = menu.upgrade() {
+                menu.popdown();
+            }
+            from.replace(Some(address.clone()));
+            show();
+            chosen();
+        });
+    }
+    let usual_again: Rc<dyn Fn()> = Rc::new(move || {
+        from.take();
+        show();
+    });
+    Some((button.upcast(), usual_again))
 }
 
 /// The message a quick reply answers, over its text: who wrote it, how it
@@ -968,4 +1115,28 @@ pub fn in_empty_reply(widget: &gtk::Widget) -> bool {
         at = widget.parent();
     }
     false
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn a_reply_offers_every_address_of_its_account() {
+        let account = json!({
+            "id": "ann", "email": "ann@a.test", "sender_name": "Ann",
+            "aliases": [
+                { "email": "sales@a.test", "name": "Sales" },
+                { "email": "desk@a.test", "smtp": { "host": "smtp.b.test" } },
+            ],
+        });
+        let offered = identities(&account, std::slice::from_ref(&account));
+        let addresses: Vec<&str> = offered.iter().map(|(from, _)| from.as_str()).collect();
+        assert_eq!(addresses, ["", "sales@a.test", "desk@a.test"]);
+        assert_eq!(offered[0].1, "Ann <ann@a.test>");
+        assert_eq!(offered[1].1, "Sales <sales@a.test>");
+        assert!(offered[2].1.starts_with("Ann <desk@a.test> · "));
+        assert!(offered[2].1.contains("smtp.b.test"));
+    }
 }

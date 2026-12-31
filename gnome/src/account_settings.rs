@@ -38,7 +38,7 @@ fn can_send(account: &Value) -> bool {
 }
 
 /// What an alias sends through when not through its account's own server.
-fn through(alias: &Value, accounts: &[Value]) -> Option<String> {
+pub(crate) fn through(alias: &Value, accounts: &[Value]) -> Option<String> {
     if let Some(host) = alias["smtp"]["host"].as_str() {
         return Some(host.to_string());
     }

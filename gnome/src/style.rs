@@ -1366,10 +1366,15 @@ button.event-chip.event-block.filled:hover {
   border-radius: 8px;
 }
 /* Whom the reply goes to, small, against the send button. */
-.quick-reply .recipients {
+.quick-reply button.recipients,
+.quick-reply menubutton.recipients > button {
   min-height: 0;
   padding: 2px 8px;
   border-radius: 8px;
+}
+/* The buttons sit nearer the edge than the text does, as in Meron. */
+.quick-reply .reply-bar {
+  margin-bottom: -4px;
 }
 .quick-reply textview,
 .quick-reply textview text {
@@ -1378,7 +1383,7 @@ button.event-chip.event-block.filled:hover {
 /* A scrollbar is never shorter than its slider, and Adwaita's is taller
    than a line: shorter here, the box is one line high until it scrolls. */
 .quick-reply scrollbar.vertical slider {
-  min-height: 12px;
+  min-height: 4px;
 }
 
 /* Chats on other services. */
