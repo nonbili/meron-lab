@@ -31,12 +31,27 @@ const LINE_STEP: f64 = 40.0;
 /// Share of the visible height a page moves, leaving a few lines of overlap
 /// to keep the reader's place, as in Meron.
 const PAGE_FRACTION: f64 = 0.85;
+/// About a line: how much above its bottom edge shows of what has focus.
+const FOCUS_HEIGHT: f64 = 24.0;
 
 /// Where a folded body `height` tall, showing `content` of it, has scrolled
 /// to after moving by `delta` from `offset`: never past either end.
 pub fn scrolled_offset(offset: f64, delta: f64, content: i32, height: i32) -> f64 {
     let end = f64::from((content - height).max(0));
     (offset + delta).clamp(0.0, end)
+}
+
+/// Where a cut-off body `height` tall, showing `content` of it from `offset`
+/// on, scrolls to so the stretch `top` to `bottom` of it shows: nowhere when
+/// it already does, else with the stretch in the middle, or from its top when
+/// it is taller than the body.
+fn offset_showing(offset: f64, top: f64, bottom: f64, content: i32, height: i32) -> f64 {
+    let room = f64::from(height);
+    if top >= offset && bottom <= offset + room {
+        return offset;
+    }
+    let above = ((room - (bottom - top)) / 2.0).max(0.0);
+    scrolled_offset(top - above, 0.0, content, height)
 }
 
 /// How many lines of a body `content` tall a fold would hide, or 0 when it
@@ -66,6 +81,10 @@ thread_local! {
     // What the reader opened this session, by message, so a conversation
     // shown again comes back the way it was left.
     static OPEN: Keys = RefCell::default();
+    // Shown whole with a double-click on the header where long messages
+    // scroll inside their bubbles. Apart from OPEN, which a search or a quote
+    // fills too: shown whole there, a body has no button to cap it again.
+    static EXPANDED: Keys = RefCell::default();
     static QUOTE_OPEN: Keys = RefCell::default();
     // Folded with a double-click on the header where long messages show in
     // full.
@@ -356,10 +375,15 @@ impl Fold {
         };
     }
 
-    /// Opened in its bubble, or shown whole while long messages scroll
-    /// inside their bubbles.
+    /// Opened in its bubble, where long messages fold.
     pub fn is_open(&self) -> bool {
         remembered(&OPEN, &self.key)
+    }
+
+    /// Shown whole by a double-click on its header, where long messages
+    /// scroll inside their bubbles.
+    fn is_expanded(&self) -> bool {
+        remembered(&EXPANDED, &self.key)
     }
 
     /// Folded by a double-click on its header, where long messages show in
@@ -386,7 +410,7 @@ impl Fold {
         match LONG.get() {
             Long::Folds if self.is_open() || self.held(search) => Shows::Open,
             Long::Folds => Shows::Folded,
-            Long::Scrolls if self.is_open() => Shows::Whole,
+            Long::Scrolls if self.is_expanded() => Shows::Whole,
             Long::Scrolls => Shows::Capped,
             Long::Whole if self.is_collapsed() && !self.held(search) => Shows::Folded,
             Long::Whole => Shows::Whole,
@@ -407,10 +431,10 @@ impl Fold {
     /// Opens the body, the way its long messages show: where they show in
     /// full, it is whole again, with no "Show less".
     fn open(&self) {
-        if LONG.get() == Long::Whole {
-            remember(&COLLAPSED, &self.key, false);
-        } else {
-            remember(&OPEN, &self.key, true);
+        match LONG.get() {
+            Long::Folds => remember(&OPEN, &self.key, true),
+            Long::Scrolls => remember(&EXPANDED, &self.key, true),
+            Long::Whole => remember(&COLLAPSED, &self.key, false),
         }
     }
 
@@ -450,6 +474,15 @@ impl Fold {
         }
     }
 
+    /// The reader opened a part of the body that was closed: a folded body
+    /// opens too, to show it. Shown whole, or scrolling inside its bubble,
+    /// there is nothing to open.
+    pub fn open_part(&self) {
+        if !self.is_whole() && LONG.get() != Long::Scrolls {
+            self.open();
+        }
+    }
+
     pub fn close_quote(&self) {
         remember(&QUOTE_OPEN, &self.key, false);
     }
@@ -463,9 +496,7 @@ impl Fold {
                 if !self.dismissed(search) {
                     // On another match: what was dismissed is over.
                     self.set_dismissed(None);
-                    if !self.is_whole() && LONG.get() != Long::Scrolls {
-                        self.open();
-                    }
+                    self.open_part();
                 }
             }
         }
@@ -501,7 +532,7 @@ impl Fold {
                 quote_closed: self.less(search),
             }),
             (Shows::Whole, Long::Scrolls) => {
-                remember(&OPEN, &self.key, false);
+                remember(&EXPANDED, &self.key, false);
                 Some(Moved::Revealed {
                     quote_closed: false,
                 })
@@ -854,11 +885,21 @@ impl FoldBox {
         // mail's page says itself where its focused link is.
         let keys = gtk::EventControllerKey::new();
         let weak = this.downgrade();
-        keys.connect_key_released(move |_, _, _, _| {
+        keys.connect_key_released(move |_, key, _, _| {
             let Some(this) = weak.upgrade() else { return };
+            // Scrolling inside its bubble, the body follows focus only as
+            // that moves: other keys may have just scrolled it elsewhere.
+            let moves = matches!(
+                key,
+                gdk::Key::Tab | gdk::Key::ISO_Left_Tab | gdk::Key::KP_Tab
+            );
+            if this.imp().shows.get() == Shows::Capped && !moves {
+                return;
+            }
             let focused = this.root().and_then(|root| root.focus());
             if let Some(bottom) = focused.and_then(|widget| focus_bottom(&widget, &this)) {
-                this.focused_at(bottom);
+                // From the top of the box, which shows its content scrolled.
+                this.focused_at(bottom + this.imp().offset.get());
             }
         });
         this.add_controller(keys);
@@ -951,21 +992,51 @@ impl FoldBox {
         self.refresh();
     }
 
-    /// The reader opened a part of the content that was closed: the body opens
-    /// too, to show it.
+    /// The reader opened a part of the content that was closed (see
+    /// [`Fold::open_part`]).
     pub fn part_opened(&self) {
         self.hold();
-        self.fold().more();
+        self.fold().open_part();
         self.refresh();
     }
 
     /// Something in the body took keyboard focus, its bottom edge this far
-    /// down the body.
+    /// down the body's content. A folded body opens when that is cut off, and
+    /// one scrolling inside its bubble scrolls there.
     pub fn focused_at(&self, bottom: f64) {
-        if self.fold().focused_at(bottom, self.hidden_lines() > 0) {
+        let shown = bottom - self.imp().offset.get();
+        if self.fold().focused_at(shown, self.hidden_lines() > 0) {
             self.hold();
             self.refresh();
+        } else if self.imp().shows.get() == Shows::Capped {
+            self.show_inside(bottom - FOCUS_HEIGHT, bottom);
         }
+    }
+
+    /// Scrolls inside itself, if it does that, so the stretch `top` to
+    /// `bottom` of its content shows. Returns how far the content moves up
+    /// with the next layout.
+    fn show_inside(&self, top: f64, bottom: f64) -> f64 {
+        if !self.scrolls_inside() {
+            return 0.0;
+        }
+        let imp = self.imp();
+        let was = imp.offset.get();
+        let offset = offset_showing(was, top, bottom, imp.content_height.get(), self.height());
+        if offset != was {
+            imp.offset.set(offset);
+            self.queue_allocate();
+            self.queue_draw();
+        }
+        offset - was
+    }
+
+    /// Folds or opens the body for its height now; whether that cuts it off
+    /// where it wasn't, or the other way round, once laid out.
+    fn recut(&self) -> bool {
+        let was = self.imp().folded.get();
+        self.refresh();
+        self.imp().folded.get() != was
     }
 
     fn bodies(&self) -> Option<Rc<Bodies>> {
@@ -1435,7 +1506,8 @@ impl Bodies {
     }
 
     /// Scrolls so the stretch `y` to `y + height` of `widget` shows, clear of
-    /// the controls floating over the view, unless it already does.
+    /// the controls floating over the view, unless it already does. In a body
+    /// scrolling inside its bubble, that scrolls there first.
     pub fn show_at(&self, widget: &gtk::Widget, y: f64, height: f64) {
         let Some(scroll) = self.scroll.upgrade() else {
             return;
@@ -1447,12 +1519,34 @@ impl Bodies {
         else {
             return;
         };
+        self.hold();
+        let body = widget
+            .ancestor(FoldBox::static_type())
+            .and_downcast::<FoldBox>();
+        // A quote just opened may have made the body long enough to be cut
+        // off: known only now, so where things are is as of the next layout.
+        if let Some(body) = body.as_ref().filter(|body| body.recut()) {
+            let (body, shown) = (body.downgrade(), widget.downgrade());
+            after_layout(widget, move || {
+                if let (Some(body), Some(widget)) = (body.upgrade(), shown.upgrade())
+                    && let Some(bodies) = body.bodies()
+                {
+                    bodies.show_at(&widget, y, height);
+                }
+            });
+            return;
+        }
         let Some(bounds) = widget.compute_bounds(&content) else {
             return;
         };
-        self.hold();
+        let moved = body.map_or(0.0, |body| {
+            widget.compute_bounds(&body).map_or(0.0, |bounds| {
+                let top = f64::from(bounds.y()) + y + body.imp().offset.get();
+                body.show_inside(top, top + height)
+            })
+        });
         let adjustment = scroll.vadjustment();
-        let top = f64::from(bounds.y()) + y;
+        let top = f64::from(bounds.y()) + y - moved;
         let covered_top = f64::from(self.top_cover.get());
         let view_top = adjustment.value() + covered_top;
         let view_bottom =
@@ -1838,6 +1932,73 @@ mod tests {
             f64::from(1000 - FOLD_HEIGHT)
         );
         assert_eq!(scrolled_offset(0.0, 50.0, 100, FOLD_HEIGHT), 0.0);
+    }
+
+    // A search match or focused link in a body scrolling inside its bubble.
+    #[test]
+    fn scrolls_a_capped_body_to_what_it_must_show() {
+        let showing = |offset, top, bottom| offset_showing(offset, top, bottom, 1000, FOLD_HEIGHT);
+        // Already in view, it stays.
+        assert_eq!(showing(0.0, 100.0, 120.0), 0.0);
+        assert_eq!(showing(300.0, 640.0, 660.0), 300.0);
+        // Below or above, it comes to the middle, or as near as it can.
+        assert_eq!(showing(0.0, 500.0, 520.0), 330.0);
+        assert_eq!(showing(640.0, 500.0, 520.0), 330.0);
+        assert_eq!(showing(0.0, 980.0, 1000.0), 640.0);
+        assert_eq!(showing(300.0, 10.0, 30.0), 0.0);
+        // Taller than the body, it shows from its top.
+        assert_eq!(showing(0.0, 400.0, 900.0), 400.0);
+    }
+
+    #[test]
+    fn opening_a_part_opens_only_a_folded_body() {
+        set_long(Long::Folds);
+        let bubble = Fold::new("part");
+        tab_opens_part("part");
+        assert_eq!(bubble.shows(true, None), Shows::Folded);
+        bubble.open_part();
+        assert_eq!(bubble.shows(true, None), Shows::Open);
+
+        set_long(Long::Scrolls);
+        let bubble = Fold::new("part-scrolls");
+        bubble.open_part();
+        assert_eq!(bubble.shows(true, None), Shows::Capped);
+
+        set_long(Long::Whole);
+        let bubble = Fold::new("part-whole");
+        bubble.header(true, None);
+        tab_opens_part("part-whole");
+        assert_eq!(bubble.shows(true, None), Shows::Folded);
+        bubble.open_part();
+        assert_eq!(bubble.shows(true, None), Shows::Whole);
+        set_long(Long::Folds);
+    }
+
+    // As in Meron: a body opened while folding is still capped once long
+    // messages scroll inside, and the other way around.
+    #[test]
+    fn folding_and_scrolling_inside_keep_apart_what_was_opened() {
+        let bubble = Fold::new("switch");
+        set_long(Long::Folds);
+        bubble.more();
+        set_long(Long::Scrolls);
+        assert_eq!(bubble.shows(true, None), Shows::Capped);
+        bubble.header(true, None);
+        assert_eq!(bubble.shows(true, None), Shows::Whole);
+        set_long(Long::Folds);
+        bubble.less(None);
+        assert_eq!(bubble.shows(true, None), Shows::Folded);
+        set_long(Long::Scrolls);
+        assert_eq!(bubble.shows(true, None), Shows::Whole);
+        bubble.header(true, None);
+        assert_eq!(bubble.shows(true, None), Shows::Capped);
+        set_long(Long::Folds);
+    }
+
+    fn tab_opens_part(id: &str) {
+        let tab = Fold::new(id);
+        tab.set_whole();
+        tab.open_part();
     }
 
     /// Meron's spec/long-message-fold.json, from the checkout this is built
