@@ -79,7 +79,7 @@ impl Default for Picks {
             menu_of: RefCell::default(),
             count,
             read: button("meron-mail-read-symbolic", t("notification.actionMarkRead")),
-            star: button("non-starred-symbolic", t("chat.star")),
+            star: button("meron-star-symbolic", t("chat.star")),
             archive: button("folder-symbolic", t("notification.actionArchive")),
             delete: button("user-trash-symbolic", t("buttons.delete")),
             place: gtk::MenuButton::builder()
@@ -336,7 +336,7 @@ impl Window {
                 t("threads.actions.markAsUnread"),
                 |w| w.do_to_picks(Deed::Read(false)),
             ),
-            choice("non-starred-symbolic", t("chat.unstar"), |w| {
+            choice("meron-star-symbolic", t("chat.unstar"), |w| {
                 w.do_to_picks(Deed::Star(false))
             }),
         ];
@@ -634,7 +634,7 @@ impl Window {
         }));
         let unstarred = self.any_unstarred();
         picks.star.set_icon_name(if unstarred {
-            "non-starred-symbolic"
+            "meron-star-symbolic"
         } else {
             "starred-symbolic"
         });
@@ -991,7 +991,7 @@ impl Window {
                 w.do_to(t, None, Deed::Star(false))
             })
         } else {
-            item("non-starred-symbolic", t("chat.star"), |w, t| {
+            item("meron-star-symbolic", t("chat.star"), |w, t| {
                 w.do_to(t, None, Deed::Star(true))
             })
         };

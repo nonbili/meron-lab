@@ -22,6 +22,7 @@
     <file alias="scalable/actions/meron-seen-symbolic.svg">meron-seen-symbolic.svg</file>
     <file alias="scalable/actions/meron-send-symbolic.svg">meron-send-symbolic.svg</file>
     <file alias="scalable/actions/meron-smart-folder-symbolic.svg">meron-smart-folder-symbolic.svg</file>
+    <file alias="scalable/actions/meron-star-symbolic.svg">meron-star-symbolic.svg</file>
     <file alias="scalable/actions/meron-tag-symbolic.svg">meron-tag-symbolic.svg</file>
     <file alias="scalable/actions/meron-matrix.svg">meron-matrix.svg</file>
     <file alias="scalable/actions/meron-signal.svg">meron-signal.svg</file>

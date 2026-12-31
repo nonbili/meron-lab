@@ -223,6 +223,21 @@ impl ThreadSearch {
         self.texts.borrow_mut().clear();
     }
 
+    /// Message `message` is drawn anew: its texts follow.
+    pub fn forget(&self, message: &str) {
+        self.texts
+            .borrow_mut()
+            .retain(|text| text.message != message);
+    }
+
+    /// The messages are drawn in this order now, some of them kept from
+    /// before: the search goes through their texts, and no others, in it.
+    pub fn arrange(&self, order: &[String]) {
+        let mut texts = self.texts.borrow_mut();
+        texts.retain(|text| order.contains(&text.message));
+        texts.sort_by_key(|text| order.iter().position(|id| *id == text.message));
+    }
+
     /// A stretch of message `message`'s text, shown in `label`, in `body`,
     /// behind `quote` if it is a quote.
     pub fn add(
@@ -253,7 +268,6 @@ impl ThreadSearch {
     /// text counts once the page has loaded; the page needs `searchable`
     /// before it loads.
     pub fn add_page(&self, web: &webkit::WebView, message: &str, body: &FoldBox) {
-        let index = self.texts.borrow().len();
         self.texts.borrow_mut().push(Text {
             place: Place::Page(web.downgrade()),
             shown: RefCell::default(),
@@ -280,20 +294,13 @@ impl ThreadSearch {
                     };
                     // Still this conversation's, not one drawn since.
                     let texts = search.texts.borrow();
-                    let Some(Text {
-                        place: Place::Page(web),
-                        shown,
-                        loaded,
-                        ..
-                    }) = texts.get(index)
+                    let its = |of: &&Text| matches!(&of.place, Place::Page(web) if *web == page);
+                    let Some(own) = texts.iter().find(its).filter(|_| page.upgrade().is_some())
                     else {
                         return;
                     };
-                    if web != &page {
-                        return;
-                    }
-                    shown.replace(text.to_str().to_string());
-                    loaded.set(true);
+                    own.shown.replace(text.to_str().to_string());
+                    own.loaded.set(true);
                     drop(texts);
                     search.run();
                 },

@@ -427,7 +427,7 @@ impl Window {
             marks.push(if message["starred"] == true {
                 marked("starred-symbolic", t("chat.unstar"), Mark::Star(false))
             } else {
-                marked("non-starred-symbolic", t("chat.star"), Mark::Star(true))
+                marked("meron-star-symbolic", t("chat.star"), Mark::Star(true))
             });
         }
 

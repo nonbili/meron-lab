@@ -53,7 +53,14 @@ impl Stack {
             .extend(open.map(|message| str_of(message, "id")));
     }
 
-    fn is_open(&self, id: &str) -> bool {
+    /// Its messages are drawn in this order now, some of them kept from before.
+    pub fn arrange(&self, order: &[String]) {
+        let mut rows = self.rows.borrow_mut();
+        rows.retain(|(id, row)| order.contains(id) && row.upgrade().is_some());
+        rows.sort_by_key(|(id, _)| order.iter().position(|of| of == id));
+    }
+
+    pub fn is_open(&self, id: &str) -> bool {
         let chosen = self.chosen.borrow().get(id).copied();
         chosen.unwrap_or_else(|| self.open_first.borrow().contains(id))
     }

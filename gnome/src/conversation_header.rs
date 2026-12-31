@@ -157,7 +157,7 @@ impl Window {
             .icon_name(if starred {
                 "starred-symbolic"
             } else {
-                "non-starred-symbolic"
+                "meron-star-symbolic"
             })
             .tooltip_text(if starred {
                 t("chat.unstar")
@@ -192,7 +192,7 @@ impl Window {
             star.set_icon_name(if on {
                 "starred-symbolic"
             } else {
-                "non-starred-symbolic"
+                "meron-star-symbolic"
             });
             star.set_tooltip_text(Some(if on { t("chat.unstar") } else { t("chat.star") }));
             if on {

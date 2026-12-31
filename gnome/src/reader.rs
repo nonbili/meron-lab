@@ -36,6 +36,53 @@ thread_local! {
 /// A bubble drawn in a conversation, by its message's id.
 pub type Drawn = (String, glib::WeakRef<gtk::Box>);
 
+/// A message as it is drawn in a conversation, kept while it looks the same:
+/// drawn anew, a formatted one flashes as its page loads.
+struct Placed {
+    message: Value,
+    /// Whether its writer's picture is beside it, where there is room for one.
+    picture: Option<bool>,
+    /// What the conversation has of it, around its bubble.
+    place: glib::WeakRef<gtk::Widget>,
+    row: glib::WeakRef<gtk::Box>,
+}
+
+/// Take what shows `message` out of `placed`, if it would be drawn the same.
+fn take_placed(
+    placed: &mut Vec<Placed>,
+    message: &Value,
+    picture: Option<bool>,
+) -> Option<(gtk::Widget, gtk::Box)> {
+    let at = placed.iter().position(|one| {
+        one.message["id"] == message["id"]
+            && one.picture == picture
+            && crate::refresh::looks_same(&one.message, message)
+    })?;
+    let one = placed.remove(at);
+    Some((one.place.upgrade()?, one.row.upgrade()?))
+}
+
+/// Make `children` what `parent` has, in their order. Those it has already
+/// stay in it: taken out and put back, a page would flash.
+fn arrange(parent: &gtk::Box, children: &[gtk::Widget]) {
+    let mut child = parent.first_child();
+    while let Some(widget) = child {
+        child = widget.next_sibling();
+        if !children.contains(&widget) {
+            parent.remove(&widget);
+        }
+    }
+    let mut before: Option<&gtk::Widget> = None;
+    for widget in children {
+        if widget.parent().is_none() {
+            parent.insert_child_after(widget, before);
+        } else if widget.prev_sibling().as_ref() != before {
+            parent.reorder_child_after(widget, before);
+        }
+        before = Some(widget);
+    }
+}
+
 /// How a conversation's bubbles show their messages: the text the core reads
 /// out of them, or each message's original formatting.
 pub(super) type ShowFormatted = Rc<dyn Fn(bool)>;
@@ -276,6 +323,9 @@ impl Window {
         // the Sent copy.
         let messages = Rc::new(RefCell::new(messages.to_vec()));
         let shows_formatted = Rc::new(Cell::new(false));
+        // Set as only messages changed: the next drawing keeps the bubbles of
+        // those that didn't.
+        let keeps = Rc::new(Cell::new(false));
         // Meron's other layout: each message as wide as the conversation, the
         // read ones but the newest closed to a line.
         let stack: Rc<RefCell<Option<Rc<Stack>>>> = Rc::default();
@@ -285,15 +335,19 @@ impl Window {
             let shows_formatted = shows_formatted.clone();
             let (bodies, search, rows) = (bodies.clone(), search.clone(), rows.clone());
             let (ids, thread_id) = (ids.clone(), thread_id.to_string());
+            let (keeps, placed) = (keeps.clone(), RefCell::new(Vec::<Placed>::new()));
             Rc::new(move |formatted| {
-                shows_formatted.set(formatted);
-                while let Some(child) = bubbles.first_child() {
-                    bubbles.remove(&child);
-                }
-                search.clear();
-                rows.borrow_mut().clear();
+                let same_look = shows_formatted.replace(formatted) == formatted;
                 // Another layout may have been chosen since.
-                if w.prefs.stacks() != stack.borrow().is_some() {
+                let relaid = w.prefs.stacks() != stack.borrow().is_some();
+                let mut old = placed.take();
+                if !keeps.replace(false) || !same_look || relaid {
+                    old.clear();
+                    search.clear();
+                }
+                let mut children: Vec<gtk::Widget> = Vec::new();
+                rows.borrow_mut().clear();
+                if relaid {
                     let new = || Rc::new(Stack::new(&messages.borrow()));
                     stack.replace(w.prefs.stacks().then(new));
                 }
@@ -325,11 +379,30 @@ impl Window {
                             );
                             separator.set_xalign(0.5);
                             separator.add_css_class("day-separator");
-                            bubbles.append(&separator);
+                            children.push(separator.upcast());
                         }
                         day = this_day;
                         above = None;
                     }
+                    let id = str_of(message, "id");
+                    let writer = other_writer(message);
+                    let picture = (several && writer.is_some()).then(|| writer != above);
+                    above = writer;
+                    if let Some((place, row)) = take_placed(&mut old, message, picture) {
+                        // Hidden until drawn again.
+                        place.set_visible(true);
+                        row.set_visible(stack.as_ref().is_none_or(|stack| stack.is_open(&id)));
+                        rows.borrow_mut().push((id, row.downgrade()));
+                        placed.borrow_mut().push(Placed {
+                            message: message.clone(),
+                            picture,
+                            place: place.downgrade(),
+                            row: row.downgrade(),
+                        });
+                        children.push(place);
+                        continue;
+                    }
+                    search.forget(&id);
                     let edit = (is_draft(message) && ids.account != "local").then(|| {
                         let (w, of, thread_id) = (w.clone(), ids.clone(), thread_id.clone());
                         let id = str_of(message, "message_id");
@@ -350,9 +423,9 @@ impl Window {
                         ..Among::default()
                     };
                     let row = w.bubble(message, formatted, &bodies, &search, among);
-                    match &stack {
+                    let place: gtk::Widget = match &stack {
                         Some(stack) => {
-                            bubbles.append(&stack.place(message, &row));
+                            let place = stack.place(message, &row);
                             // Opened or closed, it does so where it is.
                             let bodies = Rc::downgrade(&bodies);
                             row.connect_visible_notify(move |_| {
@@ -360,18 +433,29 @@ impl Window {
                                     bodies.hold();
                                 }
                             });
+                            place.upcast()
                         }
                         None => {
-                            let writer = other_writer(message);
-                            if several && writer.is_some() {
-                                row.prepend(&w.writer_picture(message, writer != above));
+                            if let Some(first) = picture {
+                                row.prepend(&w.writer_picture(message, first));
                             }
-                            above = writer;
-                            bubbles.append(&Side::new(&row, message["outgoing"] == true));
+                            Side::new(&row, message["outgoing"] == true).upcast()
                         }
-                    }
-                    rows.borrow_mut()
-                        .push((str_of(message, "id"), row.downgrade()));
+                    };
+                    rows.borrow_mut().push((id, row.downgrade()));
+                    placed.borrow_mut().push(Placed {
+                        message: message.clone(),
+                        picture,
+                        place: place.downgrade(),
+                        row: row.downgrade(),
+                    });
+                    children.push(place);
+                }
+                arrange(&bubbles, &children);
+                let order: Vec<String> = rows.borrow().iter().map(|(id, _)| id.clone()).collect();
+                search.arrange(&order);
+                if let Some(stack) = &stack {
+                    stack.arrange(&order);
                 }
                 bodies.drawn(&rows.borrow());
                 // Searched again, in what is drawn now.
@@ -396,6 +480,7 @@ impl Window {
             );
             let (bodies, rows) = (Rc::downgrade(&bodies), Rc::downgrade(&rows));
             let (changed, shows_formatted) = (Rc::downgrade(&changed), shows_formatted.clone());
+            let keeps = keeps.clone();
             let arrivals = Rc::new(crate::refresh::Arrivals::new(
                 w.clone(),
                 ids,
@@ -417,7 +502,7 @@ impl Window {
                 let (bodies, rows, changed) = (bodies.clone(), rows.clone(), changed.clone());
                 let (params, shows_formatted) = (params.clone(), shows_formatted.clone());
                 let (queued, asked) = (queued.clone(), asked.clone());
-                let arrivals = arrivals.clone();
+                let (arrivals, keeps) = (arrivals.clone(), keeps.clone());
                 glib::spawn_future_local(async move {
                     glib::timeout_future(std::time::Duration::from_millis(300)).await;
                     queued.set(false);
@@ -469,6 +554,7 @@ impl Window {
                         bodies.go_to_end();
                     }
                     let place = bodies.place(&rows.borrow());
+                    keeps.set(true);
                     fill(shows_formatted.get());
                     if let Some((id, y)) = place
                         && let Some((_, row)) = rows.borrow().iter().find(|(of, _)| *of == id)
@@ -511,6 +597,7 @@ impl Window {
             let (fill, messages) = (Rc::downgrade(&fill), Rc::downgrade(&messages));
             let (bodies, rows) = (Rc::downgrade(&bodies), Rc::downgrade(&rows));
             let (changed, shows_formatted) = (Rc::downgrade(&changed), shows_formatted.clone());
+            let keeps = keeps.clone();
             Rc::new(move |change| {
                 let (Some(fill), Some(messages)) = (fill.upgrade(), messages.upgrade()) else {
                     return;
@@ -525,6 +612,7 @@ impl Window {
                 let place = bodies.place(&rows.borrow()).filter(|_| !to_end);
                 let differs = crate::outgoing::apply(&mut messages.borrow_mut(), change);
                 if differs {
+                    keeps.set(true);
                     fill(shows_formatted.get());
                 }
                 if to_end {
@@ -1907,6 +1995,30 @@ pub(super) fn round_button(icon: &str, tooltip: &str) -> gtk::Button {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_a_message_that_looks_the_same_keeps_its_bubble() {
+        let message = |id: &str, body: &str| json!({ "id": id, "body": body, "unread": true });
+        let placed = || {
+            vec![Placed {
+                message: message("a", "Hi"),
+                picture: Some(true),
+                place: glib::WeakRef::new(),
+                row: glib::WeakRef::new(),
+            }]
+        };
+        let is_taken = |message: &Value, picture| {
+            let mut placed = placed();
+            take_placed(&mut placed, message, picture);
+            placed.is_empty()
+        };
+        let mut read = message("a", "Hi");
+        read["unread"] = json!(false);
+        assert!(is_taken(&read, Some(true)));
+        assert!(!is_taken(&read, Some(false)));
+        assert!(!is_taken(&message("a", "Hello"), Some(true)));
+        assert!(!is_taken(&message("b", "Hi"), Some(true)));
+    }
 
     #[test]
     fn several_wrote_only_when_two_others_did() {
