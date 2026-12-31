@@ -1010,7 +1010,7 @@ impl Window {
             self.move_to_board_item(|_| false, move |w, board| w.move_web_column_to(&id, board)),
         );
         whole.push(item(
-            "view-conceal-symbolic",
+            "window-close-symbolic",
             t("kanban.actions.hideColumn"),
             Window::remove_web_column,
         ));

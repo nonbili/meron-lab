@@ -268,8 +268,8 @@ impl Window {
         // Its badge shows whenever there is something to read, but may count
         // only what is shown, where this marks the whole folder.
         .enabled(column.count.get_visible() || column.is_narrowed());
-        let hide = item(
-            "view-conceal-symbolic",
+        let remove = item(
+            "window-close-symbolic",
             t("kanban.actions.hideColumn"),
             |w, c| {
                 w.change_columns(|columns| columns.retain(|other| *other != c.spec));
@@ -282,7 +282,7 @@ impl Window {
             move |w, board| w.move_column_to(&moved, board),
         );
         if spec.of_chats() {
-            return vec![vec![read], elsewhere.into_iter().chain([hide]).collect()];
+            return vec![vec![read], elsewhere.into_iter().chain([remove]).collect()];
         }
 
         let mut filters = Vec::new();
@@ -389,7 +389,7 @@ impl Window {
             ));
         }
         whole.extend(elsewhere);
-        whole.push(hide);
+        whole.push(remove);
 
         let mut own = Vec::new();
         if !spec.unified() {
