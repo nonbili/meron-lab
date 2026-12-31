@@ -676,6 +676,13 @@ impl Window {
             .sidebar_width_fraction(0.26)
             .build();
 
+        // Beside the sidebar, a page has little room before the panes collapse:
+        // rows with buttons stack at any breakpoint. The last that fits counts.
+        dialog.add_breakpoint(adw::Breakpoint::new(adw::BreakpointCondition::new_length(
+            adw::BreakpointConditionLengthType::MaxWidth,
+            780.0,
+            adw::LengthUnit::Sp,
+        )));
         // Collapse to single-pane navigation on narrow windows.
         let narrow = adw::Breakpoint::new(adw::BreakpointCondition::new_length(
             adw::BreakpointConditionLengthType::MaxWidth,

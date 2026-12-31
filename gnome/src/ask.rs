@@ -223,8 +223,8 @@ fn picker<F: Future<Output = bool> + 'static>(
 /// A row with a button for each of `names` side by side, as Meron shows a
 /// setting with few choices; `at` starts pressed. `run` hears which was
 /// picked and says whether it holds: if not, the one before is pressed
-/// again. The buttons go below the title where Settings shows one pane at a
-/// time. They are given back too, for a row that changes with them.
+/// again. The buttons go below the title in a narrow dialog. They are given
+/// back too, for a row that changes with them.
 pub fn toggles<F: Future<Output = bool> + 'static>(
     title: &str,
     subtitle: &str,
@@ -259,46 +259,53 @@ pub fn toggles<F: Future<Output = bool> + 'static>(
     (row, group)
 }
 
-/// Puts `group` below the title of its `row` while the split view around them
-/// is collapsed. There its names may be cut short, if they still don't fit.
+/// Puts `group` below the title of its `row` while the dialog around them is
+/// narrow enough for one of its breakpoints. There its names may be cut short,
+/// if they still don't fit.
 fn stack_when_narrow(row: &adw::ActionRow, group: &adw::ToggleGroup) {
     let group = group.downgrade();
+    // The row also hears this when it is moved, as when the panes collapse.
+    let bound = Cell::new(false);
     row.connect_root_notify(move |row| {
-        let (Some(group), Some(split)) = (
+        if bound.get() {
+            return;
+        }
+        let (Some(group), Some(dialog)) = (
             group.upgrade(),
-            row.ancestor(adw::NavigationSplitView::static_type()),
+            row.ancestor(adw::Dialog::static_type())
+                .and_downcast::<adw::Dialog>(),
         ) else {
             return;
         };
-        split
-            .bind_property("collapsed", &group, "can-shrink")
+        bound.set(true);
+        dialog
+            .bind_property("current-breakpoint", &group, "can-shrink")
+            .transform_to(|_, at: Option<adw::Breakpoint>| Some(at.is_some()))
             .sync_create()
             .build();
-        split
-            .bind_property("collapsed", &group, "halign")
-            .transform_to(|_, narrow: bool| {
-                Some(if narrow {
-                    gtk::Align::Start
-                } else {
-                    gtk::Align::Fill
+        dialog
+            .bind_property("current-breakpoint", &group, "halign")
+            .transform_to(|_, at: Option<adw::Breakpoint>| {
+                Some(match at {
+                    Some(_) => gtk::Align::Start,
+                    None => gtk::Align::Fill,
                 })
             })
             .sync_create()
             .build();
-        split
-            .bind_property("collapsed", &group, "margin-bottom")
-            .transform_to(|_, narrow: bool| Some(if narrow { 12 } else { 0 }))
+        dialog
+            .bind_property("current-breakpoint", &group, "margin-bottom")
+            .transform_to(|_, at: Option<adw::Breakpoint>| Some(if at.is_some() { 12 } else { 0 }))
             .sync_create()
             .build();
         // The box the row keeps its title and its suffixes in.
         if let Some(content) = row.child().and_downcast::<gtk::Box>() {
-            split
-                .bind_property("collapsed", &content, "orientation")
-                .transform_to(|_, narrow: bool| {
-                    Some(if narrow {
-                        gtk::Orientation::Vertical
-                    } else {
-                        gtk::Orientation::Horizontal
+            dialog
+                .bind_property("current-breakpoint", &content, "orientation")
+                .transform_to(|_, at: Option<adw::Breakpoint>| {
+                    Some(match at {
+                        Some(_) => gtk::Orientation::Vertical,
+                        None => gtk::Orientation::Horizontal,
                     })
                 })
                 .sync_create()
