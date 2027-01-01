@@ -143,6 +143,12 @@ pub fn parse(value: &str) -> Option<Rule> {
     Some(rule)
 }
 
+/// Whether a stored repeat says more than the dialog can, so that it is only
+/// kept as it is: a server's own, or one on the last business day.
+pub fn is_beyond(value: &str) -> bool {
+    !value.is_empty() && parse(value).is_none()
+}
+
 /// The rule as the core keeps it: a plain choice when it says no more.
 pub fn format(rule: &Rule) -> String {
     let weekdays: &[u32] = match rule.freq {
@@ -283,6 +289,29 @@ fn told_apart(names: &[String]) -> Vec<String> {
         .unwrap_or_else(|| names.iter().map(|name| name.to_string()).collect())
 }
 
+/// A rule's words with its day of the month: "Every month on the last Friday".
+fn on_month_day(rule: &str, day: MonthDay) -> String {
+    match day {
+        MonthDay::Day(day) => tf(
+            "calendar.repeat.summaryOnMonthDay",
+            &[("rule", &rule), ("day", &day)],
+        ),
+        MonthDay::Weekday { nth, weekday } => {
+            let day = tf(
+                "calendar.repeat.nthWeekday",
+                &[
+                    ("nth", &nth_name(nth)),
+                    ("weekday", &day_name(weekday, "%A")),
+                ],
+            );
+            tf(
+                "calendar.repeat.summaryOnNthWeekdays",
+                &[("rule", &rule), ("days", &day)],
+            )
+        }
+    }
+}
+
 /// The rule in words: "Every 2 weeks on Mon, Wed, until 30 Jun 2027".
 pub fn describe(rule: &Rule) -> String {
     let mut text = tf(rule.freq.row().2, &[("count", &rule.interval)]);
@@ -295,24 +324,8 @@ pub fn describe(rule: &Rule) -> String {
             &[("rule", &text), ("days", &days.join(", "))],
         );
     }
-    match rule.monthly.filter(|_| rule.freq == Freq::Monthly) {
-        Some(MonthDay::Day(day)) => {
-            text = tf(
-                "calendar.repeat.summaryOnMonthDay",
-                &[("rule", &text), ("day", &day)],
-            )
-        }
-        Some(MonthDay::Weekday { nth, weekday }) => {
-            text = tf(
-                "calendar.repeat.summaryOnWeekday",
-                &[
-                    ("rule", &text),
-                    ("nth", &nth_name(nth)),
-                    ("weekday", &day_name(weekday, "%A")),
-                ],
-            );
-        }
-        None => {}
+    if let Some(monthly) = rule.monthly.filter(|_| rule.freq == Freq::Monthly) {
+        text = on_month_day(&text, monthly);
     }
     match rule.end {
         End::Never => text,
@@ -401,18 +414,10 @@ pub fn customize(
     {
         month_days.push(monthly);
     }
+    let every_month = tf(Freq::Monthly.row().2, &[("count", &1)]);
     let names: Vec<String> = month_days
         .iter()
-        .map(|day| match day {
-            MonthDay::Day(day) => tf("calendar.repeat.onMonthDay", &[("day", &day)]),
-            MonthDay::Weekday { nth, weekday } => tf(
-                "calendar.repeat.onWeekday",
-                &[
-                    ("nth", &nth_name(*nth)),
-                    ("weekday", &day_name(*weekday, "%A")),
-                ],
-            ),
-        })
+        .map(|day| on_month_day(&every_month, *day))
         .collect();
     let names: Vec<&str> = names.iter().map(String::as_str).collect();
     let on_month_day = adw::ComboRow::builder()
@@ -610,6 +615,25 @@ mod tests {
     }
 
     #[test]
+    fn a_rule_beyond_the_dialog_is_known() {
+        for value in [
+            "custom",
+            "FREQ=MONTHLY;BYMONTHDAY=-1",
+            "FREQ=MONTHLY;BYDAY=1TH,3TH",
+            "FREQ=MONTHLY;BYDAY=MO,TU,WE,TH,FR;BYSETPOS=-1",
+            "FREQ=YEARLY;BYMONTH=11;BYDAY=4TH;COUNT=3",
+            "FREQ=YEARLY;BYMONTH=2;BYMONTHDAY=29",
+        ] {
+            assert!(is_beyond(value), "{value}");
+            let (from, to) = (day("2026-03-02"), day("2026-03-04"));
+            assert_eq!(align(value, from, to), value);
+        }
+        for value in ["", "monthly", "FREQ=MONTHLY;BYDAY=2TU"] {
+            assert!(!is_beyond(value), "{value}");
+        }
+    }
+
+    #[test]
     fn a_rule_moves_with_its_series() {
         // A Monday to a Wednesday.
         let (from, to) = (day("2026-03-02"), day("2026-03-04"));
@@ -649,6 +673,10 @@ mod tests {
         assert_eq!(
             told("FREQ=MONTHLY;BYDAY=-1FR;COUNT=1"),
             "Every month on the last Friday, once"
+        );
+        assert_eq!(
+            told("FREQ=MONTHLY;INTERVAL=2;BYMONTHDAY=5"),
+            "Every 2 months on day 5"
         );
     }
 

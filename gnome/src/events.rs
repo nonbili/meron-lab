@@ -2,6 +2,7 @@
 //! change to a repeating one is to a single date or to all, deleting with a
 //! way back, and calendar files, as in Meron.
 
+use super::guests::Guests;
 use super::i18n::{Msg, because, date, msg, t, tf};
 use super::when::{When, local_of, on_day, unix_of};
 use super::{Target, Window, ask, forms, repeat, str_of};
@@ -206,14 +207,15 @@ fn series_day(item: &Value, opened: &Fields, now: &Fields) -> NaiveDate {
     first + (day_of(now) - day_of(opened))
 }
 
-/// Whether a change to `opened` can be for a single date: its repeat,
-/// calendar and alerts are the series'.
-fn can_be_one_date(opened: &Fields, now: &Fields, repeat_chosen: bool) -> bool {
-    !repeat_chosen && opened.calendar == now.calendar && opened.alerts == now.alerts
+/// Whether a change to `opened` can be for a single date: its repeat, guests,
+/// calendar and alerts are the series'. `series_changed` is whether either of
+/// the first two was.
+fn can_be_one_date(opened: &Fields, now: &Fields, series_changed: bool) -> bool {
+    !series_changed && opened.calendar == now.calendar && opened.alerts == now.alerts
 }
 
 /// The web addresses in a text, as an invitation's meeting link.
-fn links(text: &str) -> Vec<String> {
+pub fn links(text: &str) -> Vec<String> {
     let mut found: Vec<String> = Vec::new();
     for word in text.split(|c: char| c.is_whitespace() || "<>\"".contains(c)) {
         let Some(at) = word.find("https://").or_else(|| word.find("http://")) else {
@@ -225,6 +227,37 @@ fn links(text: &str) -> Vec<String> {
         }
     }
     found
+}
+
+/// Add a row to open, or copy, each of the first links in an event's text.
+pub fn link_rows(w: &Rc<Window>, group: &adw::PreferencesGroup, text: &str) {
+    for link in links(text).into_iter().take(3) {
+        let row = adw::ActionRow::builder()
+            .title(t("chat.actions.openLink"))
+            .subtitle(&link)
+            .use_markup(false)
+            .subtitle_lines(1)
+            .activatable(true)
+            .build();
+        let copy = gtk::Button::builder()
+            .icon_name("edit-copy-symbolic")
+            .tooltip_text(t("chat.actions.copyLinkAddress"))
+            .valign(gtk::Align::Center)
+            .css_classes(["flat", "circular"])
+            .build();
+        let (shown, copied) = (Rc::downgrade(w), link.clone());
+        copy.connect_clicked(move |copy| {
+            copy.clipboard().set_text(&copied);
+            if let Some(w) = shown.upgrade() {
+                w.say(t("common.copied"));
+            }
+        });
+        row.add_suffix(&copy);
+        row.add_suffix(&gtk::Image::from_icon_name("adw-external-link-symbolic"));
+        let w = w.clone();
+        row.connect_activated(move |_| super::open_uri(&w.window, &link));
+        group.add(&row);
+    }
 }
 
 /// When an event is, in one line.
@@ -392,6 +425,8 @@ struct Form {
     title: adw::EntryRow,
     calendar: adw::ComboRow,
     calendars: Vec<String>,
+    /// None where whom it invites is not the user's to choose.
+    guests: Option<Rc<Guests>>,
     all_day: adw::SwitchRow,
     start: When,
     end: When,
@@ -462,8 +497,8 @@ impl Form {
             values.push(value.to_string());
             names.push(name.to_string());
         }
-        if self.opened.repeat == SERVER_REPEAT {
-            values.push(SERVER_REPEAT.to_string());
+        if repeat::is_beyond(&self.opened.repeat) {
+            values.push(self.opened.repeat.clone());
             names.push(
                 if self.opened.calendar.is_empty() {
                     t("calendar.repeat.custom")
@@ -565,6 +600,13 @@ impl Form {
     async fn save(self: Rc<Self>) -> Result<(), String> {
         let now = self.fields().ok_or(t("calendar.timeFormat"))?;
         let mut params = now.input();
+        // Left out unless they were changed: a saved list is one to mail.
+        let guests = self.guests.as_ref().and_then(|guests| guests.to_save());
+        let invites = guests.is_some();
+        if let Some((guests, send_from)) = guests {
+            params["guests"] = json!(guests);
+            params["send_from"] = json!(send_from);
+        }
         if self.item.is_null() {
             self.w.core.call("calendar.create", params).await?;
             self.w.panels.last_calendar.replace(now.calendar);
@@ -572,7 +614,7 @@ impl Form {
             return Ok(());
         }
         let chosen = self.chosen.borrow().0 != self.opened.repeat;
-        let one = if can_be_one_date(&self.opened, &now, chosen) {
+        let one = if can_be_one_date(&self.opened, &now, chosen || invites) {
             let Some(dialog) = self.dialog.upgrade() else {
                 return Ok(());
             };
@@ -645,12 +687,12 @@ impl Window {
     }
 
     /// What pressing something on the calendar does: a task shows in its
-    /// list, an event opens.
+    /// list, an event its details.
     pub fn open_calendar_item(self: &Rc<Self>, item: &Value) {
         if item["source"] == "task" {
             self.show_task(&str_of(item, "list_id"), &str_of(item, "id"));
         } else {
-            self.edit_event(item.clone());
+            self.show_event(item.clone());
         }
     }
 
@@ -685,7 +727,7 @@ impl Window {
         });
     }
 
-    fn edit_event(self: &Rc<Self>, item: Value) {
+    pub fn edit_event(self: &Rc<Self>, item: Value) {
         let w = self.clone();
         glib::spawn_future_local(async move {
             w.read_calendars().await;
@@ -694,15 +736,21 @@ impl Window {
         });
     }
 
-    async fn event_form(self: Rc<Self>, item: Value, opened: Fields) {
+    /// How long before an event the usual alert comes: a timed one, and one
+    /// for the whole day.
+    pub async fn alert_defaults(&self) -> (i64, i64) {
         let wanted = json!({ "keys": ["reminder_lead_minutes", "reminder_all_day_days"] });
         let prefs = self.core.call("app.prefsGet", wanted).await;
         let prefs = prefs.unwrap_or_default();
         let default = |key: &str, usual: i64| prefs["prefs"][key].as_i64().unwrap_or(usual);
-        let defaults = (
+        (
             default("reminder_lead_minutes", 10),
             default("reminder_all_day_days", 0),
-        );
+        )
+    }
+
+    async fn event_form(self: Rc<Self>, item: Value, opened: Fields) {
+        let defaults = self.alert_defaults().await;
         // An invitation is its organizer's: only its notes, alerts and
         // calendar are the user's to change.
         let invite = item["source"] == "invite";
@@ -823,24 +871,18 @@ impl Window {
             when.add(end.row());
             when.add(&repeat);
         }
-        for link in links(&format!("{} {}", opened.location, opened.notes))
-            .into_iter()
-            .take(3)
-        {
-            let row = adw::ActionRow::builder()
-                .title(t("chat.actions.openLink"))
-                .subtitle(&link)
-                .use_markup(false)
-                .subtitle_lines(1)
-                .activatable(true)
-                .build();
-            row.add_suffix(&gtk::Image::from_icon_name("adw-external-link-symbolic"));
-            let w = self.clone();
-            row.connect_activated(move |_| super::open_uri(&w.window, &link));
-            what.add(&row);
-        }
+        link_rows(
+            &self,
+            &what,
+            &format!("{} {}", opened.location, opened.notes),
+        );
         when.add(&alerts.first);
         when.add(&alerts.second);
+        let guests = if read_only {
+            None
+        } else {
+            Guests::read(&self, &item, &opened.calendar).await
+        };
         let noted = adw::PreferencesGroup::builder()
             .title(t("contacts.notes"))
             .build();
@@ -855,6 +897,10 @@ impl Window {
             row.set_sensitive(editable && !read_only);
         }
 
+        let mut groups = vec![&what, &when];
+        groups.extend(guests.as_ref().map(|guests| &guests.group));
+        groups.extend([&noted, &more]);
+
         let form: Rc<RefCell<Option<Rc<Form>>>> = Rc::default();
         let saving = form.clone();
         let (dialog, done) = super::feeds::form(
@@ -866,7 +912,7 @@ impl Window {
                 t("calendar.editEvent")
             },
             t("buttons.save"),
-            &[&what, &when, &noted, &more],
+            &groups,
             move || {
                 let form = saving.borrow().clone();
                 async move {
@@ -894,6 +940,7 @@ impl Window {
             title: title.clone(),
             calendar,
             calendars: ids,
+            guests,
             all_day: all_day.clone(),
             start: start.clone(),
             end: end.clone(),
@@ -942,6 +989,14 @@ impl Window {
             form.start_moved();
         });
         let weak = Rc::downgrade(&this);
+        this.calendar.connect_selected_notify(move |calendar| {
+            let Some(form) = weak.upgrade() else { return };
+            let picked = form.calendars.get(calendar.selected() as usize);
+            if let (Some(guests), Some(picked)) = (&form.guests, picked) {
+                guests.set_calendar(picked);
+            }
+        });
+        let weak = Rc::downgrade(&this);
         start.connect_changed(move || {
             if let Some(form) = weak.upgrade() {
                 form.start_moved();
@@ -987,7 +1042,7 @@ impl Window {
 
     /// What else can be done with an event: its mail, a file of it, and
     /// deleting it.
-    fn event_actions(
+    pub fn event_actions(
         self: &Rc<Self>,
         group: &adw::PreferencesGroup,
         item: &Value,

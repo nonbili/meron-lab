@@ -35,6 +35,12 @@ fn typed_in(root: &gtk::Widget) -> Typed {
             let buffer = field.buffer();
             let (start, end) = buffer.bounds();
             buffer.text(&start, &end, false).to_string()
+        } else if widget.has_css_class("recipient-chip") {
+            // Told by its field: chips are drawn anew with every change.
+            let field = widget.parent().map_or(0, |field| field.as_ptr() as usize);
+            let entry = widget.tooltip_text().unwrap_or_default();
+            typed.push((field, entry.to_string()));
+            continue;
         } else {
             let mut child = widget.last_child();
             while let Some(next) = child {

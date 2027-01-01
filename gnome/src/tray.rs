@@ -113,10 +113,10 @@ const MONOCHROME: [&[u8]; 2] = [
 
 /// The menu, in Meron's order; no label is a line between.
 const ENTRIES: [(i32, Option<Msg>); 6] = [
-    (1, Some(msg("composer.actions.newMessage"))),
-    (2, None),
     (3, Some(msg("tray.showMeron"))),
     (4, Some(msg("tray.hideToTray"))),
+    (2, None),
+    (1, Some(msg("composer.actions.newMessage"))),
     (5, None),
     (6, Some(msg("tray.quitMeron"))),
 ];

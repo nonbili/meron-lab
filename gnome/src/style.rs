@@ -414,6 +414,13 @@ tabbar tabbox.single-tab tab:selected:hover {
 .compose-field > label {
   min-height: 38px;
 }
+/* A field of an event's guests, in a list's row. */
+.guest-field {
+  padding: 8px 12px 4px;
+}
+.guest-field > label {
+  min-height: 0;
+}
 /* The name of the field being filled in tells which it is, not a ring. */
 .compose-field entry,
 .compose-field entry:focus-within {
