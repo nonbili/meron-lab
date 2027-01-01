@@ -63,6 +63,34 @@
   </content_rating>
 
   <releases>
+    <release version="0.7.4" date="2027-01-01">
+      <url type="details">https://github.com/nonbili/meron-lab/releases/tag/gnome%2Fv0.7.4</url>
+      <description>
+        <ul>
+          <li>Invite people to events, see what they answered, and have them told of changes and cancellations.</li>
+          <li>Pressing an event shows its details first.</li>
+          <li>Repeat events on several weekdays, business days or the last day of a month.</li>
+          <li>Subscribe to calendars by address, choose a default calendar, or turn off the one on this computer.</li>
+          <li>See how a calendar account connects, and change its server and login.</li>
+          <li>Set up mail, calendars and contacts from GNOME Online Accounts.</li>
+          <li>Set the From, Reply-To, Cc and Bcc an account's mail starts with, and the format new mail is written in.</li>
+          <li>Quick replies can go to everyone by default, from the address you choose, and show in the conversation as they are sent.</li>
+          <li>Choose the clock, the date format and the first day of the week.</li>
+          <li>Name mail rules, and have them match any participant.</li>
+          <li>Smart folders that list people can include automated mail and newsletters.</li>
+          <li>Add and remove tags on several conversations at once.</li>
+          <li>Choose the buttons under a conversation, and mark it as read from its menu.</li>
+          <li>See the servers of Google and Microsoft accounts, and reconnect them any time.</li>
+          <li>Backups tell of missing passwords, and of forwarding rules turned off when restored.</li>
+          <li>Open links of a web column in it, a new column or a window; web columns reopen where they were.</li>
+          <li>Hide a board's header, and keep its columns in place while a conversation is open.</li>
+          <li>Animated stickers play in chats, and quoted photos show a thumbnail.</li>
+          <li>Open or fold long messages with a double-click on their header.</li>
+          <li>Find single settings in the command palette.</li>
+          <li>Fixed messages flashing as a conversation updates, and lists losing their scroll position.</li>
+        </ul>
+      </description>
+    </release>
     <release version="0.7.3" date="2026-12-30">
       <url type="details">https://github.com/nonbili/meron-lab/releases/tag/gnome%2Fv0.7.3</url>
       <description>

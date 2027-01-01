@@ -1,0 +1,21 @@
+- Invite people to events, see what they answered, and have them told of changes and cancellations.
+- Pressing an event shows its details first.
+- Repeat events on several weekdays, business days or the last day of a month.
+- Subscribe to calendars by address, choose a default calendar, or turn off the one on this computer.
+- See how a calendar account connects, and change its server and login.
+- Set up mail, calendars and contacts from GNOME Online Accounts.
+- Set the From, Reply-To, Cc and Bcc an account's mail starts with, and the format new mail is written in.
+- Quick replies can go to everyone by default, from the address you choose, and show in the conversation as they are sent.
+- Choose the clock, the date format and the first day of the week.
+- Name mail rules, and have them match any participant.
+- Smart folders that list people can include automated mail and newsletters.
+- Add and remove tags on several conversations at once.
+- Choose the buttons under a conversation, and mark it as read from its menu.
+- See the servers of Google and Microsoft accounts, and reconnect them any time.
+- Backups tell of missing passwords, and of forwarding rules turned off when restored.
+- Open links of a web column in it, a new column or a window; web columns reopen where they were.
+- Hide a board's header, and keep its columns in place while a conversation is open.
+- Animated stickers play in chats, and quoted photos show a thumbnail.
+- Open or fold long messages with a double-click on their header.
+- Find single settings in the command palette.
+- Fixed messages flashing as a conversation updates, and lists losing their scroll position.
