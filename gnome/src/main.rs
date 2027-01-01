@@ -367,6 +367,9 @@ struct Window {
     key_watches: keys::Watches,
     /// The conversations open, to draw anew as how they are laid out changes.
     layout_watches: keys::Watches,
+    /// Their quick replies, to look again at whom one goes to as settings and
+    /// accounts change.
+    reply_watches: keys::Watches,
     /// The conversations' Tasks buttons, to look again as tasks change.
     task_watches: keys::Watches,
     filing: Rc<task_button::Filing>,
@@ -855,6 +858,7 @@ impl Window {
             pictures: pictures::Pictures::default(),
             key_watches: keys::Watches::default(),
             layout_watches: keys::Watches::default(),
+            reply_watches: keys::Watches::default(),
             task_watches: keys::Watches::default(),
             filing: Rc::default(),
             mail_watches: refresh::Watches::default(),
@@ -1102,6 +1106,7 @@ impl Window {
         if let Some(changed) = changed {
             changed();
         }
+        self.reply_watches.tell();
     }
 
     /// Change one of the app's own settings. Whether it took.

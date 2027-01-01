@@ -1117,6 +1117,8 @@ impl Window {
             self.board.marks.end(*ticket, false);
         }
         self.look_marked();
+        // The core doesn't tell of what was marked from here.
+        self.conversations_changed(&json!({}));
         // Search results may hold mail that isn't in the store.
         if self.on_board() {
             if self.board.marks.is_settled() {

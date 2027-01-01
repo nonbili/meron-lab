@@ -152,6 +152,8 @@ pub struct Week {
     pub root: gtk::Box,
     corner: gtk::Label,
     names: gtk::Box,
+    /// The names of the hours, beside the grid.
+    hours: gtk::Box,
     /// Holds the row of whole-day events.
     all_day: gtk::Box,
     grid: gtk::Overlay,
@@ -189,10 +191,9 @@ impl Week {
         above.append(&all_day);
 
         let hours = gtk::Box::new(gtk::Orientation::Vertical, 0);
-        for hour in 0..24 {
+        for _ in 0..24 {
             hours.append(
                 &gtk::Label::builder()
-                    .label(super::region::hour(hour))
                     .width_request(HOURS_WIDTH)
                     .height_request(HOUR as i32)
                     .yalign(0.0)
@@ -256,10 +257,11 @@ impl Week {
         root.append(&head);
         root.append(&above);
         root.append(&scroller);
-        Week {
+        let week = Week {
             root,
             corner,
             names,
+            hours,
             all_day,
             grid,
             lines,
@@ -268,6 +270,20 @@ impl Week {
             landing: RefCell::default(),
             held: RefCell::default(),
             start: Cell::new(super::region::week_start(Local::now().date_naive())),
+        };
+        week.name_hours();
+        week
+    }
+
+    /// Name the hours by the clock as it is now, of 12 hours or 24.
+    pub fn name_hours(&self) {
+        let mut name = self.hours.first_child();
+        for hour in 0..24 {
+            let Some(label) = name.and_downcast::<gtk::Label>() else {
+                return;
+            };
+            label.set_label(&super::region::hour(hour));
+            name = label.next_sibling();
         }
     }
 

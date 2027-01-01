@@ -207,6 +207,13 @@ impl Arrivals {
     }
 }
 
+/// Whether any of the messages was marked read or unread from `before` to
+/// `now`, which hold the same ones.
+pub fn marked(before: &[Value], now: &[Value]) -> bool {
+    let unread = |message: &Value| message["unread"] == true;
+    before.iter().map(unread).ne(now.iter().map(unread))
+}
+
 /// Whether a message drawn as `a` would be drawn the same as `b`.
 pub fn looks_same(a: &Value, b: &Value) -> bool {
     let (Some(a), Some(b)) = (a.as_object(), b.as_object()) else {
@@ -387,9 +394,16 @@ mod tests {
     fn being_read_draws_nothing_again() {
         let mut unread = message("a", 100);
         unread["unread"] = json!(true);
-        let (messages, differs) = merge(&[unread], vec![message("a", 100)], false);
+        let (messages, differs) = merge(
+            std::slice::from_ref(&unread),
+            vec![message("a", 100)],
+            false,
+        );
         assert!(!differs);
         assert_ne!(messages[0]["unread"], true);
+        // What marks them read or unread has to know all the same.
+        assert!(marked(&[unread], &messages));
+        assert!(!marked(&messages, &messages));
         let mut edited = message("a", 100);
         edited["body"] = json!("other");
         assert!(merge(&[message("a", 100)], vec![edited], false).1);

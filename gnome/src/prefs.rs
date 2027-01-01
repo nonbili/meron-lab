@@ -516,12 +516,23 @@ impl Window {
         let wanted = json!({ "keys": KEYS });
         match self.core.call("app.prefsGet", wanted).await {
             Ok(result) => {
+                // Nothing is drawn by them before they are first read.
+                let drawn = self.prefs.0.borrow().is_object();
+                let formats = crate::region::formats();
+                let local_calendar = self.prefs.local_calendar();
                 self.prefs.0.replace(result["prefs"].clone());
                 let language = self.prefs.get(crate::i18n::LANGUAGE);
                 crate::i18n::keep(&self.core.profile.language, &language);
                 self.follow_prefs();
                 self.follow_hotkeys();
                 self.restore_panel();
+                // Changed on another device.
+                if drawn && crate::region::formats() != formats {
+                    self.write_dates_anew();
+                }
+                if drawn && self.prefs.local_calendar() != local_calendar {
+                    self.local_calendar_changed();
+                }
             }
             Err(err) => eprintln!("meron-gnome: app.prefsGet: {err}"),
         }
@@ -531,6 +542,7 @@ impl Window {
     fn follow_prefs(self: &Rc<Self>) {
         if crate::region::set_formats(self.prefs.formats()) {
             crate::panels::name_weekdays(&self.panels.weekdays);
+            self.panels.week.name_hours();
         }
         SCALE.set(self.prefs.message_scale());
         FONT.set(families(&str_of(&self.prefs.0.borrow(), MESSAGE_FONT)));
@@ -615,6 +627,7 @@ impl Window {
             }
             // Those open show it at once.
             LAYOUT | LONG_WHOLE | LONG_SCROLLS => self.layout_watches.tell(),
+            DEFAULT_REPLY | QUOTE => self.reply_watches.tell(),
             _ => {}
         }
         true

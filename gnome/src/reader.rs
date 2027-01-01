@@ -542,9 +542,15 @@ impl Window {
                     let arrived = crate::refresh::arrived(&messages.borrow(), &merged);
                     let newest = |all: &[Value]| all.last().map(|one| str_of(one, "id"));
                     let follows = newest(&messages.borrow()) != newest(&merged);
+                    let marked = crate::refresh::marked(&messages.borrow(), &merged);
                     messages.replace(merged);
                     arrivals.read_once_seen(arrived);
                     if !differs {
+                        // The messages look the same, but not the button that
+                        // marks them.
+                        if marked && let Some(changed) = changed.upgrade() {
+                            changed.borrow().iter().for_each(|redraw| redraw());
+                        }
                         return;
                     }
                     let (Some(bodies), Some(rows)) = (bodies.upgrade(), rows.upgrade()) else {

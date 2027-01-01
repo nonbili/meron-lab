@@ -53,16 +53,18 @@ struct ReplyBox {
     files: RefCell<Option<WeakAttachments>>,
     /// Whether the user chose whom to copy in, or whether to encrypt.
     chosen: RefCell<Option<Box<dyn Fn() -> bool>>>,
-    /// What it answers the conversation with, whom Reply All would add to it,
-    /// whether it does from the start, and the account's defaults. None while
-    /// it answers a message chosen.
+    /// The message chosen to answer; None while it answers the conversation.
+    target: RefCell<Option<Value>>,
+    /// What it answers that with, whom Reply All would add to it, whether it
+    /// does from the start, and the account's defaults.
     answers: RefCell<Option<Answers>>,
-    /// The same for the conversation as it is now.
-    now: Box<dyn Fn() -> Option<Answers>>,
+    /// The same for a message, or else the conversation, as all is now.
+    now: Look,
     make: MakeReply,
 }
 
 type Answers = (Draft, Vec<String>, bool, Defaults);
+type Look = Box<dyn Fn(Option<&Value>) -> Option<Answers>>;
 
 impl ReplyBox {
     /// Answer `chosen`, or the conversation, with what is written already.
@@ -75,8 +77,20 @@ impl ReplyBox {
     }
 
     /// The conversation changed: answer its newest message, unless something
-    /// is written to another already.
+    /// is written to another already, or one was chosen.
     fn catch_up(self: &Rc<Self>) {
+        if self.target.borrow().is_none() {
+            self.look_again(false);
+        }
+    }
+
+    /// Whom replies go to by default may have changed: what it answers stays,
+    /// and so does a box brought up where there usually is none.
+    fn follow_settings(self: &Rc<Self>) {
+        self.look_again(true);
+    }
+
+    fn look_again(self: &Rc<Self>, stays: bool) {
         let Some(place) = self.place.upgrade() else {
             return;
         };
@@ -87,17 +101,22 @@ impl ReplyBox {
         if self.chosen.borrow().as_ref().is_some_and(|chosen| chosen()) {
             return;
         }
-        let now = (self.now)();
+        let target = self.target.borrow().clone();
+        let now = (self.now)(target.as_ref());
         if now.is_none() || now == *self.answers.borrow() {
             return;
         }
         let text = || hotkeys::named(place.upcast_ref(), hotkeys::QUICK_REPLY);
         let writing = text().is_some_and(|text| text.has_focus());
+        let shown = stays && place.is_visible();
+        if !self.answer(target.as_ref()) {
+            return;
+        }
+        if shown {
+            place.set_visible(true);
+        }
         // What is typed next goes on into the box made in its place.
-        if self.answer(None)
-            && writing
-            && let Some(text) = text()
-        {
+        if writing && let Some(text) = text() {
             text.grab_focus();
         }
     }
@@ -221,16 +240,20 @@ impl Window {
         let place = gtk::Box::new(gtk::Orientation::Vertical, 0);
         let replying = {
             let (w, place) = (Rc::downgrade(self), place.downgrade());
-            let (ids, account) = (ids.clone(), ids.account.clone());
-            let subject = subject.to_string();
+            let ids = ids.clone();
             let now = {
                 let (w, messages) = (w.clone(), Rc::downgrade(messages));
-                let (account, subject) = (account.clone(), subject.clone());
-                move || {
+                let (account, subject) = (ids.account.clone(), subject.to_string());
+                move |chosen: Option<&Value>| {
                     let (w, messages) = (w.upgrade()?, messages.upgrade()?);
-                    let messages = messages.borrow();
-                    let (draft, extras) = w.answer_conversation(&account, &messages, &subject);
-                    let all = w.prefs.replies_to_all();
+                    let ((draft, extras), all) = match chosen {
+                        // Chosen with its Reply, not Reply All.
+                        Some(message) => (w.answer_to(&account, message, &subject), false),
+                        None => (
+                            w.answer_conversation(&account, &messages.borrow(), &subject),
+                            w.prefs.replies_to_all(),
+                        ),
+                    };
                     Some((draft, extras, all, w.compose_defaults(&account)))
                 }
             };
@@ -239,26 +262,19 @@ impl Window {
                 take: RefCell::default(),
                 files: RefCell::default(),
                 chosen: RefCell::default(),
+                target: RefCell::default(),
                 answers: RefCell::default(),
                 now: Box::new(now),
                 make: Box::new(move |this, chosen, begun| {
                     let (Some(w), Some(place)) = (w.upgrade(), place.upgrade()) else {
                         return;
                     };
-                    let answers = match chosen {
-                        Some(_) => None,
-                        None => (this.now)(),
+                    let Some(answers) = (this.now)(chosen) else {
+                        return;
                     };
-                    this.answers.replace(answers.clone());
-                    let (mut draft, extras, all, defaults) = match (chosen, answers) {
-                        (Some(message), _) => {
-                            let (draft, extras) = w.answer_to(&account, message, &subject);
-                            // Chosen with its Reply, not Reply All.
-                            (draft, extras, false, w.compose_defaults(&account))
-                        }
-                        (None, Some(answers)) => answers,
-                        (None, None) => return,
-                    };
+                    this.target.replace(chosen.cloned());
+                    this.answers.replace(Some(answers.clone()));
+                    let (mut draft, extras, all, defaults) = answers;
                     // Locked for what it answered before, or by hand: it says
                     // so until the keys have been looked at again.
                     draft.secrecy.on |= begun.locked;
@@ -283,6 +299,17 @@ impl Window {
                 replying.catch_up();
             }
         }));
+        let following = Rc::downgrade(&replying);
+        let settings: Rc<dyn Fn()> = Rc::new(move || {
+            if let Some(replying) = following.upgrade() {
+                replying.follow_settings();
+            }
+        });
+        self.reply_watches.add(&settings);
+        // Told for as long as the box is there.
+        place.connect_destroy(move |_| {
+            let _ = (&settings,);
+        });
 
         let answering = Rc::downgrade(&replying);
         let files = move || {

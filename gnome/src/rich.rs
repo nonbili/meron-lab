@@ -555,6 +555,13 @@ pub fn text_of_mail(html: &str) -> String {
     while let Some(open) = html[at..].find('<').map(|open| at + open) {
         add(&mut lines, &html[at..open]);
         let rest = &lower[open..];
+        // Of no tag, as in "a < b": said as it is.
+        let begins = |c: char| c.is_ascii_alphabetic() || matches!(c, '/' | '!' | '?');
+        if !rest[1..].starts_with(begins) {
+            add(&mut lines, "<");
+            at = open + 1;
+            continue;
+        }
         let name: String = rest[1..]
             .chars()
             .take_while(|c| c.is_ascii_alphanumeric() || *c == '/')
@@ -562,7 +569,7 @@ pub fn text_of_mail(html: &str) -> String {
         // None of what these hold is said in the mail.
         let end = if rest.starts_with("<!--") {
             rest.find("-->").map(|end| end + 3)
-        } else if matches!(name.as_str(), "head" | "style" | "script" | "title") {
+        } else if matches!(name.as_str(), "style" | "script" | "title") {
             let close = rest.find(&format!("</{name}"));
             close.and_then(|close| rest[close..].find('>').map(|end| close + end + 1))
         } else {
@@ -1604,6 +1611,17 @@ mod tests {
             "Tea & cake \u{a3}5\nÉté\n\nBye\nAnn <3"
         );
         assert_eq!(text_of_mail("<table><img src=x></table>"), "");
+        assert_eq!(
+            text_of_mail("<table><td>1 < 2, <b>but</b> 3 <4</td></table>"),
+            "1 < 2, but 3 <4"
+        );
+        // The end of a head may be left out.
+        assert_eq!(
+            text_of_mail(
+                "<html><head><meta charset=utf-8><title>No</title><body><table>Hi</table>"
+            ),
+            "Hi"
+        );
     }
 
     #[test]
