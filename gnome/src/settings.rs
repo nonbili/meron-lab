@@ -455,6 +455,24 @@ const SETTINGS_INDEX: &[(&str, Msg, Msg, &str)] = &[
         "caldav google events reminders week numbers invites",
     ),
     (
+        "calendars",
+        msg("settings.calendars.nav"),
+        msg("settings.calendar.local"),
+        "local on-device hide disable",
+    ),
+    (
+        "calendars",
+        msg("settings.calendars.nav"),
+        msg("settings.calendar.defaultCalendar"),
+        "new event",
+    ),
+    (
+        "calendars",
+        msg("settings.calendars.nav"),
+        msg("settings.calendars.subscribe"),
+        "ics icalendar webcal address read-only",
+    ),
+    (
         "contacts",
         msg("contacts.title"),
         msg("contacts.localBook"),
@@ -789,6 +807,11 @@ impl Window {
                     && (title != msg("contacts.localBook") || self.core.offers("carddav.contacts"))
                     && (title != msg("contacts.addressBooks") || self.core.offers("carddav.add"))
                     && !(of_this_computer && self.server().is_some())
+                    && (title != msg("settings.calendar.local")
+                        && title != msg("settings.calendar.defaultCalendar")
+                        || self.writes_elsewhere())
+                    && (title != msg("settings.calendars.subscribe")
+                        || self.core.offers("caldav.subscribe"))
                     && (title != msg("settings.updates.autoCheck") || self.updates.supported())
                     && (title != msg("settings.appearance.monochromeTrayIcon")
                         || self.tray.is_hosted())

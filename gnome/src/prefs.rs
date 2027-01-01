@@ -37,6 +37,8 @@ pub const FITS_WIDE: &str = "auto_fit_messages";
 pub const MESSAGE_FONT: &str = "message_font_family";
 pub const CALENDAR: &str = "calendar_enabled";
 pub const TASKS: &str = "tasks_enabled";
+pub const DEFAULT_CALENDAR: &str = "default_calendar";
+pub const LOCAL_CALENDAR: &str = "local_calendar_enabled";
 
 pub const TIME_FORMAT: &str = "time_format";
 pub const DATE_FORMAT: &str = "date_format";
@@ -76,6 +78,8 @@ const KEYS: &[&str] = &[
     MESSAGE_FONT,
     CALENDAR,
     TASKS,
+    DEFAULT_CALENDAR,
+    LOCAL_CALENDAR,
     LAYOUT,
     TOOLBAR,
     crate::views::VIEWS,
@@ -304,6 +308,18 @@ impl Prefs {
         self.on(BADGES, true)
     }
 
+    /// The calendar new events start in, by its id or `LOCAL`; empty for the
+    /// one the last went in.
+    pub fn default_calendar(&self) -> String {
+        str_of(&self.0.borrow(), DEFAULT_CALENDAR)
+    }
+
+    /// Whether the calendar on this computer is used, while a synced one can
+    /// take events instead.
+    pub fn local_calendar(&self) -> bool {
+        self.on(LOCAL_CALENDAR, true)
+    }
+
     pub fn week_numbers(&self) -> bool {
         self.on(WEEK_NUMBERS, false)
     }
@@ -520,6 +536,7 @@ impl Window {
                 }
             }
             WEEK_NUMBERS if self.on_calendar() => self.load_full_calendar(),
+            LOCAL_CALENDAR => self.local_calendar_changed(),
             crate::views::VIEWS => self.views_changed(),
             crate::hotkeys::OVERRIDES => {
                 self.follow_hotkeys();

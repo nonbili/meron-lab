@@ -30,6 +30,8 @@ mod boards;
 mod browser_sign_in;
 mod bulk_tags;
 mod calendar_accounts;
+mod calendar_connection;
+mod calendar_subscribe;
 mod calendars;
 mod chat_bubble;
 mod chat_compose;

@@ -379,11 +379,14 @@ impl Window {
             let Some(w) = w.upgrade() else { return };
             let known = w.core.call("caldav.calendars", json!({})).await;
             let known = known.unwrap_or_default();
-            let mut names = vec![
-                t("settings.signature.default").to_string(),
-                w.kept_here().to_string(),
-            ];
-            let mut values = vec![Value::Null, json!("")];
+            let mut names = vec![t("settings.signature.default").to_string()];
+            let mut values = vec![Value::Null];
+            let synced = known["calendars"].as_array().into_iter().flatten();
+            let mut writable = synced.filter(|calendar| calendar["writable"] == true);
+            if w.prefs.local_calendar() || writable.next().is_none() {
+                names.push(w.kept_here().to_string());
+                values.push(json!(""));
+            }
             for calendar in known["calendars"].as_array().into_iter().flatten() {
                 if calendar["writable"] == true {
                     names.push(format!(

@@ -10,11 +10,13 @@ use gtk::{gdk, glib, pango};
 use serde_json::{Value, json};
 use std::rc::Rc;
 
-/// How the hidden calendars name this computer's own.
-const LOCAL: &str = "local";
+/// How settings name this computer's own calendar.
+pub const LOCAL: &str = "local";
 
 /// Where Meron's apps keep which calendars are hidden.
 const HIDDEN_PREF: &str = "session_calendar_hidden";
+/// And the calendar the last new event went in.
+const LAST_PREF: &str = "session_calendar_last";
 
 fn key_of(id: &str) -> &str {
     if id.is_empty() { LOCAL } else { id }
@@ -22,9 +24,10 @@ fn key_of(id: &str) -> &str {
 
 /// The calendar a new event starts in: the one the last went in while it
 /// takes events and is shown, else this computer's, else the first shown
-/// that takes them.
-fn for_new(last: &str, calendars: &[Value], hidden: &[String]) -> String {
-    let shown = |id: &str| !hidden.iter().any(|key| key == key_of(id));
+/// that takes them. With this computer's off (`local`), it is always one that
+/// takes them.
+fn for_new(last: &str, calendars: &[Value], hidden: &[String], local: bool) -> String {
+    let shown = |id: &str| (local || !id.is_empty()) && !hidden.iter().any(|key| key == key_of(id));
     let writable: Vec<String> = calendars
         .iter()
         .filter(|calendar| calendar["writable"] == true)
@@ -36,9 +39,10 @@ fn for_new(last: &str, calendars: &[Value], hidden: &[String]) -> String {
     if shown("") {
         return String::new();
     }
-    writable
-        .into_iter()
-        .find(|id| shown(id))
+    let first = writable.iter().find(|id| shown(id));
+    first
+        .or(writable.first().filter(|_| !local))
+        .cloned()
         .unwrap_or_default()
 }
 
@@ -84,7 +88,7 @@ impl Window {
     /// hidden. On failure the calendar still shows, without their colours.
     pub async fn read_calendars(&self) {
         if self.panels.hidden.borrow().is_none() {
-            let wanted = json!({ "keys": [HIDDEN_PREF] });
+            let wanted = json!({ "keys": [HIDDEN_PREF, LAST_PREF] });
             if let Ok(prefs) = self.core.call("app.prefsGet", wanted).await {
                 let hidden = prefs["prefs"][HIDDEN_PREF]
                     .as_array()
@@ -94,6 +98,8 @@ impl Window {
                     .map(String::from)
                     .collect();
                 self.panels.hidden.replace(Some(hidden));
+                let last = str_of(&prefs["prefs"], LAST_PREF);
+                self.panels.last_calendar.replace(last);
             }
         }
         match self.core.call("caldav.calendars", json!({})).await {
@@ -122,12 +128,81 @@ impl Window {
             .collect()
     }
 
+    /// The calendar a new event opens in: the default chosen, shown or not,
+    /// else as `calendar_to_fill` has it. One since removed or made read-only
+    /// is still named, for another to be asked for.
     pub fn calendar_for_new(&self) -> String {
+        match self.prefs.default_calendar().as_str() {
+            "" => self.calendar_to_fill(),
+            LOCAL => String::new(),
+            chosen => chosen.to_string(),
+        }
+    }
+
+    /// Whether a new event can go in the calendar the core knows by `id`.
+    pub fn takes_new_events(&self, id: &str) -> bool {
+        self.calendars_to_write().0.iter().any(|known| known == id)
+    }
+
+    /// Keep which calendar a new event went in, for the next to start there.
+    pub async fn remember_calendar(self: &Rc<Self>, id: String) {
+        if self.panels.last_calendar.replace(id.clone()) != id {
+            self.set_pref(LAST_PREF, json!(id)).await;
+        }
+    }
+
+    fn calendar_to_fill(&self) -> String {
         for_new(
             &self.panels.last_calendar.borrow(),
             &self.panels.calendars.borrow(),
             self.panels.hidden.borrow().as_deref().unwrap_or_default(),
+            self.uses_local_calendar(),
         )
+    }
+
+    /// Whether this computer's own calendar is offered: unless turned off, and
+    /// always while no synced one takes events, as the core has it.
+    pub fn uses_local_calendar(&self) -> bool {
+        self.prefs.local_calendar() || !self.writes_elsewhere()
+    }
+
+    /// Whether a synced calendar takes events.
+    pub fn writes_elsewhere(&self) -> bool {
+        let calendars = self.panels.calendars.borrow();
+        calendars
+            .iter()
+            .any(|calendar| calendar["writable"] == true)
+    }
+
+    /// The calendars that take events, by id and name.
+    pub fn calendars_to_write(&self) -> (Vec<String>, Vec<String>) {
+        let mut ids = Vec::new();
+        let mut names = Vec::new();
+        if self.uses_local_calendar() {
+            ids.push(String::new());
+            names.push(self.kept_here().to_string());
+        }
+        for calendar in self.panels.calendars.borrow().iter() {
+            if calendar["writable"] == true {
+                ids.push(str_of(calendar, "id"));
+                names.push(super::events::calendar_label(calendar));
+            }
+        }
+        (ids, names)
+    }
+
+    /// This computer's calendar was turned on or off. The core leaves its
+    /// events out, so they are read again.
+    pub fn local_calendar_changed(self: &Rc<Self>) {
+        self.panels.calendars_listed.take();
+        // Left hidden where it is no longer listed, the invitations only this
+        // computer keeps couldn't be shown.
+        if !self.uses_local_calendar() && !self.is_shown("") {
+            self.show_calendar(LOCAL, true);
+        } else {
+            self.calendar_changed();
+        }
+        self.dav_changed();
     }
 
     /// The colour of the calendar an item is in; none for this computer's.
@@ -260,17 +335,30 @@ impl Window {
             list.append(&check);
             checks.push((id, check));
         };
-        add(String::new(), self.kept_here(), "");
+        if self.uses_local_calendar() {
+            add(String::new(), self.kept_here(), "");
+        }
         let calendars = self.panels.calendars.borrow();
         let mut accounts: Vec<String> = Vec::new();
-        for calendar in calendars.iter() {
+        let (subscribed, others): (Vec<&Value>, Vec<&Value>) = calendars
+            .iter()
+            .partition(|calendar| calendar["account_subscription"] == true);
+        // Each its own account, whose name would only say the calendar's again.
+        for calendar in subscribed {
+            add(
+                str_of(calendar, "id"),
+                &str_of(calendar, "name"),
+                &str_of(calendar, "color"),
+            );
+        }
+        for calendar in &others {
             let account = str_of(calendar, "account_id");
             if !accounts.contains(&account) {
                 accounts.push(account);
             }
         }
         for account in accounts {
-            let of_account = calendars
+            let of_account = others
                 .iter()
                 .filter(|calendar| str_of(calendar, "account_id") == account);
             for (index, calendar) in of_account.enumerate() {
@@ -368,10 +456,17 @@ mod tests {
             json!({ "id": "home", "writable": true }),
         ];
         let hidden = |keys: &[&str]| keys.iter().map(|key| key.to_string()).collect::<Vec<_>>();
-        assert_eq!(for_new("home", &calendars, &hidden(&[])), "home");
-        assert_eq!(for_new("home", &calendars, &hidden(&["home"])), "");
-        assert_eq!(for_new("holidays", &calendars, &hidden(&[])), "");
-        assert_eq!(for_new("", &calendars, &hidden(&["local", "work"])), "home");
-        assert_eq!(for_new("", &[], &hidden(&["local"])), "");
+        assert_eq!(for_new("home", &calendars, &hidden(&[]), true), "home");
+        assert_eq!(for_new("home", &calendars, &hidden(&["home"]), true), "");
+        assert_eq!(for_new("holidays", &calendars, &hidden(&[]), true), "");
+        assert_eq!(
+            for_new("", &calendars, &hidden(&["local", "work"]), true),
+            "home"
+        );
+        assert_eq!(for_new("", &[], &hidden(&["local"]), true), "");
+        // Never this computer's while that is off.
+        assert_eq!(for_new("", &calendars, &hidden(&[]), false), "work");
+        let all = hidden(&["work", "home"]);
+        assert_eq!(for_new("", &calendars, &all, false), "work");
     }
 }

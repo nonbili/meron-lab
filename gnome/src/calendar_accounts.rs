@@ -3,7 +3,7 @@
 //! CalDAV server or with Google, as in Meron.
 
 use super::dav::{self, CALENDARS};
-use super::events::{ALERT_DAYS, ALERT_MINUTES, NO_ALERT, alert_label, calendar_label};
+use super::events::{ALERT_DAYS, ALERT_MINUTES, NO_ALERT, alert_label};
 use super::i18n::{because, fill_in, t, tf};
 use super::settings::SettingsDialog;
 use super::{Window, ask, feeds, str_of};
@@ -229,6 +229,56 @@ impl Page {
             crate::prefs::WEEK_NUMBERS,
             w.prefs.week_numbers(),
         ));
+        let (ids, names) = w.calendars_to_write();
+        let chosen = w.prefs.default_calendar();
+        let mut defaults = vec![String::new()];
+        let mut called = vec![t("settings.calendar.lastUsedCalendar").to_string()];
+        for (id, name) in ids.iter().zip(&names) {
+            defaults.push(if id.is_empty() {
+                super::calendars::LOCAL.to_string()
+            } else {
+                id.clone()
+            });
+            called.push(name.clone());
+        }
+        // One since removed or made read-only is not replaced unasked.
+        let gone = !defaults.contains(&chosen);
+        if gone {
+            defaults.insert(0, chosen.clone());
+            called.insert(0, t("calendar.chooseCalendar").to_string());
+        }
+        if gone || w.writes_elsewhere() {
+            let at = defaults.iter().position(|id| *id == chosen).unwrap_or(0);
+            let w = Rc::downgrade(w);
+            group.add(&ask::combo(
+                t("settings.calendar.defaultCalendar"),
+                t(if gone {
+                    "settings.calendar.defaultCalendarGone"
+                } else {
+                    "settings.calendar.defaultCalendarHint"
+                }),
+                &called,
+                at,
+                move |picked| {
+                    let (w, value) = (w.upgrade(), json!(defaults[picked]));
+                    async move {
+                        match w {
+                            Some(w) => w.change_pref(crate::prefs::DEFAULT_CALENDAR, value).await,
+                            None => false,
+                        }
+                    }
+                },
+            ));
+        }
+        // Only with a synced calendar for new events to go in instead.
+        if w.writes_elsewhere() {
+            group.add(&w.pref_switch(
+                t("settings.calendar.local"),
+                t("settings.calendar.localHint"),
+                crate::prefs::LOCAL_CALENDAR,
+                w.prefs.local_calendar(),
+            ));
+        }
         let add = adw::SwitchRow::builder()
             .title(t("settings.calendar.autoAddInvites"))
             .subtitle(t("settings.calendar.autoAddInvitesHint"))
@@ -244,16 +294,10 @@ impl Page {
             });
         });
         group.add(&add);
-        let mut ids = vec![String::new()];
-        let mut names = vec![w.kept_here().to_string()];
-        for calendar in w.panels.calendars.borrow().iter() {
-            if calendar["writable"] == true {
-                ids.push(str_of(calendar, "id"));
-                names.push(calendar_label(calendar));
-            }
-        }
-        if ids.len() > 1 {
+        if ids.iter().any(|id| !id.is_empty()) {
             let now = str_of(prefs, "invite_calendar");
+            // One since removed or made read-only is this computer's, or the
+            // first that takes events, as the core then files there.
             let at = ids.iter().position(|id| *id == now).unwrap_or(0);
             let w = Rc::downgrade(w);
             group.add(&ask::combo(
@@ -323,6 +367,18 @@ impl Page {
             }
         });
         group.add(&google);
+        if w.core.offers("caldav.subscribe") {
+            let subscribe = adw::ButtonRow::builder()
+                .title(t("settings.calendars.subscribe"))
+                .build();
+            let (weak, then) = (self.w.clone(), self.reload());
+            subscribe.connect_activated(move |_| {
+                if let Some(w) = weak.upgrade() {
+                    w.subscribe_calendar(then.clone());
+                }
+            });
+            group.add(&subscribe);
+        }
         group
     }
 
@@ -333,6 +389,10 @@ impl Page {
         tasks: &[Value],
     ) -> adw::ExpanderRow {
         let (id, google) = (str_of(account, "id"), account["google"] == true);
+        // A calendar subscribed to by its address: no login, and read-only.
+        let subscription = account["subscription"] == true;
+        // A CalDAV server, whose calendars are made, renamed and deleted here.
+        let own_server = !google && !subscription;
         let row = adw::ExpanderRow::builder()
             .title(str_of(account, "name"))
             .subtitle(dav::status(account))
@@ -357,7 +417,7 @@ impl Page {
             .iter()
             .filter(|calendar| calendar["events"] == true)
         {
-            row.add_row(&self.calendar(calendar, google));
+            row.add_row(&self.calendar(calendar, !own_server));
         }
         for list in calendars
             .iter()
@@ -387,7 +447,7 @@ impl Page {
             });
             button
         };
-        if !google {
+        if own_server {
             let account_id = id.clone();
             row.add_row(&button(
                 t("settings.calendars.newCalendar"),
@@ -440,7 +500,7 @@ impl Page {
             }),
         ));
         let (account_id, email) = (id.clone(), str_of(account, "username"));
-        row.add_row(&button(
+        let sign_in = button(
             if google {
                 t("chats.signInAgain")
             } else {
@@ -470,18 +530,41 @@ impl Page {
                     }
                 });
             }),
+        );
+        if !subscription {
+            row.add_row(&sign_in);
+        }
+        let connects = account.clone();
+        row.add_row(&button(
+            t("settings.calendars.connection"),
+            Box::new(move |this, w| w.show_connection(&connects, this.reload())),
         ));
         let (account_id, called) = (id, str_of(account, "name"));
+        let (going, sure) = if subscription {
+            (
+                "settings.calendars.unsubscribe",
+                "settings.calendars.unsubscribeConfirm",
+            )
+        } else {
+            (
+                "sync.removeDevice.action",
+                "settings.calendars.removeConfirm",
+            )
+        };
         let remove = button(
-            t("settings.account.removeAccount"),
+            if subscription {
+                t("settings.calendars.unsubscribe")
+            } else {
+                t("settings.account.removeAccount")
+            },
             Box::new(move |this, w| {
                 let (id, called) = (account_id.clone(), called.clone());
                 glib::spawn_future_local(async move {
                     let sure = ask::confirm(
                         &w.front(),
-                        t("sync.removeDevice.action"),
-                        &tf("settings.calendars.removeConfirm", &[("name", &called)]),
-                        t("sync.removeDevice.action"),
+                        t(going),
+                        &tf(sure, &[("name", &called)]),
+                        t(going),
                         true,
                     )
                     .await;
@@ -539,7 +622,9 @@ impl Page {
         row
     }
 
-    fn calendar(self: &Rc<Self>, calendar: &Value, google: bool) -> adw::SwitchRow {
+    /// A calendar's row; one with a name of its own (`named`), Google's or a
+    /// publisher's, is not renamed or deleted here.
+    fn calendar(self: &Rc<Self>, calendar: &Value, named: bool) -> adw::SwitchRow {
         let row = self.switch(
             &str_of(calendar, "name"),
             calendar["enabled"] == true,
@@ -563,23 +648,23 @@ impl Page {
             if let Some(this) = this.upgrade()
                 && let Some(w) = this.w.upgrade()
             {
-                this.edit_calendar(&w, Ok((&calendar, google)));
+                this.edit_calendar(&w, Ok((&calendar, named)));
             }
         });
         row.add_suffix(&edit);
         row
     }
 
-    /// Change a calendar (Google's keep their name), or make one in the
+    /// Change a calendar (if `named` only its colour), or make one in the
     /// account whose id is given instead.
     fn edit_calendar(self: &Rc<Self>, w: &Rc<Window>, of: Result<(&Value, bool), &str>) {
         let known = of.ok().map(|(calendar, _)| calendar.clone());
-        let google = of.is_ok_and(|(_, google)| google);
+        let named = of.is_ok_and(|(_, named)| named);
         let old = known.clone().unwrap_or_default();
         let name = adw::EntryRow::builder()
             .title(t("settings.calendars.accountName"))
             .text(str_of(&old, "name"))
-            .sensitive(!google)
+            .sensitive(!named)
             .build();
         let start = gdk::RGBA::parse(str_of(&old, "color"))
             .or_else(|_| gdk::RGBA::parse("#3584e4"))
@@ -602,7 +687,7 @@ impl Page {
             .title(t("settings.calendars.deleteCalendar"))
             .build();
         delete.add_css_class("destructive-action");
-        if known.is_some() && !google && old["read_only"] != true {
+        if known.is_some() && !named && old["read_only"] != true {
             more.add(&delete);
             groups.push(&more);
         }

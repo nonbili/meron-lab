@@ -432,9 +432,15 @@ struct Form {
     end: When,
     repeat: adw::ComboRow,
     repeats: RefCell<Vec<String>>,
+    /// What a repeat chosen here comes to, below it.
+    comes_to: adw::ActionRow,
     /// The repeat last chosen, and the first day it was chosen for: a move
     /// of the start moves that one, so moving back restores it exactly.
     chosen: RefCell<(String, NaiveDate)>,
+    /// How many days the repeat chosen moved the start to a date of its own,
+    /// and where to: that is undone when another is chosen, unless the start
+    /// was moved since.
+    placed: Cell<(i64, NaiveDate)>,
     alerts: Rc<Alerts>,
     location: adw::EntryRow,
     notes: gtk::TextBuffer,
@@ -529,11 +535,53 @@ impl Form {
         show_choices(&self.repeat, &names);
         self.repeat.set_selected(at as u32);
         self.quiet.set(false);
+        self.show_repeat();
     }
 
-    fn choose_repeat(&self, value: &str) {
-        self.chosen.replace((value.to_string(), self.first_day()));
-        self.offer_repeats(value);
+    /// Say what the repeat comes to. A saved one's dates are in the calendar
+    /// already, without those skipped or moved on their own.
+    fn show_repeat(&self) {
+        let picked = self.picked_repeat();
+        let rule = Some(&picked)
+            .filter(|picked| self.item.is_null() || **picked != self.opened.repeat)
+            .and_then(|picked| repeat::parse(picked));
+        self.comes_to.set_visible(rule.is_some());
+        if let Some(rule) = rule {
+            self.comes_to
+                .set_subtitle(&repeat::preview(&rule, self.first_day()));
+        }
+    }
+
+    /// The first day without what the repeat chosen moved it by.
+    fn own_first_day(&self) -> NaiveDate {
+        let (days, to) = self.placed.get();
+        let moved = if self.start.day() == to { days } else { 0 };
+        self.first_day() - Duration::days(moved)
+    }
+
+    /// Choose a repeat for a series that starts on `starts`, which the start
+    /// moves to.
+    fn choose_repeat(&self, value: &str, starts: NaiveDate) {
+        let days = (starts - self.own_first_day()).num_days();
+        let moves = starts - self.first_day();
+        self.chosen.replace((value.to_string(), starts));
+        let day = self.start.day() + moves;
+        self.placed.set((days, day));
+        if moves != Duration::zero() {
+            self.start.set_day(day);
+            self.start_moved();
+        }
+    }
+
+    /// Choose one of the repeats offered, from its first date on.
+    fn pick_repeat(&self, value: &str) {
+        let own = self.own_first_day();
+        // The event's own stays where it is, whatever its rule says.
+        let starts = repeat::parse(value)
+            .filter(|_| value != self.opened.repeat)
+            .and_then(|rule| rule.first_date(own));
+        self.choose_repeat(value, starts.unwrap_or(own));
+        self.show_repeat();
     }
 
     fn customize_repeat(self: &Rc<Self>) {
@@ -547,9 +595,10 @@ impl Form {
         // The server's own can't be opened: one is made afresh.
         let from = if before == SERVER_REPEAT { "" } else { &before };
         let weak = Rc::downgrade(self);
-        repeat::customize(&dialog, from, self.first_day(), move |made| {
+        repeat::customize(&dialog, from, self.own_first_day(), move |made, starts| {
             if let Some(form) = weak.upgrade() {
-                form.choose_repeat(&made);
+                form.choose_repeat(&made, starts);
+                form.offer_repeats(&made);
             }
         });
     }
@@ -595,6 +644,7 @@ impl Form {
                 self.offer_repeats(&moved);
             }
         }
+        self.show_repeat();
     }
 
     async fn save(self: Rc<Self>) -> Result<(), String> {
@@ -608,8 +658,11 @@ impl Form {
             params["send_from"] = json!(send_from);
         }
         if self.item.is_null() {
+            if !self.w.takes_new_events(&now.calendar) {
+                return Err(t("calendar.defaultUnavailable").to_string());
+            }
             self.w.core.call("calendar.create", params).await?;
-            self.w.panels.last_calendar.replace(now.calendar);
+            self.w.remember_calendar(now.calendar).await;
             self.w.calendar_changed();
             return Ok(());
         }
@@ -634,8 +687,10 @@ impl Form {
             if self.item["recurring"] == true {
                 // Counted from where the rule puts this date, even if this
                 // one was moved on its own.
+                // A repeat chosen here was placed by the date shown.
                 let from = match &self.item["occurrence"] {
                     Value::Null => &self.item["start"],
+                    _ if chosen => &self.item["start"],
                     occurrence => occurrence,
                 };
                 params["occurrence_start"] = from.clone();
@@ -758,7 +813,8 @@ impl Window {
         let synced = calendars
             .iter()
             .find(|calendar| str_of(calendar, "id") == opened.calendar);
-        let read_only = synced.is_some_and(|calendar| calendar["writable"] != true);
+        let read_only =
+            !item.is_null() && synced.is_some_and(|calendar| calendar["writable"] != true);
 
         let title = adw::EntryRow::builder()
             .title(t("calendar.fields.title"))
@@ -774,24 +830,43 @@ impl Window {
         let stays = !invite && !opened.calendar.is_empty() && opened.repeat == SERVER_REPEAT;
         let mut ids = Vec::new();
         let mut names = Vec::new();
-        if !stays {
+        // The default calendar was removed or made read-only since: another is
+        // asked for, not picked unseen.
+        let gone = item.is_null() && !self.takes_new_events(&opened.calendar);
+        if gone {
+            ids.push(opened.calendar.clone());
+            names.push(t("calendar.chooseCalendar").to_string());
+        }
+        // Turned off, this computer's is offered only to an event in it.
+        let local = self.uses_local_calendar() || (!item.is_null() && opened.calendar.is_empty());
+        if local && !stays {
             ids.push(String::new());
             names.push(self.kept_here().to_string());
         }
         for calendar in &calendars {
-            if calendar["writable"] == true || str_of(calendar, "id") == opened.calendar {
+            if calendar["writable"] == true || (!gone && str_of(calendar, "id") == opened.calendar)
+            {
                 ids.push(str_of(calendar, "id"));
                 names.push(calendar_label(calendar));
             }
         }
         let calendar = adw::ComboRow::builder().title(t("calendar.title")).build();
+        if gone {
+            calendar.set_subtitle(t("calendar.defaultUnavailable"));
+            calendar.connect_selected_notify(|row| {
+                row.set_subtitle(match row.selected() {
+                    0 => t("calendar.defaultUnavailable"),
+                    _ => "",
+                });
+            });
+        }
         show_choices(&calendar, &names);
         let at = ids.iter().position(|id| *id == opened.calendar);
         calendar.set_selected(at.unwrap_or(0) as u32);
         // One date of an invitation's series stays on this computer, and so
         // does an invitation not answered yet: answering files it.
         calendar.set_visible(
-            ids.len() > 1
+            (ids.len() > 1 || gone)
                 && item["invite_occurrence"] != true
                 && item["response"] != "needs-action",
         );
@@ -809,6 +884,11 @@ impl Window {
         let repeat = adw::ComboRow::builder()
             .title(t("calendar.fields.repeat"))
             .use_subtitle(true)
+            .build();
+        let comes_to = adw::ActionRow::builder()
+            .use_markup(false)
+            .activatable(false)
+            .visible(false)
             .build();
         let alerts_all_day = match item["alerts_all_day"].as_bool() {
             Some(all_day) if invite => all_day,
@@ -870,6 +950,7 @@ impl Window {
             when.add(start.row());
             when.add(end.row());
             when.add(&repeat);
+            when.add(&comes_to);
         }
         link_rows(
             &self,
@@ -927,8 +1008,8 @@ impl Window {
         dialog.set_content_height(640);
         forms::submit_on_shortcut(&dialog, &done);
         dialog.set_default_widget(Some(&done));
-        let first = opened.start.date();
-        let first = str_of(&item, "series_date").parse().unwrap_or(first);
+        let opened_day = opened.start.date();
+        let first = str_of(&item, "series_date").parse().unwrap_or(opened_day);
         let this = Rc::new(Form {
             w: self.clone(),
             dialog: dialog.downgrade(),
@@ -946,6 +1027,8 @@ impl Window {
             end: end.clone(),
             repeat: repeat.clone(),
             repeats: RefCell::default(),
+            comes_to,
+            placed: Cell::new((0, opened_day)),
             alerts,
             location,
             notes: notes.buffer(),
@@ -1015,7 +1098,7 @@ impl Window {
             };
             let value = form.repeats.borrow().get(row.selected() as usize).cloned();
             if let Some(value) = value {
-                form.chosen.replace((value, form.first_day()));
+                form.pick_repeat(&value);
                 return;
             }
             // "Custom…": the rule before stays until another is made. The
@@ -1170,8 +1253,12 @@ impl Window {
         let w = self.clone();
         glib::spawn_future_local(async move {
             w.read_calendars().await;
-            let mut ids = vec![String::new()];
-            let mut names = vec![w.kept_here().to_string()];
+            let mut ids = Vec::new();
+            let mut names = Vec::new();
+            if w.uses_local_calendar() {
+                ids.push(String::new());
+                names.push(w.kept_here().to_string());
+            }
             for calendar in w.panels.calendars.borrow().iter() {
                 ids.push(str_of(calendar, "id"));
                 names.push(calendar_label(calendar));
@@ -1216,7 +1303,28 @@ impl Window {
 
     async fn import_ics(self: &Rc<Self>, path: &std::path::Path) -> Result<(), String> {
         let ics = ask::read_text(path).await?;
-        let params = json!({ "ics": ics });
+        self.read_calendars().await;
+        let (ids, names) = self.calendars_to_write();
+        let usual = self.calendar_for_new();
+        let usual = ids.iter().position(|id| *id == usual).unwrap_or(0);
+        let into = if ids.len() < 2 {
+            usual
+        } else {
+            let front = self.front();
+            let picked = ask::choose(
+                &front,
+                t("calendar.file.importTitle"),
+                "",
+                &names,
+                Some(usual),
+                t("profiles.continue"),
+            );
+            match picked.await {
+                Some(picked) => picked,
+                None => return Ok(()),
+            }
+        };
+        let params = json!({ "ics": ics, "calendar": ids[into] });
         let found = self
             .core
             .call("calendar.previewImport", params.clone())
@@ -1227,7 +1335,7 @@ impl Window {
                 key,
                 &[
                     ("imported", &count(answer, "imported")),
-                    ("calendar", &t("accounts.local.subtitle")),
+                    ("calendar", &names[into]),
                     ("duplicates", &count(answer, "duplicates")),
                     ("skipped", &count(answer, "skipped")),
                 ],
