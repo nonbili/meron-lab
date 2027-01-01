@@ -253,6 +253,24 @@ const SETTINGS_INDEX: &[(&str, Msg, Msg, &str)] = &[
     (
         "general",
         msg("settings.sections.general"),
+        msg("settings.timeFormat.label"),
+        "clock 12 24 hour am pm",
+    ),
+    (
+        "general",
+        msg("settings.sections.general"),
+        msg("settings.dateFormat.label"),
+        "day month year order iso",
+    ),
+    (
+        "general",
+        msg("settings.sections.general"),
+        msg("settings.firstDayOfWeek.label"),
+        "calendar start monday sunday saturday",
+    ),
+    (
+        "general",
+        msg("settings.sections.general"),
         msg("settings.appearance.showSenderImages"),
         "avatars gravatar duckduckgo pictures images photos sender",
     ),

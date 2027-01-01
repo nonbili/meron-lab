@@ -1184,7 +1184,12 @@ impl Pane {
             .filter(|(key, _)| key.starts_with("can_") || *key == "kind")
             .map(|(key, value)| format!("{key}{value}"))
             .collect();
-        let around = format!("{}{paused}{}", around.concat(), self.can_download());
+        let formats = crate::region::formats();
+        let around = format!(
+            "{}{paused}{}{formats:?}",
+            around.concat(),
+            self.can_download()
+        );
 
         let before = self.rows.take();
         let top = before

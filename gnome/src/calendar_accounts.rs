@@ -154,6 +154,7 @@ impl Page {
             let mut groups = vec![this.defaults(&w, &prefs["prefs"])];
             if w.core.offers("caldav.add") {
                 groups.push(this.accounts(&w, &accounts, &tasks));
+                groups.push(w.online_dav_accounts(&CALENDARS, accounts, this.reload()));
             }
             for group in &groups {
                 page.add(group);

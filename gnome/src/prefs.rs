@@ -38,11 +38,18 @@ pub const MESSAGE_FONT: &str = "message_font_family";
 pub const CALENDAR: &str = "calendar_enabled";
 pub const TASKS: &str = "tasks_enabled";
 
+pub const TIME_FORMAT: &str = "time_format";
+pub const DATE_FORMAT: &str = "date_format";
+pub const FIRST_DAY: &str = "first_day_of_week";
+
 pub const LAYOUT: &str = "conversation_layout";
 pub const TOOLBAR: &str = "conversation_toolbar";
 
-const KEYS: [&str; 31] = [
+const KEYS: &[&str] = &[
     crate::i18n::LANGUAGE,
+    TIME_FORMAT,
+    DATE_FORMAT,
+    FIRST_DAY,
     crate::hotkeys::OVERRIDES,
     READ_AFTER,
     QUOTE,
@@ -251,6 +258,12 @@ impl Prefs {
         self.on(QUOTE, false)
     }
 
+    /// How dates and times are written.
+    fn formats(&self) -> crate::region::Formats {
+        let set = |key: &str| str_of(&self.0.borrow(), key);
+        crate::region::Formats::read(&set(TIME_FORMAT), &set(DATE_FORMAT), &set(FIRST_DAY))
+    }
+
     /// Whether Enter alone sends a quick reply.
     pub fn enter_sends(&self) -> bool {
         self.0.borrow()[SEND_KEY] == "enter"
@@ -429,6 +442,9 @@ impl Window {
 
     /// What a setting changes outside the lists, which are drawn by them.
     fn follow_prefs(self: &Rc<Self>) {
+        if crate::region::set_formats(self.prefs.formats()) {
+            crate::panels::name_weekdays(&self.panels.weekdays);
+        }
         SCALE.set(self.prefs.message_scale());
         FONT.set(families(&str_of(&self.prefs.0.borrow(), MESSAGE_FONT)));
         crate::fold::set_long(self.prefs.long());
@@ -450,6 +466,31 @@ impl Window {
         }
     }
 
+    /// Draw again what shows dates and times, as they are written another way.
+    /// The small months still begin their weeks as GTK has it.
+    fn write_dates_anew(self: &Rc<Self>) {
+        self.redraw_rows();
+        self.load_chats();
+        for pane in self.chats.open_panes() {
+            pane.chat_changed();
+        }
+        self.layout_watches.tell();
+        self.calendar_changed();
+        if self.panel() == "tasks" {
+            self.clone().load_tasks();
+        }
+    }
+
+    /// Draw the lists' rows again, of mail already read.
+    fn redraw_rows(self: &Rc<Self>) {
+        if self.on_board() {
+            self.open_board();
+        } else {
+            self.board.stale.set(true);
+        }
+        self.clone().load_threads(Load::Quiet);
+    }
+
     /// Change a setting, and what is drawn by it. Whether it took. It reads as
     /// changed from the start, so a change made to it meanwhile adds to this
     /// one.
@@ -464,14 +505,8 @@ impl Window {
         }
         self.follow_prefs();
         match key {
-            AVATARS | PREVIEW => {
-                if self.on_board() {
-                    self.open_board();
-                } else {
-                    self.board.stale.set(true);
-                }
-                self.clone().load_threads(Load::Quiet);
-            }
+            AVATARS | PREVIEW => self.redraw_rows(),
+            TIME_FORMAT | DATE_FORMAT | FIRST_DAY => self.write_dates_anew(),
             BADGES | UNIFIED | ALL_CHATS | HIDDEN_ACCOUNTS | crate::rail_order::ORDER => {
                 self.redraw_strip();
                 if key == crate::rail_order::ORDER
@@ -609,6 +644,52 @@ impl Window {
                 }
             },
         )
+    }
+
+    /// How dates and times are written, and the day a week begins on.
+    pub fn format_rows(self: &Rc<Self>) -> [gtk::Widget; 3] {
+        let system = || t("settings.timeFormat.system").to_string();
+        let choice = |title: &str, key: &'static str, names: &[String], values: &[&str]| {
+            let values = values.iter().map(|value| json!(value)).collect();
+            self.pref_choice(title, "", key, names, values, &self.prefs.get(key))
+        };
+        let (time, _) = self.pref_toggles(
+            t("settings.timeFormat.label"),
+            "",
+            TIME_FORMAT,
+            &[
+                system(),
+                t("settings.timeFormat.12").into(),
+                t("settings.timeFormat.24").into(),
+            ],
+            vec![json!("system"), json!("12"), json!("24")],
+            &self.prefs.get(TIME_FORMAT),
+        );
+        let date = choice(
+            t("settings.dateFormat.label"),
+            DATE_FORMAT,
+            &[
+                system(),
+                "MM/DD/YYYY".into(),
+                "DD/MM/YYYY".into(),
+                "YYYY-MM-DD".into(),
+            ],
+            &["system", "mdy", "dmy", "ymd"],
+        );
+        // Monday first.
+        let monday = chrono::NaiveDate::from_ymd_opt(2024, 1, 1).expect("valid date");
+        let mut days = vec![system()];
+        days.extend((0..7).map(|day| {
+            let day = monday + chrono::Duration::days(day);
+            crate::i18n::date(day, "%A")
+        }));
+        let first = choice(
+            t("settings.firstDayOfWeek.label"),
+            FIRST_DAY,
+            &days,
+            &["system", "1", "2", "3", "4", "5", "6", "0"],
+        );
+        [time.upcast(), date.upcast(), first.upcast()]
     }
 
     fn offer_restart(self: &Rc<Self>) {

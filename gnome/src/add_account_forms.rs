@@ -4,6 +4,7 @@
 use super::Window;
 use super::accounts::{MailSecurity, PROVIDERS, Provider};
 use super::i18n::{t, tf};
+use super::online_accounts::{Account, MailServer};
 use adw::prelude::*;
 use serde_json::{Value, json};
 use std::cell::{Cell, RefCell};
@@ -12,6 +13,8 @@ use std::rc::Rc;
 /// The services that sign in in the browser.
 pub(super) struct BrowserForm {
     pub(super) page: gtk::ScrolledWindow,
+    /// What the page scrolls.
+    pub(super) panel: gtk::Box,
     pub(super) buttons: Vec<(&'static Provider, gtk::Button)>,
     waiting: gtk::Label,
     error_box: gtk::Box,
@@ -78,6 +81,7 @@ impl BrowserForm {
             .build();
         Rc::new(BrowserForm {
             page: oauth_scroll,
+            panel: oauth_panel,
             buttons: oauth_buttons,
             waiting: oauth_waiting,
             error_box: oauth_error_box,
@@ -121,15 +125,20 @@ impl BrowserForm {
 /// A mail account by its address and password, its servers looked up.
 pub(super) struct MailForm {
     pub(super) page: gtk::Box,
+    /// What the page scrolls.
+    pub(super) panel: gtk::Box,
     pub(super) email: adw::EntryRow,
     pub(super) password: adw::PasswordEntryRow,
+    password_group: adw::PreferencesGroup,
     sender_name: adw::EntryRow,
     display_name: adw::EntryRow,
-    username: adw::EntryRow,
+    pub(super) username: adw::EntryRow,
     username_touched: Rc<Cell<bool>>,
     username_syncing: Rc<Cell<bool>>,
     imap: Rc<CustomServer>,
     smtp: Rc<CustomServer>,
+    /// The desktop's account it was filled in from.
+    online: RefCell<Option<Account>>,
     adv_revealer: gtk::Revealer,
     adv_chevron: gtk::Image,
     discover_row: gtk::Box,
@@ -343,10 +352,12 @@ impl MailForm {
         let custom_page = gtk::Box::new(gtk::Orientation::Vertical, 0);
         custom_page.append(&custom_scroll);
         custom_page.append(&custom_error_box);
-        Rc::new(MailForm {
+        let form = Rc::new(MailForm {
             page: custom_page,
+            panel: custom_panel,
             email,
             password,
+            password_group: pass_group,
             sender_name,
             display_name,
             username,
@@ -354,6 +365,7 @@ impl MailForm {
             username_syncing,
             imap,
             smtp,
+            online: RefCell::default(),
             adv_revealer,
             adv_chevron,
             discover_row,
@@ -372,7 +384,114 @@ impl MailForm {
             error_label: custom_error_label,
             names_servers,
             offers_oauth,
-        })
+        });
+        let weak = Rc::downgrade(&form);
+        form.email.connect_changed(move |_| {
+            if let Some(form) = weak.upgrade() {
+                form.leave_online();
+            }
+        });
+        let weak = Rc::downgrade(&form);
+        let named: Rc<dyn Fn()> = Rc::new(move || {
+            if let Some(form) = weak.upgrade() {
+                form.name_password();
+            }
+        });
+        for entry in [&form.username, &form.imap.host, &form.smtp.host] {
+            let named = named.clone();
+            entry.connect_changed(move |_| named());
+        }
+        for server in [&form.imap, &form.smtp] {
+            let on_port = named.clone();
+            server.port.connect_value_notify(move |_| on_port());
+            let on_security = named.clone();
+            server
+                .security
+                .connect_selected_notify(move |_| on_security());
+        }
+        form
+    }
+
+    /// Fill it in from one of the desktop's accounts, to check and save.
+    pub(super) fn fill_from(&self, account: Account) {
+        let Some(mail) = account.mail.clone() else {
+            return;
+        };
+        self.online.take();
+        // A lookup for an address typed before must not answer into this.
+        self.discovery_gen
+            .set(self.discovery_gen.get().wrapping_add(1));
+        for hint in [
+            &self.discover_row,
+            &self.app_pw_box,
+            &self.sign_in_hint_box,
+            &self.error_box,
+        ] {
+            hint.set_visible(false);
+        }
+        self.email.set_text(&mail.email);
+        *self.found_for.borrow_mut() = self.address();
+        self.sender_name.set_text(&mail.sender_name);
+        self.display_name.set_text("");
+        self.imap.fill(&mail.imap);
+        match &mail.smtp {
+            Some(smtp) => self.smtp.fill(smtp),
+            None => self.smtp.reset(),
+        }
+        self.username.set_text(&mail.username);
+        self.password.set_text("");
+        // One that only receives lacks a server.
+        self.set_advanced_open(mail.smtp.is_none());
+        self.online.replace(Some(account));
+        self.name_password();
+    }
+
+    /// Another address is another mailbox: its password must not go to the
+    /// servers filled in for the desktop's account.
+    fn leave_online(&self) {
+        let mail = self.online.borrow().as_ref().and_then(|of| of.mail.clone());
+        let Some(mail) = mail.filter(|mail| mail.email != self.address()) else {
+            return;
+        };
+        self.online.take();
+        if self.sender_name.text() == mail.sender_name {
+            self.sender_name.set_text("");
+        }
+        self.imap.reset();
+        self.smtp.reset();
+        self.username.set_text("");
+        self.password.set_text("");
+        self.found_for.borrow_mut().clear();
+        self.name_password();
+    }
+
+    /// The desktop's account it was filled in from, while it still has its
+    /// servers and login. Its password then stands for a blank one.
+    fn as_online(&self) -> Option<Account> {
+        let online = self.online.borrow();
+        let mail = online.as_ref()?.mail.as_ref()?;
+        let same = mail.has_one_login()
+            && self.address() == mail.email
+            && self.username.text().trim() == mail.username
+            && self.imap.is(&mail.imap)
+            && mail.smtp.as_ref().is_some_and(|smtp| self.smtp.is(smtp));
+        same.then(|| online.clone()).flatten()
+    }
+
+    /// Whose password to ask the desktop for, as none is typed.
+    pub(super) fn password_from(&self) -> Option<Account> {
+        self.as_online().filter(|_| self.password.text().is_empty())
+    }
+
+    fn name_password(&self) {
+        let online = self.as_online().is_some();
+        self.password.set_title(t(if online {
+            "accounts.online.password"
+        } else {
+            "accounts.fields.password"
+        }));
+        self.password_group
+            .set_description(online.then(|| t("accounts.online.passwordHint")));
     }
 
     pub(super) fn address(&self) -> String {
@@ -381,7 +500,8 @@ impl MailForm {
 
     /// Whether enough is filled in to be saved.
     pub(super) fn is_ready(&self) -> bool {
-        self.email.text().contains('@') && !self.password.text().is_empty()
+        self.email.text().contains('@')
+            && (!self.password.text().is_empty() || self.password_from().is_some())
     }
 
     pub(super) fn set_advanced_open(&self, open: bool) {
@@ -402,7 +522,7 @@ impl MailForm {
     }
 
     /// What the core connects the account `id` with.
-    pub(super) fn connect_params(&self, id: &str, address: &str) -> Value {
+    pub(super) fn connect_params(&self, id: &str, address: &str, password: &str) -> Value {
         let (host, port, tls, starttls) = self.imap.settings();
         let (smtp_host, smtp_port, smtp_tls, smtp_starttls) = self.smtp.settings();
         let user = match self.username.text().trim() {
@@ -419,7 +539,7 @@ impl MailForm {
             "host": host,
             "port": port,
             "user": user,
-            "password": self.password.text().to_string(),
+            "password": password,
             "tls": tls,
             "starttls": starttls,
             "smtp_host": smtp_host,
@@ -799,6 +919,38 @@ impl CustomServer {
             }
         });
         this
+    }
+
+    /// Set it as `server` is, like one typed.
+    fn fill(&self, server: &MailServer) {
+        self.host.set_text(&server.host);
+        self.port.set_value(server.port.into());
+        self.security.set_selected(server.security.to_index());
+        for touched in [
+            &self.host_touched,
+            &self.port_touched,
+            &self.security_touched,
+        ] {
+            touched.set(true);
+        }
+    }
+
+    /// As it was before anything was typed or found.
+    fn reset(&self) {
+        for touched in [
+            &self.host_touched,
+            &self.port_touched,
+            &self.security_touched,
+        ] {
+            touched.set(false);
+        }
+        self.forget_discovery();
+    }
+
+    fn is(&self, server: &MailServer) -> bool {
+        self.settings().0 == server.host
+            && self.port.value() as u16 == server.port
+            && self.security.selected() == server.security.to_index()
     }
 
     /// Drop what was found for another address, whose server the next

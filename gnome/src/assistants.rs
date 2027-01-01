@@ -59,6 +59,11 @@ fn grant_text(client: &Value, name_of: impl Fn(&str) -> String) -> String {
     format!("{accounts} · {}", may.join(", "))
 }
 
+fn time_of(at: &glib::DateTime) -> String {
+    let at = chrono::NaiveTime::from_hms_opt(at.hour() as u32, at.minute() as u32, 0);
+    super::region::time(at.unwrap_or_default())
+}
+
 /// A message's sender and day, under its subject.
 fn message_line(message: &Value) -> gtk::Box {
     let lines = gtk::Box::new(gtk::Orientation::Vertical, 2);
@@ -69,8 +74,13 @@ fn message_line(message: &Value) -> gtk::Box {
     let day = message["date"]
         .as_i64()
         .and_then(|date| glib::DateTime::from_unix_local(date).ok())
-        .and_then(|date| date.format("%x %H:%M").ok())
-        .map(|date| format!(" · {date}"))
+        .map(|date| {
+            format!(
+                " · {} {}",
+                super::region::day_in_numbers(&date),
+                time_of(&date)
+            )
+        })
         .unwrap_or_default();
     lines.append(&wrapped(&subject, &["heading"]));
     let from = format!("{}{day}", str_of(message, "from"));
@@ -305,14 +315,7 @@ impl Window {
             }
             let time = glib::DateTime::from_iso8601(&str_of(one, "time"), None)
                 .and_then(|time| time.to_local())
-                .map(|time| {
-                    let at = chrono::NaiveTime::from_hms_opt(
-                        time.hour() as u32,
-                        time.minute() as u32,
-                        0,
-                    );
-                    super::region::time(at.unwrap_or_default())
-                });
+                .map(|time| time_of(&time));
             let row = adw::ActionRow::builder()
                 .title(str_of(one, "tool"))
                 .subtitle(about.join(" · "))

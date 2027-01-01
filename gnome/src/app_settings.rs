@@ -112,6 +112,9 @@ impl Window {
             },
         ));
         group.add(&self.language_row());
+        for row in self.format_rows() {
+            group.add(&row);
+        }
         let sender_avatars = adw::SwitchRow::builder()
             .title(t("settings.appearance.showSenderImages"))
             .subtitle(t("settings.appearance.showSenderImagesHint"))

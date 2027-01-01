@@ -3,6 +3,7 @@
 //! and what hasn't reached the server when it goes.
 
 use super::i18n::{because, fill_in, t, tf};
+use super::online_accounts::Account;
 use super::{Window, ask, feeds, str_of};
 use adw::prelude::*;
 use gtk::glib;
@@ -112,6 +113,17 @@ impl Window {
 
     /// Add an account on a server. Its address is looked up from the email.
     pub fn add_dav(self: &Rc<Self>, kind: &'static Kind, then: Rc<dyn Fn()>) {
+        self.add_dav_from(kind, None, then);
+    }
+
+    /// The same, filled in from one of the desktop's accounts, whose password
+    /// does where none is typed.
+    pub fn add_dav_from(
+        self: &Rc<Self>,
+        kind: &'static Kind,
+        online: Option<Account>,
+        then: Rc<dyn Fn()>,
+    ) {
         let username = adw::EntryRow::builder()
             .title(t("settings.calendars.username"))
             .build();
@@ -125,7 +137,11 @@ impl Window {
             .title(t("settings.calendars.accountNameOptional"))
             .build();
         let group = adw::PreferencesGroup::builder()
-            .description(t("settings.calendars.passwordHint"))
+            .description(t(if online.is_some() {
+                "accounts.online.passwordHint"
+            } else {
+                "settings.calendars.passwordHint"
+            }))
             .build();
         for row in [
             username.upcast_ref::<gtk::Widget>(),
@@ -175,18 +191,52 @@ impl Window {
         focus.connect_leave(move |_| on_leave());
         username.add_controller(focus);
         username.connect_entry_activated(move |_| find());
-        // The mail account's password does where none is typed.
-        let (w, secret) = (Rc::downgrade(self), password.downgrade());
-        username.connect_changed(move |row| {
-            if let (Some(w), Some(secret)) = (w.upgrade(), secret.upgrade()) {
-                let known = mail_account_for(&w.accounts.borrow(), &row.text()).is_some();
-                secret.set_title(if known {
-                    t("settings.calendars.passwordFromMail")
-                } else {
-                    t("accounts.fields.password")
-                });
+        // The password goes only to the server and login it is for.
+        let is_online = {
+            let online = online.clone();
+            move |login: &str, url: &str| {
+                let dav = online.as_ref().and_then(|account| account.dav(kind));
+                dav.is_some_and(|dav| dav.username == login.trim() && dav.server == url.trim())
             }
-        });
+        };
+        // The mail account's password does where none is typed, unless the form
+        // is of the desktop's account: edited, it needs one typed.
+        let from_mail = online.is_none();
+        let name_password: Rc<dyn Fn()> = {
+            let (w, username, server, secret) = (
+                Rc::downgrade(self),
+                username.downgrade(),
+                server.downgrade(),
+                password.downgrade(),
+            );
+            let is_online = is_online.clone();
+            Rc::new(move || {
+                let (Some(w), Some(username), Some(server), Some(secret)) = (
+                    w.upgrade(),
+                    username.upgrade(),
+                    server.upgrade(),
+                    secret.upgrade(),
+                ) else {
+                    return;
+                };
+                let login = username.text();
+                secret.set_title(t(if is_online(&login, &server.text()) {
+                    "accounts.online.password"
+                } else if from_mail && mail_account_for(&w.accounts.borrow(), &login).is_some() {
+                    "settings.calendars.passwordFromMail"
+                } else {
+                    "accounts.fields.password"
+                }));
+            })
+        };
+        for row in [&username, &server] {
+            let name_password = name_password.clone();
+            row.connect_changed(move |_| name_password());
+        }
+        if let Some(dav) = online.as_ref().and_then(|account| account.dav(kind)) {
+            server.set_text(&dav.server);
+            username.set_text(&dav.username);
+        }
 
         let (w, first) = (self.clone(), username.clone());
         let title = if kind.method == "caldav" {
@@ -204,7 +254,10 @@ impl Window {
                     server.text().trim().to_string(),
                 );
                 let secret = password.text().to_string();
-                let mailbox = mail_account_for(&w.accounts.borrow(), &login);
+                let mailbox = mail_account_for(&w.accounts.borrow(), &login).filter(|_| from_mail);
+                let online = online
+                    .clone()
+                    .filter(|_| secret.is_empty() && is_online(&login, &url));
                 let mut params = json!({
                     "server_url": url,
                     "username": login,
@@ -219,7 +272,7 @@ impl Window {
                     } else {
                         "profiles.serverAddress"
                     }))
-                } else if secret.is_empty() {
+                } else if secret.is_empty() && online.is_none() {
                     mailbox
                         .map(|id| params["mail_account_id"] = json!(id))
                         .ok_or(fill_in("profiles.password"))
@@ -229,6 +282,9 @@ impl Window {
                 let (w, then) = (w.clone(), then.clone());
                 async move {
                     ready?;
+                    if let Some(online) = online {
+                        params["password"] = json!(online.dav_password(kind).await?);
+                    }
                     let added = w.core.call(kind.add, params).await?;
                     if kind.method == "carddav" {
                         // Calendars are read as one is added; contacts wait to be

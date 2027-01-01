@@ -40,8 +40,8 @@ impl Item {
 }
 
 /// What a row says besides its item: whether somebody is typing, and the day it
-/// was drawn on, which its date goes by.
-type Beside = (bool, chrono::NaiveDate);
+/// was drawn on and how dates are written, which its date goes by.
+type Beside = (bool, chrono::NaiveDate, crate::region::Formats);
 
 pub struct ListView {
     pub root: gtk::Overlay,
@@ -562,6 +562,7 @@ impl Window {
         });
 
         let today = chrono::Local::now().date_naive();
+        let formats = crate::region::formats();
         let rows: Vec<(Item, Beside)> = items
             .into_iter()
             .map(|item| {
@@ -569,7 +570,7 @@ impl Window {
                     &item,
                     Item::Chat(chat) if chats.typing_in(&key_of(chat)).is_some()
                 );
-                (item, (typing, today))
+                (item, (typing, today, formats))
             })
             .collect();
         if *view.drawn.borrow() != rows {
@@ -578,7 +579,7 @@ impl Window {
                 .focus_child()
                 .and_downcast::<gtk::ListBoxRow>()
                 .and_then(|row| view.drawn.borrow().get(row.index() as usize).cloned());
-            let build = |(item, (typing, _)): &(Item, Beside)| match item {
+            let build = |(item, (typing, ..)): &(Item, Beside)| match item {
                 Item::Requests(waiting) => self.requests_row(waiting),
                 Item::Chat(chat) => {
                     let row = self.chat_row(chat, *typing);

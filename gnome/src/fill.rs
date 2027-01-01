@@ -264,12 +264,13 @@ impl Window {
             .map(|account| format!("{}={}", account["id"], account["color"]))
             .collect();
         format!(
-            "{mixed} {} {} {} {} {}",
+            "{mixed} {} {} {} {} {:?} {}",
             self.prefs.avatars(),
             self.prefs.preview_line(),
             self.pictures.are_on(),
             // Dates are said by how long ago they were.
             chrono::Local::now().date_naive(),
+            crate::region::formats(),
             colors.join(" "),
         )
     }

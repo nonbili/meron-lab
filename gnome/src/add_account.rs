@@ -6,7 +6,7 @@ use super::accounts::{Provider, account_id, service_icon};
 use super::add_account_forms::{BrowserForm, FeedForm, MailForm};
 use super::chat_dialogs::ChatSignInHandle;
 use super::chats::service_name;
-use super::i18n::{because, t, tf};
+use super::i18n::{because, fill_in, t, tf};
 use super::{Mailbox, Window, is_feeds, str_of};
 use adw::prelude::*;
 use gtk::glib;
@@ -583,11 +583,41 @@ impl Window {
             });
         }
 
+        // Accounts the desktop has, to fill in the form of a mail server with.
+        if !fixed_hosts {
+            for panel in [&browser.panel, &mail.panel] {
+                let (here, active_mail_provider, sync_view) = (
+                    Rc::downgrade(&self),
+                    active_mail_provider.clone(),
+                    Rc::downgrade(&sync_view),
+                );
+                let form = Rc::downgrade(&mail);
+                let online = self.online_accounts(
+                    move |account| {
+                        here.upgrade().is_some_and(|w| {
+                            let mail = account.mail.as_ref();
+                            mail.is_some_and(|mail| !w.has_account(&mail.email))
+                        })
+                    },
+                    move |account| {
+                        if let (Some(form), Some(sync_view)) = (form.upgrade(), sync_view.upgrade())
+                        {
+                            active_mail_provider.set(MailProvider::Custom);
+                            form.fill_from(account);
+                            sync_view();
+                        }
+                    },
+                );
+                panel.prepend(&online);
+            }
+        }
+
         // What is typed decides whether it can be saved, and Enter in a form's
         // last field saves it.
         for entry in [
             mail.email.upcast_ref::<gtk::Editable>(),
             mail.password.upcast_ref(),
+            mail.username.upcast_ref(),
             feeds.name.upcast_ref(),
             feeds.url.upcast_ref(),
         ] {
@@ -684,7 +714,20 @@ impl Window {
             (self.clone(), dialog.clone(), form.clone(), saving.clone());
         glib::spawn_future_local(async move {
             form.discover(&w).await;
-            let connect = form.connect_params(&account_id(&address), &address);
+            let password = match form.password_from() {
+                Some(account) => account.mail_password().await,
+                None if form.password.text().is_empty() => Err(fill_in("profiles.password")),
+                None => Ok(form.password.text().to_string()),
+            };
+            let password = match password {
+                Ok(password) => password,
+                Err(err) => {
+                    saving.end();
+                    form.show_error(&err);
+                    return;
+                }
+            };
+            let connect = form.connect_params(&account_id(&address), &address, &password);
             let result = w.connect_account(connect).await;
             saving.end();
             match result {

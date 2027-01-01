@@ -11,8 +11,7 @@ use std::rc::Rc;
 fn day(date: &str) -> String {
     glib::DateTime::from_iso8601(date, None)
         .and_then(|date| date.to_local())
-        .and_then(|date| date.format("%x"))
-        .map(|day| day.to_string())
+        .map(|day| super::region::day_in_numbers(&day))
         .unwrap_or_default()
 }
 

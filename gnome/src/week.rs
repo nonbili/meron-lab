@@ -100,6 +100,11 @@ fn day_slots<'a>(items: &[&'a Value], start: NaiveDate, day: usize) -> Vec<(&'a 
 /// The days of the week from `start`, in short.
 fn week_title(start: NaiveDate) -> String {
     let end = start + Duration::days(6);
+    if super::region::formats().order.is_some() {
+        // Of dates in numbers, none of a part left out would be read alone.
+        let whole = "%-d %b %Y";
+        return format!("{} – {}", date(start, whole), date(end, whole));
+    }
     if year_first() && start.year() == end.year() {
         // The year is said once, where it is read first.
         let rest = match start.month() == end.month() {

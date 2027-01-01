@@ -17,6 +17,18 @@ use serde_json::{Value, json};
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
+/// Put the names of a week's days in `names`, from the first.
+pub fn name_weekdays(names: &gtk::Box) {
+    while let Some(name) = names.first_child() {
+        names.remove(&name);
+    }
+    let first = super::region::week_start(Local::now().date_naive());
+    for offset in 0..7 {
+        let name = date(first + Duration::days(offset), "%a");
+        names.append(&label(&name, &["caption-heading", "dim-label"]));
+    }
+}
+
 /// As wide as Meron's side panel.
 pub const PANEL_WIDTH: f64 = 340.0;
 
@@ -93,6 +105,8 @@ pub struct Panels {
     pub in_week: Cell<bool>,
     pub view: adw::ToggleGroup,
     pub week: super::week::Week,
+    /// The names of the days above the month.
+    pub weekdays: gtk::Box,
     pub month_box: gtk::Box,
     pub month_scroller: gtk::ScrolledWindow,
     /// The month's six weeks, one below the other.
@@ -365,14 +379,7 @@ impl Panels {
         }
         let weekdays = gtk::Box::builder().homogeneous(true).build();
         weekdays.add_css_class("month-weekdays");
-        let first = super::region::week_start(Local::now().date_naive());
-        for offset in 0..7 {
-            let name = label(
-                &date(first + Duration::days(offset), "%a"),
-                &["caption-heading", "dim-label"],
-            );
-            weekdays.append(&name);
-        }
+        name_weekdays(&weekdays);
         let weeks = gtk::Box::builder()
             .orientation(gtk::Orientation::Vertical)
             .homogeneous(true)
@@ -480,6 +487,7 @@ impl Panels {
             in_week: Cell::new(false),
             view,
             week,
+            weekdays,
             month_box,
             month_scroller,
             weeks,

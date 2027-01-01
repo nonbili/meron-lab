@@ -495,11 +495,15 @@ pub fn dates_of(language: &str) -> chrono::Locale {
 }
 
 /// `when` as chrono writes `format`, with the language's names for days and
-/// months, and the parts in its order where that is year first.
+/// months, and the parts in its order where that is year first, or in numbers
+/// in the order chosen in Settings.
 pub fn date(when: impl Into<When>, format: &str) -> String {
     let When(when) = when.into();
     let language = texts().language;
-    let mut ordered = in_order(format, language);
+    let chosen = super::region::formats().order;
+    let mut ordered = chosen
+        .and_then(|order| in_numbers(format, order, language))
+        .unwrap_or_else(|| in_order(format, language));
     if super::region::has_12_hours() {
         // Written out: not every language has names for the halves of a day.
         ordered = ordered.replace("%H:%M", &super::region::time(when.time()));
@@ -508,7 +512,7 @@ pub fn date(when: impl Into<When>, format: &str) -> String {
         // Its short names are single letters, some the same for two days.
         ordered = ordered.replace("%a", "%A");
     }
-    if !ordered.contains("%-d") {
+    if !ordered.contains("%-d") && !ordered.contains("%d") {
         let month = alone(dates(), chrono::Datelike::month0(&when));
         if let Some(month) = month {
             ordered = ordered.replace("%B", month);
@@ -550,6 +554,28 @@ impl From<chrono::DateTime<chrono::Local>> for When {
     fn from(at: chrono::DateTime<chrono::Local>) -> When {
         When(at.naive_local())
     }
+}
+
+/// `format` with its day and month as numbers in `order`. None without both.
+fn in_numbers(format: &str, order: super::region::Order, language: &str) -> Option<String> {
+    // The longer ones first, which the others begin.
+    let named = [
+        ("%-d %b %Y", true),
+        ("%-d %B %Y", true),
+        ("%-d %b", false),
+        ("%-d %B", false),
+    ];
+    let (named, year) = named
+        .into_iter()
+        .find(|(named, _)| format.contains(named))?;
+    let numbers = super::region::numbers(order, year);
+    // After Arabic letters, numbers joined with hyphens are laid out from the
+    // right, day first. This keeps them in order.
+    let kept = match language == "ar" && numbers.contains('-') {
+        true => format!("\u{2066}{numbers}\u{2069}"),
+        false => numbers.to_string(),
+    };
+    Some(format.replace(named, &kept))
 }
 
 /// `format`, written day first, as `language` orders it.
@@ -861,5 +887,22 @@ mod tests {
         assert_eq!(alone(dates_of("en"), 6), None);
         let day = chrono::NaiveDate::from_ymd_opt(2026, 7, 6).unwrap();
         assert_eq!(date(day, "%a, %-d %b %Y"), "Mon, 6 Jul 2026");
+    }
+
+    #[test]
+    fn dates_are_numbers_in_the_order_chosen() {
+        use crate::region::{Formats, Order, set_formats};
+        let at = chrono::NaiveDate::from_ymd_opt(2026, 7, 6)
+            .and_then(|day| day.and_hms_opt(14, 5, 0))
+            .unwrap();
+        set_formats(Formats::read("12", "mdy", ""));
+        assert_eq!(date(at, "%a, %-d %b %Y, %H:%M"), "Mon, 07/06/2026, 2:05 PM");
+        assert_eq!(date(at, "%-d %b"), "07/06");
+        assert_eq!(date(at, "%B %Y"), "July 2026");
+        assert_eq!(date(at, "%-d"), "6");
+        set_formats(Formats::read("24", "ymd", ""));
+        assert_eq!(date(at, "%A, %-d %B %Y"), "Monday, 2026-07-06");
+        let arabic = in_numbers("%a, %-d %b", Order::YearMonthDay, "ar");
+        assert_eq!(arabic.as_deref(), Some("%a, \u{2066}%m-%d\u{2069}"));
     }
 }

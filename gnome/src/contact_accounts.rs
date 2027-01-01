@@ -75,6 +75,8 @@ impl Page {
             let mut groups = vec![this.local(&w, local.first().copied())];
             if w.core.offers("carddav.add") {
                 groups.push(this.accounts(&w, &synced));
+                let here = synced.into_iter().cloned().collect();
+                groups.push(w.online_dav_accounts(&CONTACTS, here, this.reload()));
             }
             for group in &groups {
                 page.add(group);

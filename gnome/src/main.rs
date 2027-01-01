@@ -91,6 +91,7 @@ mod meronpan;
 mod message_window;
 mod month;
 mod more;
+mod online_accounts;
 mod outbox;
 mod outgoing;
 mod palette;
