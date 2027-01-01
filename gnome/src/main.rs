@@ -132,6 +132,7 @@ mod sign_in;
 mod signature;
 mod stack;
 mod startup;
+mod stickers;
 mod style;
 mod switch_folder;
 mod sync;
@@ -374,6 +375,7 @@ struct Window {
     wake: wake::Wake,
     told: arrival::Told,
     reactions: reactions::Reactions,
+    stickers: Rc<stickers::Stickers>,
     /// Holds the views; menus of the lists in them open over it.
     under_views: gtk::Box,
     /// The messages whose remote content is shown, until the app is closed.
@@ -824,6 +826,7 @@ impl Window {
             mail_proxy: RefCell::default(),
             key_file: Cell::new(false),
             mail_sessions: RefCell::default(),
+            stickers: Rc::default(),
             picks,
             trouble,
             looks: fill::Looks::default(),

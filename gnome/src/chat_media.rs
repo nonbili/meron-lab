@@ -4,6 +4,7 @@
 use super::chat_pane::Pane;
 use super::chats::{kind_text, service_name};
 use super::i18n::{because, t, tf};
+use super::stickers::{self, Moving, moving};
 use super::{Window, label, str_of};
 use adw::prelude::*;
 use gtk::{gio, glib};
@@ -19,13 +20,15 @@ const STICKER_BOX: f64 = 160.0;
 const QUOTED: i32 = 36;
 
 pub fn is_picture(media: &Value) -> bool {
-    matches!(
-        media["kind"].as_str(),
-        Some("photo" | "sticker" | "animation")
-    ) && matches!(
-        media["mime"].as_str(),
-        Some("image/jpeg" | "image/png" | "image/webp" | "image/gif")
-    )
+    let kind = media["kind"].as_str();
+    match media["mime"].as_str() {
+        Some("image/jpeg" | "image/png" | "image/webp" | "image/gif") => {
+            matches!(kind, Some("photo" | "sticker" | "animation"))
+        }
+        // Signal's that move, and Matrix's that don't say what they are.
+        Some("image/apng" | "") => kind == Some("sticker"),
+        _ => false,
+    }
 }
 
 /// What to call a file when it is opened or saved; many have no name.
@@ -93,6 +96,8 @@ pub struct MediaView {
     covered: Cell<bool>,
     busy: Cell<bool>,
     failed: RefCell<String>,
+    /// A sticker that can't be shown here is a file like others.
+    unshown: Cell<bool>,
     /// Whether it could be fetched, and the account was paused, when drawn.
     drawn: Cell<(bool, bool)>,
 }
@@ -138,6 +143,7 @@ pub fn media_view(pane: &Rc<Pane>, message: i64, index: usize, media: &Value) ->
         ),
         busy: Cell::new(false),
         failed: RefCell::default(),
+        unshown: Cell::default(),
         drawn: Cell::default(),
     });
     view.draw();
@@ -301,11 +307,12 @@ impl MediaView {
             });
             return place.append(&button);
         }
-        if is_picture(media) && reachable {
+        let shown = is_picture(media) || moving(media).is_some();
+        if shown && !self.unshown.get() && reachable {
             return place.append(&self.picture(&w, &pane, here));
         }
         if let Some(path) = &here {
-            if mime.starts_with("video/") {
+            if mime.starts_with("video/") && !self.unshown.get() {
                 let video = gtk::Video::for_filename(Some(path));
                 let (width, height) = shown_size(media);
                 video.set_size_request(width.max(240), height.max(135));
@@ -347,24 +354,37 @@ impl MediaView {
                 .content_fit(gtk::ContentFit::Contain)
                 .can_shrink(true)
                 .build();
-            button.set_child(Some(&shown));
+            // Laid over a box of the size it gets, as it would ask for its own,
+            // which is larger.
+            let room = gtk::Box::new(gtk::Orientation::Vertical, 0);
+            room.set_size_request(width, height);
+            let place = gtk::Overlay::builder().child(&room).build();
+            place.add_overlay(&shown);
+            button.set_child(Some(&place));
+            let key = self.file.borrow().clone();
+            let named = name_of(&self.media, self.message, &key);
+            w.drag_attachment(&button, &key, &named);
+            if let Some(how) = moving(&self.media) {
+                self.move_sticker(w, pane, &button, &shown, how, path);
+                return button;
+            }
             let shown = shown.downgrade();
             // Twice as large as shown, for scaled displays: a photo in full
             // takes tens of megabytes.
             let size = 2 * width.max(height);
+            let this = Rc::downgrade(self);
             pane.when_seen(button.upcast_ref(), move || {
-                let (shown, path) = (shown.clone(), path.clone());
+                let (this, shown, path) = (this.clone(), shown.clone(), path.clone());
                 glib::spawn_future_local(async move {
                     let read = gio::spawn_blocking(move || crate::details::thumbnail(&path, size));
                     let texture = read.await.ok().flatten();
-                    if let Some(shown) = shown.upgrade() {
-                        shown.set_paintable(texture.as_ref());
+                    let Some(shown) = shown.upgrade() else { return };
+                    shown.set_paintable(texture.as_ref());
+                    if let Some(this) = this.upgrade().filter(|_| texture.is_none()) {
+                        this.cannot_show();
                     }
                 });
             });
-            let key = self.file.borrow().clone();
-            let named = name_of(&self.media, self.message, &key);
-            w.drag_attachment(&button, &key, &named);
             let pane = Rc::downgrade(pane);
             button.connect_clicked(move |_| {
                 if let Some(pane) = pane.upgrade() {
@@ -406,6 +426,59 @@ impl MediaView {
             });
         }
         button
+    }
+
+    /// Offer the file of a sticker that turned out not to be one to show.
+    fn cannot_show(self: &Rc<Self>) {
+        if self.media["kind"] == "sticker" && !self.unshown.replace(true) {
+            self.draw();
+        }
+    }
+
+    /// Have the sticker at `path` move on `shown` once it is seen. A click on
+    /// its `button` stops it, or starts it again.
+    fn move_sticker(
+        self: &Rc<Self>,
+        w: &Rc<Window>,
+        pane: &Rc<Pane>,
+        button: &gtk::Button,
+        shown: &gtk::Picture,
+        how: Moving,
+        path: std::path::PathBuf,
+    ) {
+        // Where the desktop shows no animations, it waits for the click.
+        let still = Rc::new(Cell::new(!button.settings().is_gtk_enable_animations()));
+        button.connect_clicked({
+            let still = still.clone();
+            move |_| still.set(!still.get())
+        });
+        let (width, height) = shown_size(&self.media);
+        let scale = w.window.scale_factor().clamp(1, 3);
+        let size = (width * scale, height * scale);
+        let (this, shown) = (Rc::downgrade(self), shown.downgrade());
+        let stickers = w.stickers.clone();
+        pane.when_seen(button.upcast_ref(), move || {
+            let Some(shown) = shown.upgrade() else { return };
+            let this = this.clone();
+            let failed = move || {
+                // Not at once: what failed may still be using the picture.
+                let this = this.clone();
+                glib::idle_add_local_once(move || {
+                    if let Some(this) = this.upgrade() {
+                        this.cannot_show();
+                    }
+                });
+            };
+            stickers::show(
+                &stickers,
+                &shown,
+                how,
+                path.clone(),
+                size,
+                still.clone(),
+                failed,
+            );
+        });
     }
 
     fn file_button(self: &Rc<Self>, w: &Rc<Window>, reachable: bool) -> gtk::Button {
@@ -478,7 +551,8 @@ impl MediaView {
             w.drag_attachment(&button, &file, &named);
         }
         // Sound and pictures show here once fetched. The rest opens elsewhere.
-        let shows = mime.starts_with("audio/") || mime.starts_with("video/");
+        let shows =
+            mime.starts_with("audio/") || (mime.starts_with("video/") && !self.unshown.get());
         let this = Rc::downgrade(self);
         button.connect_clicked(move |_| {
             if let Some(this) = this.upgrade() {
@@ -607,5 +681,11 @@ mod tests {
         assert!(!is_picture(
             &json!({ "kind": "animation", "mime": "video/mp4" })
         ));
+        let sticker = |mime: &str| json!({ "kind": "sticker", "mime": mime });
+        assert!(is_picture(&sticker("image/webp")));
+        assert!(is_picture(&sticker("image/apng")));
+        assert!(is_picture(&sticker("")));
+        assert!(!is_picture(&sticker("application/x-tgsticker")));
+        assert!(!is_picture(&json!({ "kind": "photo", "mime": "" })));
     }
 }
