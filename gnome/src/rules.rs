@@ -3,7 +3,7 @@
 
 use super::i18n::{Msg, because, fill_in, msg, plain, t, tf};
 use super::settings::{SettingsDialog, WeakSettingsDialog};
-use super::{Window, ask, folders, long_date, str_of};
+use super::{Window, ask, compose, folders, long_date, str_of};
 use adw::prelude::*;
 use gtk::{gdk, glib};
 use serde_json::{Value, json};
@@ -21,6 +21,7 @@ const LONGEST_DELAY: f64 = 315_360_000.0;
 const FIELDS: &[(&str, Msg)] = &[
     ("from", msg("composer.fields.from")),
     ("to", msg("composer.fields.to")),
+    ("participant", msg("rules.field.participant")),
     ("subject", msg("composer.fields.subject")),
     ("body", msg("rules.field.body")),
     ("subject_or_body", msg("rules.field.subjectOrBody")),
@@ -53,8 +54,19 @@ fn is_valued(field: &str) -> bool {
 fn is_text(field: &str) -> bool {
     matches!(
         field,
-        "from" | "to" | "subject" | "body" | "subject_or_body" | "attachment_name"
+        "from" | "to" | "participant" | "subject" | "body" | "subject_or_body" | "attachment_name"
     )
+}
+
+/// Whether a field is compared with addresses.
+fn is_address(field: &str) -> bool {
+    matches!(field, "from" | "to" | "participant")
+}
+
+/// Whether a field takes several values, separated by commas, any of which
+/// will do.
+fn is_list(field: &str) -> bool {
+    is_address(field) || matches!(field, "subject" | "attachment_name")
 }
 
 /// Whether a field needs the message downloaded, which sent mail isn't yet.
@@ -77,6 +89,62 @@ fn is_set(condition: &Value) -> bool {
         || !str_of(condition, "value").trim().is_empty()
         || condition["regex"] == true
         || matches!(field.as_str(), "folder" | "attachment_name")
+}
+
+/// The addresses typed for a condition, each `Name <address>` as its address
+/// alone. The parts of a name written `Lee, Ann <ann@x>` go: any one of the
+/// values will do, so `Lee` would take everyone with it in their name.
+fn bare_addresses(typed: &str) -> String {
+    let mut kept: Vec<String> = Vec::new();
+    let mut changed = false;
+    for entry in compose::split_addresses(typed) {
+        let address = compose::address_as_written(&entry);
+        if address != entry && entry.ends_with('>') && compose::is_bare_address(address) {
+            changed = true;
+            while kept.last().is_some_and(|before| !before.contains('@')) {
+                kept.pop();
+            }
+            kept.push(address.to_string());
+        } else {
+            kept.push(entry);
+        }
+    }
+    if changed {
+        kept.join(", ")
+    } else {
+        typed.to_string()
+    }
+}
+
+/// A condition on addresses with those alone. A pattern stays as written.
+fn with_bare_addresses(mut condition: Value) -> Value {
+    if is_address(&str_of(&condition, "field")) && condition["regex"] != true {
+        condition["value"] = json!(bare_addresses(&str_of(&condition, "value")));
+    }
+    condition
+}
+
+/// What is to be known of `conditions` as they are written.
+fn hints(conditions: &[Value]) -> String {
+    let any = |fits: &dyn Fn(&str, bool) -> bool| {
+        conditions
+            .iter()
+            .any(|condition| fits(&str_of(condition, "field"), condition["regex"] == true))
+    };
+    let mut hints = vec![t("rules.queryHint")];
+    if any(&|field, regex| is_list(field) && !regex) {
+        hints.push(t("rules.valuesHint"));
+    }
+    if any(&|field, _| field == "to") {
+        hints.push(t("rules.toHint"));
+    }
+    if any(&|field, _| field == "participant") {
+        hints.push(t("rules.participantHint"));
+    }
+    if any(&|_, regex| regex) {
+        hints.push(t("rules.patternHint"));
+    }
+    hints.join("\n")
 }
 
 fn condition_text(condition: &Value) -> String {
@@ -122,6 +190,14 @@ fn conditions_text(rule: &Value) -> String {
             tf("rules.summaryAny", &[("conditions", &parts.join(" · "))])
         }
         _ => parts.join(" · "),
+    }
+}
+
+/// What a rule goes by: its name, or else its conditions.
+fn rule_title(rule: &Value) -> String {
+    match str_of(rule, "name") {
+        name if name.trim().is_empty() => conditions_text(rule),
+        name => name,
     }
 }
 
@@ -559,6 +635,9 @@ impl Page {
         let id = str_of(rule, "id");
         let left = status["running"][&id].as_i64();
         let mut lines = vec![w.actions_text(rule)];
+        if rule_title(rule) != conditions_text(rule) {
+            lines.insert(0, conditions_text(rule));
+        }
         if let Some(left) = left {
             lines.push(tf("rules.runLeft", &[("count", &left)]));
         }
@@ -591,7 +670,7 @@ impl Page {
         }
         let row = adw::ActionRow::builder()
             .use_markup(false)
-            .title(conditions_text(rule))
+            .title(rule_title(rule))
             .title_lines(2)
             .subtitle(lines.join("\n"))
             .activatable(true)
@@ -734,7 +813,7 @@ impl Page {
         let (this, rule) = (self.clone(), rule.clone());
         glib::spawn_future_local(async move {
             let Some(w) = this.w.upgrade() else { return };
-            let body = format!("{}\n\n{}", conditions_text(&rule), t("rules.deleteConfirm"));
+            let body = format!("{}\n\n{}", rule_title(&rule), t("rules.deleteConfirm"));
             if !ask::confirm(
                 &w.front(),
                 t("rules.delete"),
@@ -1025,7 +1104,6 @@ impl Editor {
             unit: Cell::new(unit),
             conditions: adw::PreferencesGroup::builder()
                 .title(t("rules.when"))
-                .description(t("rules.queryHint"))
                 .build(),
             actions: adw::PreferencesGroup::builder()
                 .title(t("rules.then"))
@@ -1050,6 +1128,7 @@ impl Editor {
             rule: RefCell::new(rule),
         });
         let form = adw::PreferencesPage::new();
+        form.add(&this.name_group());
         form.add(&this.scope_group());
         form.add(&this.conditions);
         this.fill_timing();
@@ -1132,6 +1211,27 @@ impl Editor {
             }
         });
         row
+    }
+
+    /// What the user calls it.
+    fn name_group(self: &Rc<Self>) -> adw::PreferencesGroup {
+        let name = adw::EntryRow::builder()
+            .title(t("rules.name"))
+            .text(str_of(&self.rule.borrow(), "name"))
+            .build();
+        let optional = super::label(t("rules.namePlaceholder"), &["dim-label"]);
+        optional.set_visible(name.text().is_empty());
+        name.add_suffix(&optional);
+        let this = Rc::downgrade(self);
+        name.connect_changed(move |name| {
+            optional.set_visible(name.text().is_empty());
+            if let Some(this) = this.upgrade() {
+                this.set("name", json!(name.text().trim()));
+            }
+        });
+        let group = adw::PreferencesGroup::new();
+        group.add(&name);
+        group
     }
 
     /// Which mail, of which accounts.
@@ -1275,7 +1375,13 @@ impl Editor {
         }
     }
 
+    fn show_hints(&self) {
+        let conditions = list(&self.rule.borrow()["conditions"]);
+        self.conditions.set_description(Some(&hints(&conditions)));
+    }
+
     fn fill_conditions(self: &Rc<Self>) {
+        self.show_hints();
         let group = &self.conditions;
         for old in std::mem::take(&mut self.shown.borrow_mut()[0]) {
             group.remove(&old);
@@ -1385,6 +1491,7 @@ impl Editor {
                     condition["negate"] = json!(how.selected() % 2 == 1);
                     condition["regex"] = json!(how.selected() >= 2);
                 });
+                this.show_hints();
             }
         });
 
@@ -1420,7 +1527,7 @@ impl Editor {
                 .placeholder_text(match field.as_str() {
                     "folder" => t("folders.namePlaceholder"),
                     "tag" => t("rules.field.tag"),
-                    "from" | "to" => t("composer.placeholders.recipient"),
+                    field if is_address(field) => t("composer.placeholders.recipient"),
                     _ => t("composer.link.text"),
                 })
                 .hexpand(true)
@@ -1434,6 +1541,22 @@ impl Editor {
                     });
                 }
             });
+            if is_address(&field) {
+                // Once typed, as a name can go on past a comma.
+                let left = gtk::EventControllerFocus::new();
+                let (this, entry) = (Rc::downgrade(self), value.downgrade());
+                left.connect_leave(move |_| {
+                    let (Some(this), Some(entry)) = (this.upgrade(), entry.upgrade()) else {
+                        return;
+                    };
+                    let condition = this.rule.borrow()["conditions"][at].clone();
+                    let bare = str_of(&with_bare_addresses(condition), "value");
+                    if bare != entry.text() {
+                        entry.set_text(&bare);
+                    }
+                });
+                value.add_controller(left);
+            }
             content.append(&value);
         }
         let options = gtk::Box::new(gtk::Orientation::Horizontal, 12);
@@ -1690,6 +1813,7 @@ impl Editor {
         let set: Vec<Value> = list(&rule["conditions"])
             .into_iter()
             .filter(is_set)
+            .map(with_bare_addresses)
             .collect();
         rule["conditions"] = json!(set);
         // An account that was removed is no choice to keep.
@@ -1785,6 +1909,43 @@ mod tests {
         rule["trigger"] = json!("age");
         rule["delay_seconds"] = json!(86400);
         assert_eq!(timing_text(&rule).unwrap(), "Older than 1 day");
+    }
+
+    #[test]
+    fn a_rule_goes_by_its_name_if_it_has_one() {
+        let mut rule = new_rule();
+        assert_eq!(rule_title(&rule), "All mail");
+        rule["name"] = json!("Bills");
+        assert_eq!(rule_title(&rule), "Bills");
+    }
+
+    #[test]
+    fn a_condition_takes_addresses_without_their_names() {
+        assert_eq!(bare_addresses("Ann <ann@x.org>"), "ann@x.org");
+        assert_eq!(
+            bare_addresses("bob@x.org, Lee, Ann <Ann@x.org>, shop"),
+            "bob@x.org, Ann@x.org, shop"
+        );
+        assert_eq!(bare_addresses("\"Lee, Ann\" <ann@x.org>"), "ann@x.org");
+        // What has none to take stays as it was typed.
+        for typed in ["x.org,  lee", "Ann <ann", "Ann <ann>", "ann@x.org, "] {
+            assert_eq!(bare_addresses(typed), typed);
+        }
+        let pattern = json!({ "field": "to", "value": "Ann <ann@x.org>", "regex": true });
+        assert_eq!(with_bare_addresses(pattern.clone()), pattern);
+    }
+
+    #[test]
+    fn hints_fit_the_conditions() {
+        let of = |field: &str, regex: bool| hints(&[json!({ "field": field, "regex": regex })]);
+        assert_eq!(hints(&[]), t("rules.queryHint"));
+        assert_eq!(of("unread", false), t("rules.queryHint"));
+        assert!(of("subject", false).contains(t("rules.valuesHint")));
+        assert!(of("to", false).contains(t("rules.toHint")));
+        let pattern = of("participant", true);
+        assert!(pattern.contains(t("rules.participantHint")));
+        assert!(pattern.contains(t("rules.patternHint")));
+        assert!(!pattern.contains(t("rules.valuesHint")));
     }
 
     #[test]

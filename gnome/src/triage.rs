@@ -269,6 +269,13 @@ fn next_to(threads: &[Value], id: &str) -> Option<usize> {
         .or_else(|| (0..at).rev().find(|at| !is_it(at)))
 }
 
+/// Whether `thread` can have tags: chats, feeds and Local Folders have none.
+fn may_be_tagged(thread: &Value) -> bool {
+    !is_chat(thread)
+        && !is_feed_thread(thread)
+        && MailThread::parse(&str_of(thread, "thread_id")).is_some_and(|ids| ids.account != "local")
+}
+
 /// The conversations from the one picked last to `to`, either way round.
 fn range(threads: &[Value], anchor: &str, to: usize) -> Vec<Value> {
     let from = threads
@@ -339,6 +346,7 @@ impl Window {
             choice("meron-star-symbolic", t("chat.unstar"), |w| {
                 w.do_to_picks(Deed::Star(false))
             }),
+            choice("meron-tag-symbolic", t("tags.title"), |w| w.tag_picks()),
         ];
         if self.core.offers("messages.saveRaw") {
             choices.push(choice(
@@ -848,6 +856,18 @@ impl Window {
         });
     }
 
+    // feature: mail.tags
+    /// Choose the tags of those picked that can have any. They stay picked.
+    fn tag_picks(self: &Rc<Self>) {
+        let threads: Vec<Value> = self.picks.picked.borrow().values().cloned().collect();
+        let threads: Vec<Value> = threads.into_iter().filter(may_be_tagged).collect();
+        if threads.is_empty() {
+            self.say(t("kanban.move.noMatchingMessages"));
+        } else {
+            self.tag_several(&threads);
+        }
+    }
+
     fn save_picks(self: &Rc<Self>) {
         let threads: Vec<Value> = self.picks.picked.borrow().values().cloned().collect();
         self.save_threads(threads);
@@ -1043,7 +1063,7 @@ impl Window {
                 },
             ));
         }
-        if ids.account != "local" {
+        if may_be_tagged(thread) {
             let (w, of, at) = (Rc::downgrade(self), thread.clone(), ids.clone());
             // As they are now, for one who opens it twice.
             let tags = super::mail_actions::tags_on(std::slice::from_ref(&of));

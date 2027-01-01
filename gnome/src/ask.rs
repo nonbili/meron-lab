@@ -35,6 +35,13 @@ pub async fn confirm(
     ask.choose_future(Some(parent)).await == "go"
 }
 
+/// Say what is too long, or matters too much, to pass by as a toast.
+pub fn tell(parent: &impl IsA<gtk::Widget>, title: &str, body: &str) {
+    let told = adw::AlertDialog::new(Some(title), Some(body));
+    told.add_response("close", t("buttons.close"));
+    told.present(Some(parent));
+}
+
 /// One line of text, starting from `old`. None when canceled or left empty.
 pub async fn text(
     parent: &impl IsA<gtk::Widget>,

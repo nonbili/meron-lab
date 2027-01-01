@@ -19,7 +19,7 @@ use std::rc::Rc;
 use webkit::prelude::WebViewExt;
 
 /// A tag as the core keeps it: small letters, words joined.
-fn tag_of(typed: &str) -> Option<String> {
+pub fn tag_of(typed: &str) -> Option<String> {
     let tag = typed
         .trim()
         .trim_start_matches('#')

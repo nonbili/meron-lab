@@ -28,6 +28,7 @@ mod board_drag;
 mod board_search;
 mod boards;
 mod browser_sign_in;
+mod bulk_tags;
 mod calendar_accounts;
 mod calendars;
 mod chat_bubble;

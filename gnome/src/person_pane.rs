@@ -54,8 +54,9 @@ pub struct PersonPane {
     failed: Cell<bool>,
     /// Whether the latest reading was of older messages.
     asked_older: Cell<bool>,
-    /// The folders its mail is from, and whether they changed since it was read.
-    folders: RefCell<Vec<Folder>>,
+    /// The folders its mail is from and what the smart folder takes in beyond
+    /// personal mail, and whether they changed since it was read.
+    listing: RefCell<(Vec<Folder>, Value)>,
     outdated: Cell<bool>,
     scroll: gtk::ScrolledWindow,
     bubbles: gtk::Box,
@@ -118,7 +119,7 @@ impl PersonPane {
             loading_older: Cell::new(false),
             failed: Cell::new(false),
             asked_older: Cell::new(false),
-            folders: RefCell::default(),
+            listing: RefCell::default(),
             outdated: Cell::new(false),
             scroll: scroll.clone(),
             bubbles,
@@ -170,8 +171,8 @@ impl PersonPane {
         root
     }
 
-    /// The smart folder was edited. What was read of other folders than it has
-    /// now doesn't stay, nor does a page on its way.
+    /// The smart folder was edited. What was read of other folders or other
+    /// mail than it has now doesn't stay, nor does a page on its way.
     fn regrouped(self: &Rc<Self>) {
         if self.watch_folders() {
             self.outdated.set(true);
@@ -181,7 +182,7 @@ impl PersonPane {
     }
 
     /// Hear of mail in the accounts the smart folder has folders of. Says
-    /// whether those are others than before.
+    /// whether those, or the mail it takes in, are others than before.
     fn watch_folders(&self) -> bool {
         let Some(w) = self.w.upgrade() else {
             return false;
@@ -196,8 +197,9 @@ impl PersonPane {
                 w.watch_mail(account, watch);
             }
         }
-        let before = self.folders.replace(folders);
-        before != *self.folders.borrow()
+        let listing = (folders, view["include"].clone());
+        let before = self.listing.replace(listing);
+        before != *self.listing.borrow()
     }
 
     /// Read it again: changes come in bursts.

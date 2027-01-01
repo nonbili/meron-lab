@@ -8,16 +8,39 @@ use gtk::glib;
 use serde_json::{Value, json};
 use std::rc::Rc;
 
-/// What bringing a backup back did, in words.
-fn outcome(summary: &Value, missing: &[String]) -> String {
-    let count = |key: &str| summary[key].as_u64().unwrap_or(0);
+/// What a backup just saved lacks: passwords that were to be in it, and aren't
+/// here.
+fn lacking(answer: &Value) -> Option<String> {
+    let missing = answer["missing_secret"].as_array().into_iter().flatten();
+    let missing: Vec<&str> = missing.filter_map(Value::as_str).collect();
+    (!missing.is_empty()).then(|| {
+        tf(
+            "settings.backup.exportedMissingPasswords",
+            &[("accounts", &missing.join(", "))],
+        )
+    })
+}
+
+/// What is left to do after bringing a backup back: `missing` names the
+/// accounts without their encryption key.
+fn left_to_do(summary: &Value, missing: &[String]) -> Option<String> {
+    let mut notices = Vec::new();
     if !missing.is_empty() {
-        // Before any count: mail there stays unreadable until it is brought in.
-        return tf(
+        // Mail there stays unreadable until it is brought in.
+        notices.push(tf(
             "settings.backup.missingEncryptionKey",
             &[("accounts", &missing.join(", "))],
-        );
+        ));
     }
+    if summary["forwarding_off"].as_u64().unwrap_or(0) > 0 {
+        notices.push(t("settings.backup.forwardingOff").into());
+    }
+    (!notices.is_empty()).then(|| notices.join("\n\n"))
+}
+
+/// What bringing a backup back did, in words.
+fn outcome(summary: &Value) -> String {
+    let count = |key: &str| summary[key].as_u64().unwrap_or(0);
     match (count("accounts"), count("contacts"), count("skipped")) {
         (0, contacts, _) if contacts > 0 => {
             tf("settings.backup.restoredContacts", &[("count", &contacts)])
@@ -103,7 +126,12 @@ impl Window {
                     ask::write_file(&path, data.into_bytes(), true)
                         .await
                         .map_err(|err| because(t("mobile.android.fileSaveFailed"), &err))?;
-                    w.say_in_front(t("settings.backup.exported"));
+                    match lacking(&answer) {
+                        Some(lacking) => {
+                            ask::tell(&w.window, t("settings.backup.exportTitle"), &lacking)
+                        }
+                        None => w.say_in_front(t("settings.backup.exported")),
+                    }
                     Ok(())
                 }
             },
@@ -198,7 +226,11 @@ impl Window {
                     None => id.to_string(),
                 })
                 .collect();
-            w.say_in_front(&outcome(&summary, &missing));
+            match left_to_do(&summary, &missing) {
+                // Before any count.
+                Some(left) => ask::tell(&w.front(), t("settings.backup.restoreTitle"), &left),
+                None => w.say_in_front(&outcome(&summary)),
+            }
         });
     }
 }
@@ -209,7 +241,7 @@ mod tests {
 
     #[test]
     fn the_outcome_says_what_matters() {
-        let said = |summary: Value| outcome(&summary, &[]);
+        let said = |summary: Value| outcome(&summary);
         assert_eq!(said(json!({ "accounts": 1 })), "Restored 1 account");
         assert_eq!(
             said(json!({ "accounts": 2, "contacts": 5 })),
@@ -223,7 +255,24 @@ mod tests {
             said(json!({ "accounts": 0, "skipped": 1 })),
             "Everything in this backup is already set up."
         );
-        let missing = outcome(&json!({ "accounts": 1 }), &["a@example.org".into()]);
-        assert!(missing.contains("no encryption key for a@example.org"));
+    }
+
+    #[test]
+    fn what_is_left_to_do_comes_before_any_count() {
+        assert_eq!(left_to_do(&json!({ "forwarding_off": 0 }), &[]), None);
+        let off = t("settings.backup.forwardingOff");
+        let summary = json!({ "accounts": 1, "forwarding_off": 2 });
+        assert_eq!(left_to_do(&summary, &[]).as_deref(), Some(off));
+        let both = left_to_do(&summary, &["a@example.org".into()]).unwrap();
+        assert!(both.contains("no encryption key for a@example.org") && both.ends_with(off));
+    }
+
+    #[test]
+    fn a_backup_says_whose_password_it_lacks() {
+        assert_eq!(lacking(&json!({})), None);
+        assert_eq!(lacking(&json!({ "missing_secret": [] })), None);
+        let missing = json!({ "missing_secret": ["a@example.org", "b@example.org"] });
+        let said = lacking(&missing).unwrap();
+        assert!(said.contains("a@example.org, b@example.org"));
     }
 }

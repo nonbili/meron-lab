@@ -21,6 +21,11 @@ pub const VIEWS: &str = "custom_views";
 const BY_PERSON: &str = "person";
 const BY_PERSON_AND_ACCOUNT: &str = "personAccount";
 
+/// What one that lists people can take in, in its `include`, of senders never
+/// written to, beyond personal mail. Others are of a newer version, and stay.
+const AUTOMATED: &str = "automated";
+const NEWSLETTERS: &str = "newsletters";
+
 /// What an item of the strip opens, in the order they stand there.
 pub enum Rail {
     Unified,
@@ -67,6 +72,25 @@ pub fn keeps_apart(view: &Value) -> bool {
     view["groupBy"] == BY_PERSON_AND_ACCOUNT
 }
 
+fn includes(view: &Value, kind: &str) -> bool {
+    let included = view["include"].as_array();
+    included.is_some_and(|kinds| kinds.iter().any(|included| included == kind))
+}
+
+/// Take `kind` in to what `view` lists, or leave it out.
+fn include(view: &mut Value, kind: &str, on: bool) {
+    let mut kinds = view["include"].as_array().cloned().unwrap_or_default();
+    kinds.retain(|included| included != kind);
+    if on {
+        kinds.push(json!(kind));
+    }
+    if !kinds.is_empty() {
+        view["include"] = json!(kinds);
+    } else if let Some(view) = view.as_object_mut() {
+        view.remove("include");
+    }
+}
+
 pub fn folders_of(view: &Value) -> Vec<Folder> {
     let folders = view["folders"].as_array().into_iter().flatten();
     folders
@@ -92,8 +116,13 @@ pub fn counted_as_board(view: &Value) -> Value {
 enum Lists<'a> {
     /// Threads, or only those that match a search.
     Mail(&'a str),
-    /// People, with those of each account `apart` or not.
-    People { apart: bool },
+    /// People, with those of each account `apart` or not, and with senders of
+    /// these kinds of mail or not.
+    People {
+        apart: bool,
+        automated: bool,
+        newsletters: bool,
+    },
 }
 
 /// What `view` is saved as with these picked. The folders the form didn't
@@ -127,8 +156,19 @@ fn edited(view: &Value, name: &str, lists: Lists, picked: &[Folder], offered: &[
         now["query"] = json!(query);
     }
     match lists {
-        Lists::People { apart: true } => now["groupBy"] = json!(BY_PERSON_AND_ACCOUNT),
-        Lists::People { apart: false } => now["groupBy"] = json!(BY_PERSON),
+        Lists::People {
+            apart,
+            automated,
+            newsletters,
+        } => {
+            now["groupBy"] = json!(if apart {
+                BY_PERSON_AND_ACCOUNT
+            } else {
+                BY_PERSON
+            });
+            include(&mut now, AUTOMATED, automated);
+            include(&mut now, NEWSLETTERS, newsletters);
+        }
         Lists::Mail(_) if now["groupBy"] == BY_PERSON || keeps_apart(&now) => {
             now.as_object_mut().map(|view| view.remove("groupBy"));
         }
@@ -491,10 +531,22 @@ impl Window {
             .subtitle(t("views.separateAccountsHint"))
             .active(keeps_apart(&view))
             .build();
+        let automated = adw::SwitchRow::builder()
+            .title(t("views.includeAutomated"))
+            .subtitle(t("views.includeAutomatedHint"))
+            .active(includes(&view, AUTOMATED))
+            .build();
+        let newsletters = adw::SwitchRow::builder()
+            .title(t("views.includeNewsletters"))
+            .subtitle(t("views.includeNewslettersHint"))
+            .active(includes(&view, NEWSLETTERS))
+            .build();
         look.add(&name);
         look.add(&kind_row);
         look.add(&search);
         look.add(&apart);
+        look.add(&automated);
+        look.add(&newsletters);
         let picture = Rc::new(RefCell::new(str_of(&view, "avatarUrl")));
         let avatar = crate::avatar::new(36, None, false);
         avatar.set_custom_image(self.kept_picture(&picture.borrow()).as_ref());
@@ -591,6 +643,7 @@ impl Window {
             let (places, avatar) = (places.downgrade(), avatar.downgrade());
             let (kind, search) = (kind.downgrade(), search.downgrade());
             let (apart, kind_row) = (apart.downgrade(), kind_row.downgrade());
+            let taken_in = [automated.downgrade(), newsletters.downgrade()];
             Rc::new(move || {
                 let (Some(places), Some(avatar)) = (places.upgrade(), avatar.upgrade()) else {
                     return;
@@ -608,6 +661,9 @@ impl Window {
                 let searches = !people && !search.text().trim().is_empty();
                 search.set_visible(!people);
                 apart.set_visible(people && may_be_apart);
+                for row in taken_in.iter().filter_map(|row| row.upgrade()) {
+                    row.set_visible(people);
+                }
                 kind_row.set_subtitle(if people { t("views.peopleHint") } else { "" });
                 places.set_description(Some(if people {
                     t("views.peopleFoldersHint")
@@ -634,8 +690,11 @@ impl Window {
             let typed = named.text().trim().to_string();
             let query = searched.text();
             let lists = if kind.active() == 1 {
-                let apart = apart.is_active();
-                Lists::People { apart }
+                Lists::People {
+                    apart: apart.is_active(),
+                    automated: automated.is_active(),
+                    newsletters: newsletters.is_active(),
+                }
             } else {
                 Lists::Mail(&query)
             };
@@ -803,14 +862,41 @@ mod tests {
 
         let saved = |view: &Value, lists| edited(view, "Work", lists, &[], &[]);
         let search = json!({ "id": "a", "query": "from:maya" });
-        let people = saved(&search, Lists::People { apart: false });
+        let by_person = |apart| Lists::People {
+            apart,
+            automated: false,
+            newsletters: false,
+        };
+        let people = saved(&search, by_person(false));
         assert_eq!(people["groupBy"], "person");
         assert!(people.get("query").is_none());
-        let apart = saved(&people, Lists::People { apart: true });
+        let apart = saved(&people, by_person(true));
         assert!(keeps_apart(&apart) && lists_people(&apart));
         assert!(saved(&apart, Lists::Mail("")).get("groupBy").is_none());
         // One of a newer version stays.
         let newer = saved(&view("sender", ""), Lists::Mail(""));
         assert_eq!(newer["groupBy"], "sender");
+    }
+
+    #[test]
+    fn a_list_of_people_takes_in_what_is_chosen() {
+        let saved = |view: &Value, automated, newsletters| {
+            let lists = Lists::People {
+                apart: false,
+                automated,
+                newsletters,
+            };
+            edited(view, "Work", lists, &[], &[])
+        };
+        let plain = saved(&json!({ "id": "a" }), false, false);
+        assert!(plain.get("include").is_none());
+        let both = saved(&plain, true, true);
+        assert_eq!(both["include"], json!(["automated", "newsletters"]));
+        assert!(includes(&both, AUTOMATED) && includes(&both, NEWSLETTERS));
+        assert!(saved(&both, false, false).get("include").is_none());
+        // One of a newer version stays.
+        let newer = json!({ "id": "a", "include": ["lists", "automated"] });
+        let now = saved(&newer, false, true);
+        assert_eq!(now["include"], json!(["lists", "newsletters"]));
     }
 }
