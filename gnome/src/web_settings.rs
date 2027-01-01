@@ -92,6 +92,7 @@ impl Window {
                 .title(&profile.name)
                 .use_markup(false)
                 .build();
+            row.add_css_class(crate::settings::USERS_OWN);
             row.add_prefix(&profile.image());
             let edit = button("document-edit-symbolic", t("buttons.edit"));
             let (w, shown, done) = (Rc::downgrade(self), profile.clone(), again.clone());

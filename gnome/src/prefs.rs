@@ -786,6 +786,7 @@ impl Window {
 
         page.add(&self.translation_group());
         page.add(&self.privacy_group());
+        page.add(&self.remote_senders_group());
         page
     }
 
@@ -982,7 +983,7 @@ impl Window {
         for account in self.accounts.borrow().iter() {
             let id = str_of(account, "id");
             let row = adw::SwitchRow::builder()
-                .title(str_of(account, "display_name"))
+                .title(crate::account_name(account))
                 .use_markup(false)
                 .active(!prefs.hides(&id))
                 .build();
@@ -1177,16 +1178,10 @@ impl Window {
         rows.borrow_mut().push(add.upcast());
     }
 
-    /// Privacy: one-time code detection and senders whose remote content loads.
+    /// Privacy: one-time code detection.
     fn privacy_group(self: &Rc<Self>) -> adw::PreferencesGroup {
-        let senders = self.prefs.list(REMOTE_SENDERS);
         let group = adw::PreferencesGroup::builder()
             .title(t("settings.sections.privacy"))
-            .description(if senders.is_empty() {
-                t("settings.privacy.noRemoteSenders")
-            } else {
-                t("settings.privacy.remoteSendersHint")
-            })
             .build();
         group.add(&self.pref_switch(
             t("settings.privacy.detectCodes"),
@@ -1194,6 +1189,20 @@ impl Window {
             CODES,
             self.prefs.on(CODES, false),
         ));
+        group
+    }
+
+    /// Senders whose remote content always loads.
+    fn remote_senders_group(self: &Rc<Self>) -> adw::PreferencesGroup {
+        let senders = self.prefs.list(REMOTE_SENDERS);
+        let group = adw::PreferencesGroup::builder()
+            .title(t("settings.privacy.remoteSenders"))
+            .description(if senders.is_empty() {
+                t("settings.privacy.noRemoteSenders")
+            } else {
+                t("settings.privacy.remoteSendersHint")
+            })
+            .build();
         for sender in senders {
             let row = adw::ActionRow::builder()
                 .title(&sender)

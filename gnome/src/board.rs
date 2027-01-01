@@ -23,6 +23,8 @@ pub struct Column {
     pub(super) spec: ColumnSpec,
     pub(super) widget: gtk::Box,
     pub(super) avatar: adw::Avatar,
+    /// The name its avatar was last given, in a column of chats.
+    pub(super) avatar_name: RefCell<String>,
     /// Which service the chats of a column of them are on.
     pub(super) service: gtk::Image,
     pub title: gtk::Label,
@@ -1201,8 +1203,8 @@ impl Window {
             };
         }
         match self.account(&spec.account) {
-            Some(account) if str_of(&account, "display_name") != title => {
-                format!("{} / {title}", str_of(&account, "display_name"))
+            Some(account) if crate::account_name(&account) != title => {
+                format!("{} / {title}", crate::account_name(&account))
             }
             _ => title,
         }
@@ -1466,7 +1468,7 @@ impl Window {
         let listed = self.board.listed.borrow();
         for account in self.accounts.borrow().iter() {
             let id = str_of(account, "id");
-            add(0, "", &str_of(account, "display_name"), None);
+            add(0, "", &crate::account_name(account), None);
             for row in listed
                 .get(&id)
                 .map(|all| folders::tree(all))

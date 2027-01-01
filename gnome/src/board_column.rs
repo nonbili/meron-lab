@@ -142,6 +142,7 @@ impl Window {
             spec,
             widget,
             avatar,
+            avatar_name: RefCell::default(),
             service,
             title: title.clone(),
             switch,
@@ -465,7 +466,11 @@ impl Window {
             return board.redraw.set(true);
         }
         let account = self.source_account(&spec.account).unwrap_or_default();
-        column.avatar.set_text(Some(&str_of(&account, "name")));
+        let name = str_of(&account, "name");
+        if *column.avatar_name.borrow() != name {
+            crate::avatar::set_name(&column.avatar, &name);
+            column.avatar_name.replace(name);
+        }
         self.show_chat_picture(&column.avatar, &str_of(&account, "avatar"));
         let service = str_of(&account, "service");
         column.service.set_visible(!service.is_empty());

@@ -1121,7 +1121,7 @@ impl Window {
             let now = accounts
                 .iter()
                 .find(|account| str_of(account, "id") == *id)
-                .map(|account| str_of(account, "display_name"));
+                .map(account_name);
             match now {
                 Some(now) if now != *name => {
                     *name = now;
@@ -1792,6 +1792,14 @@ fn has_desktop_entry() -> bool {
     let mut dirs = vec![glib::user_data_dir()];
     dirs.extend(glib::system_data_dirs());
     dirs.iter().any(|dir| dir.join(&file).is_file())
+}
+
+/// What to call an account: Meron lets one go without a name, and its address
+/// tells it then. Only to show: what is stored stays without.
+fn account_name(account: &Value) -> String {
+    let names = ["display_name", "email", "id"].map(|key| str_of(account, key));
+    let told = names.into_iter().find(|name| !name.trim().is_empty());
+    told.unwrap_or_default()
 }
 
 fn str_of(value: &Value, key: &str) -> String {

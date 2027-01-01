@@ -552,7 +552,7 @@ impl Window {
         // One without a color for the bar at the row's edge is named.
         let is_marked = |account: &Value| !str_of(account, "color").is_empty();
         let named = account.as_ref().filter(|account| !is_marked(account));
-        let account = account.as_ref().map(|one| str_of(one, "display_name"));
+        let account = account.as_ref().map(crate::account_name);
         if let (Some(_), Some(name)) = (named, &account) {
             who.append(&label(name, &["caption", "dim-label"]));
         }

@@ -62,11 +62,7 @@ fn hex(color: &gdk::RGBA) -> String {
 impl Window {
     /// The account's picture, or its initials.
     pub fn account_avatar(&self, account: &Value, size: i32) -> adw::Avatar {
-        let label = ["display_name", "email", "id"]
-            .into_iter()
-            .map(|key| str_of(account, key))
-            .find(|val| !val.trim().is_empty())
-            .unwrap_or_default();
+        let label = crate::account_name(account);
         let avatar = crate::avatar::new(size, Some(&label), true);
         // A disk, as Meron has it, is hard to make out this small.
         if account["id"] == "local" {
@@ -83,10 +79,7 @@ impl Window {
         let account = self.account(id).unwrap_or_default();
         let line = gtk::Box::new(gtk::Orientation::Horizontal, 8);
         line.append(&self.account_avatar(&account, 20));
-        let name = match str_of(&account, "display_name") {
-            name if name.trim().is_empty() => str_of(&account, "email"),
-            name => name,
-        };
+        let name = crate::account_name(&account);
         line.append(&crate::label(&name, &[]));
         line
     }

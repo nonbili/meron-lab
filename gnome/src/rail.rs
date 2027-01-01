@@ -95,7 +95,7 @@ impl Window {
                 }
                 Some(views::Rail::Account(account)) => Mailbox::Account {
                     id: str_of(&account, "id"),
-                    name: str_of(&account, "display_name"),
+                    name: crate::account_name(&account),
                     feeds: is_feeds(&account),
                 },
                 Some(views::Rail::Chats) => return w.show_chats_of(""),
@@ -277,7 +277,7 @@ impl Window {
             let (avatar, name, unread, account) = match &item {
                 views::Rail::Account(account) => (
                     self.account_avatar(account, frame::TILE),
-                    str_of(account, "display_name"),
+                    crate::account_name(account),
                     unread_in(Some(&str_of(account, "id"))),
                     account,
                 ),

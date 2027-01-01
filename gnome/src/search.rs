@@ -113,9 +113,15 @@ impl Chip {
     /// Show `name` after a small copy of `avatar`, with `place` as the tooltip.
     pub fn show(&self, avatar: &adw::Avatar, name: &str, place: &str) {
         self.drop_avatar();
-        let small = crate::avatar::new(16, None, true);
-        // Its picture may still be on its way.
-        for property in ["text", "show-initials", "icon-name", "custom-image"] {
+        let small = adw::Avatar::new(16, None, true);
+        // Its picture may still be on its way. Its color is a class.
+        for property in [
+            "text",
+            "show-initials",
+            "icon-name",
+            "custom-image",
+            "css-classes",
+        ] {
             avatar
                 .bind_property(property, &small, property)
                 .sync_create()
@@ -124,6 +130,9 @@ impl Chip {
         self.root.prepend(&small);
         self.label.set_label(name);
         self.label.set_tooltip_text(Some(place));
+        // The avatar's text is only initials.
+        self.label
+            .update_property(&[gtk::accessible::Property::Label(place)]);
         self.root.set_visible(true);
     }
 

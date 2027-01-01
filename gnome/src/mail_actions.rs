@@ -1304,7 +1304,7 @@ impl Window {
             let name = {
                 let accounts = self.accounts.borrow();
                 let own = accounts.iter().find(|one| str_of(one, "id") == account);
-                own.map(|own| str_of(own, "display_name"))
+                own.map(crate::account_name)
             };
             self.mailbox.replace(match name {
                 Some(name) => Mailbox::Account {

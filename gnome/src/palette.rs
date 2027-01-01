@@ -73,6 +73,17 @@ fn in_order(text: &str, sought: &str) -> bool {
 const LOOSE: u8 = 4;
 
 fn fit(label: &str, words: &str, typed: &str) -> Option<u8> {
+    let whole = phrase_fit(label, words, typed);
+    let direct = |fit: Option<u8>| fit.is_some_and(|fit| fit < LOOSE);
+    // Words in another order, or some in the label and some not shown.
+    let mut each = typed.split_whitespace();
+    if !direct(whole) && each.all(|word| direct(phrase_fit(label, words, word))) {
+        return Some(LOOSE - 1);
+    }
+    whole
+}
+
+fn phrase_fit(label: &str, words: &str, typed: &str) -> Option<u8> {
     let typed = typed.trim().to_lowercase();
     let (label, words) = (label.to_lowercase(), words.to_lowercase());
     if typed.is_empty() || label == typed {
@@ -426,7 +437,7 @@ impl Window {
                     "kanban board",
                 ),
                 crate::views::Rail::Account(account) => (
-                    str_of(&account, "display_name"),
+                    crate::account_name(&account),
                     "avatar-default-symbolic",
                     "account mailbox",
                 ),
@@ -549,42 +560,18 @@ impl Window {
         }
 
         for (page, name, words) in [
-            (
-                "general",
-                t("settings.sections.general"),
-                "appearance theme avatars sender pictures preview sidebar quiet hours notifications background shortcuts proxy network backup restore storage cache log",
-            ),
-            (
-                "messages",
-                t("settings.sections.messages"),
-                "reading layout tabs mark read remote images dark size font typography translation meronpan privacy codes",
-            ),
-            (
-                "composer",
-                t("settings.sections.composer"),
-                "writing compose quote reply send enter suggestions",
-            ),
+            ("general", t("settings.sections.general"), ""),
+            ("messages", t("settings.sections.messages"), ""),
+            ("composer", t("settings.sections.composer"), ""),
             ("rules", t("rules.title"), "filters automatic move tag"),
             (
                 "calendars",
                 t("settings.calendars.nav"),
                 "caldav google events reminders",
             ),
-            (
-                "contacts",
-                t("contacts.title"),
-                "carddav google address books",
-            ),
-            (
-                "encryption",
-                t("crypto.account.title"),
-                "openpgp keys sign keyserver",
-            ),
-            (
-                "web",
-                t("gnome.web.pages"),
-                "browser profiles cookies notifications",
-            ),
+            ("contacts", t("contacts.title"), ""),
+            ("encryption", t("crypto.account.title"), ""),
+            ("web", t("gnome.web.pages"), "browser"),
             ("sync", t("sync.title"), "devices join code"),
             (
                 "servers",
@@ -614,6 +601,26 @@ impl Window {
                     "emblem-system-symbolic",
                     &format!("settings preferences {words}"),
                     Rc::new(move |w| w.preferences_on(page)),
+                )
+                .typed_for(),
+            );
+        }
+        // Single settings, each opening Settings at its row. The pages of one
+        // are above.
+        for (page, page_title, title, words) in self.settings_index() {
+            if title == page_title {
+                continue;
+            }
+            let label = match page {
+                "general" | "messages" | "composer" => format!("{}: {title}", t("settings.label")),
+                _ => format!("{}: {page_title} › {title}", t("settings.label")),
+            };
+            all.push(
+                doing(
+                    &label,
+                    "emblem-system-symbolic",
+                    words,
+                    Rc::new(move |w| w.preferences_at(page, title)),
                 )
                 .typed_for(),
             );
@@ -757,6 +764,12 @@ mod tests {
         assert_eq!(found("goto"), [1]);
         assert_eq!(found("zzz"), [0; 0]);
         assert_eq!(found("…"), [0; 0]);
+    }
+
+    #[test]
+    fn finds_words_in_any_order() {
+        assert_eq!(found("compose new"), [0]);
+        assert_eq!(found("compose alice"), [0; 0]);
     }
 
     #[test]

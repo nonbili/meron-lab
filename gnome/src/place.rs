@@ -105,7 +105,7 @@ impl Window {
                 if let Some(account) = account {
                     self.restore_mailbox(Mailbox::Account {
                         id,
-                        name: str_of(&account, "display_name"),
+                        name: crate::account_name(&account),
                         feeds: is_feeds(&account),
                     });
                 }

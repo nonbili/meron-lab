@@ -540,7 +540,7 @@ fn head(w: &Rc<Window>, person: &Person) -> gtk::Box {
     if !person.name.is_empty() {
         below.push(person.addr.clone());
     }
-    below.extend(account.map(|account| str_of(&account, "display_name")));
+    below.extend(account.map(|account| crate::account_name(&account)));
     if !below.is_empty() {
         names.append(&label(&below.join(" · "), &["caption", "dim-label"]));
     }
@@ -586,7 +586,7 @@ fn thread_button(w: &Rc<Window>, message: &Value, several: bool) -> gtk::Button 
     name.set_max_width_chars(48);
     content.append(&name);
     let mut tooltip = vec![subject];
-    tooltip.extend(account.map(|account| str_of(&account, "display_name")));
+    tooltip.extend(account.map(|account| crate::account_name(&account)));
     tooltip.push(t("people.openThread").to_string());
     let button = gtk::Button::builder()
         .child(&content)

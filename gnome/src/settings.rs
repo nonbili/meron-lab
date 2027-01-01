@@ -4,12 +4,13 @@
 use super::add_account::AddAccountTab;
 use super::chats::service_name;
 use super::i18n::{Msg, msg, t};
-use super::{Window, is_feeds, str_of};
+use super::{Window, account_name, is_feeds, str_of};
 use adw::prelude::*;
 use gtk::glib;
 use serde_json::Value;
 use std::cell::{Cell, RefCell};
 use std::rc::{Rc, Weak};
+use std::time::{Duration, Instant};
 
 /// Handle to the open Settings dialog, passed to pages and subpage openers.
 #[derive(Clone)]
@@ -32,6 +33,8 @@ struct SettingsInner {
     toasts: adw::ToastOverlay,
     nav: adw::NavigationView,
     active_id: RefCell<String>,
+    /// Counts what was asked to be revealed: only the last is still sought.
+    reveals: Cell<u64>,
     select: RefCell<Option<SelectFn>>,
     rebuild_sidebar: RefCell<Option<Rc<dyn Fn()>>>,
     on_leave: RefCell<Vec<LeaveFn>>,
@@ -110,6 +113,64 @@ impl SettingsDialog {
         }
     }
 
+    /// Scroll to the row or group titled `title` on the page shown, and put the
+    /// keyboard there. Parts of a page come only once the core answers, so it
+    /// is waited for, and followed as what comes later moves it.
+    fn reveal(&self, title: &'static str) {
+        const WAIT: Duration = Duration::from_secs(15);
+        const FOLLOW: Duration = Duration::from_secs(1);
+        let (weak, page) = (self.downgrade(), self.inner.active_id.borrow().clone());
+        let turn = self.inner.reveals.get() + 1;
+        self.inner.reveals.set(turn);
+        let since = Instant::now();
+        // When it was found, and how far down the page was scrolled for it.
+        let found_at = Cell::new(None::<Instant>);
+        let scrolled = Cell::new(f64::NAN);
+        self.inner.nav.add_tick_callback(move |nav, _| {
+            let here = weak.upgrade().is_some_and(|dialog| {
+                dialog.inner.reveals.get() == turn && *dialog.inner.active_id.borrow() == page
+            });
+            let over = match found_at.get() {
+                Some(at) => at.elapsed() > FOLLOW,
+                None => since.elapsed() > WAIT,
+            };
+            if !here || over {
+                return glib::ControlFlow::Break;
+            }
+            let Some(found) = nav
+                .visible_page()
+                .and_then(|page| titled(page.upcast_ref(), title))
+                .filter(|found| found.is_mapped() && found.height() > 0)
+            else {
+                return glib::ControlFlow::Continue;
+            };
+            if found_at.get().is_none() {
+                found_at.set(Some(Instant::now()));
+                if found.child_focus(gtk::DirectionType::TabForward)
+                    && let Some(window) = found.root().and_downcast::<gtk::Window>()
+                {
+                    window.set_focus_visible(true);
+                }
+            }
+            // Near the top, after the focus has scrolled: that shows no more
+            // than the first row of a group.
+            if let Some(view) = found
+                .ancestor(gtk::Viewport::static_type())
+                .and_downcast::<gtk::Viewport>()
+                && let Some(place) = view.child().and_then(|all| found.compute_bounds(&all))
+                && let Some(down) = view.vadjustment()
+            {
+                let most = (down.upper() - down.page_size()).max(0.0);
+                let wanted = (f64::from(place.y()) - 24.0).clamp(0.0, most);
+                // Only when it moved, so the user can scroll away.
+                if scrolled.replace(wanted) != wanted {
+                    down.set_value(wanted);
+                }
+            }
+            glib::ControlFlow::Continue
+        });
+    }
+
     /// Rebuild `id` only if it is currently the active page (without pulling
     /// narrow windows away from the sidebar).
     pub fn refresh_if_showing(&self, id: &str) {
@@ -181,7 +242,7 @@ const SETTINGS_INDEX: &[(&str, Msg, Msg, &str)] = &[
         "general",
         msg("settings.sections.general"),
         msg("common.theme"),
-        "appearance dark light system color",
+        "appearance dark light system color theme",
     ),
     (
         "general",
@@ -193,7 +254,7 @@ const SETTINGS_INDEX: &[(&str, Msg, Msg, &str)] = &[
         "general",
         msg("settings.sections.general"),
         msg("settings.appearance.showSenderImages"),
-        "gravatar duckduckgo pictures images photos",
+        "avatars gravatar duckduckgo pictures images photos sender",
     ),
     (
         "general",
@@ -205,7 +266,7 @@ const SETTINGS_INDEX: &[(&str, Msg, Msg, &str)] = &[
         "general",
         msg("settings.sections.general"),
         msg("settings.appearance.threadPreviewLine"),
-        "snippet thread list",
+        "snippet thread list preview",
     ),
     (
         "general",
@@ -217,73 +278,73 @@ const SETTINGS_INDEX: &[(&str, Msg, Msg, &str)] = &[
         "general",
         msg("settings.sections.general"),
         msg("settings.quietHours.title"),
-        "notifications do not disturb mute schedule",
+        "notifications do not disturb mute schedule quiet hours",
     ),
     (
         "general",
         msg("settings.sections.general"),
         msg("settings.sections.sideNav"),
-        "unified inbox calendar unread counts badges accounts",
+        "sidebar unified inbox calendar unread counts badges accounts",
     ),
     (
         "general",
         msg("settings.sections.general"),
         msg("settings.network.proxy"),
-        "network socks http",
+        "network socks http proxy",
     ),
     (
         "general",
         msg("settings.sections.general"),
         msg("shortcuts.title"),
-        "hotkeys keys bindings",
+        "hotkeys keys bindings shortcuts",
     ),
     (
         "general",
         msg("settings.sections.general"),
         msg("settings.window.closeToTray"),
-        "tray close quit",
+        "tray close quit background",
     ),
     (
         "general",
         msg("settings.sections.general"),
-        msg("updates.checkForUpdates"),
-        "auto update release",
+        msg("settings.updates.autoCheck"),
+        "automatic updates upgrade release version",
     ),
     (
         "general",
         msg("settings.sections.general"),
         msg("settings.backup.fileTitle"),
-        "export import accounts",
+        "export import restore accounts backup",
     ),
     (
         "general",
         msg("settings.sections.general"),
         msg("settings.storage.cacheLabel"),
-        "clear disk space",
+        "storage clear disk space cache",
     ),
     (
         "general",
         msg("settings.sections.general"),
         msg("settings.sections.logs"),
-        "troubleshooting debug sync",
+        "troubleshooting debug sync logs",
     ),
     (
         "messages",
         msg("settings.sections.messages"),
         msg("settings.appearance.conversationLayout"),
-        "chat traditional bubbles stack",
+        "reading chat traditional bubbles stack layout",
     ),
     (
         "messages",
         msg("settings.sections.messages"),
         msg("settings.messages.markAsReadAfter"),
-        "delay seconds immediately never",
+        "delay seconds immediately never mark as read",
     ),
     (
         "messages",
         msg("settings.sections.messages"),
         msg("settings.messages.conversationTabs"),
-        "tabs open",
+        "tabs open conversation",
     ),
     (
         "messages",
@@ -319,7 +380,7 @@ const SETTINGS_INDEX: &[(&str, Msg, Msg, &str)] = &[
         "messages",
         msg("settings.sections.messages"),
         msg("settings.appearance.messageTextSize"),
-        "font scale typography zoom",
+        "font scale typography zoom size",
     ),
     (
         "messages",
@@ -331,13 +392,13 @@ const SETTINGS_INDEX: &[(&str, Msg, Msg, &str)] = &[
         "messages",
         msg("settings.sections.messages"),
         msg("settings.messages.translation"),
-        "meronpan language translate",
+        "meronpan language translate translation",
     ),
     (
         "messages",
         msg("settings.sections.messages"),
         msg("settings.privacy.detectCodes"),
-        "otp 2fa verification privacy",
+        "otp 2fa verification privacy codes",
     ),
     (
         "messages",
@@ -349,19 +410,19 @@ const SETTINGS_INDEX: &[(&str, Msg, Msg, &str)] = &[
         "composer",
         msg("settings.sections.composer"),
         msg("settings.composer.quoteReplies"),
-        "reply writing",
+        "reply writing quote compose",
     ),
     (
         "composer",
         msg("settings.sections.composer"),
         msg("settings.composer.sendMessageWith"),
-        "enter ctrl shortcut",
+        "enter ctrl shortcut send compose",
     ),
     (
         "composer",
         msg("settings.sections.composer"),
         msg("settings.composer.suggestFrom"),
-        "autocomplete contacts writing",
+        "autocomplete contacts suggestions writing compose",
     ),
     (
         "rules",
@@ -378,32 +439,50 @@ const SETTINGS_INDEX: &[(&str, Msg, Msg, &str)] = &[
     (
         "contacts",
         msg("contacts.title"),
+        msg("contacts.localBook"),
+        "address books import export vcard contacts",
+    ),
+    (
+        "contacts",
+        msg("contacts.title"),
         msg("contacts.addressBooks"),
-        "carddav google import export contacts",
+        "carddav google sync contacts accounts",
     ),
     (
         "encryption",
         msg("crypto.account.title"),
-        msg("sync.categories.openpgp"),
-        "pgp encrypt sign keyserver",
+        msg("crypto.prefs.encryptWhenPossible"),
+        "openpgp pgp encrypt sign automatic",
+    ),
+    (
+        "encryption",
+        msg("crypto.account.title"),
+        msg("crypto.peers.listTitle"),
+        "openpgp pgp keys",
+    ),
+    (
+        "encryption",
+        msg("crypto.account.title"),
+        msg("crypto.sources.title"),
+        "openpgp pgp keyserver",
     ),
     (
         "web",
         msg("gnome.web.pages"),
         msg("gnome.web.profiles"),
-        "browser site account container",
+        "browser site account container profiles",
     ),
     (
         "web",
         msg("gnome.web.pages"),
         msg("settings.sections.notifications"),
-        "browser site permission",
+        "notifications browser site permission",
     ),
     (
         "web",
         msg("gnome.web.pages"),
         msg("gnome.web.clearData"),
-        "browser sign out privacy",
+        "browser cookies sign out privacy",
     ),
     (
         "sync",
@@ -424,6 +503,51 @@ const SETTINGS_INDEX: &[(&str, Msg, Msg, &str)] = &[
         "mcp clients claude port",
     ),
 ];
+
+/// The title a setting's row or group has on its page, where the index calls
+/// it by another.
+fn shown_title(title: Msg) -> &'static str {
+    let on_page = [
+        (
+            "settings.quietHours.title",
+            "settings.sections.notifications",
+        ),
+        ("contacts.addressBooks", "settings.calendars.accounts"),
+    ];
+    let other = on_page.iter().find(|(called, _)| title == msg(called));
+    other.map_or_else(|| title.t(), |(_, shown)| t(shown))
+}
+
+/// The CSS class of rows with names the user gave, which may be a setting's.
+pub const USERS_OWN: &str = "users-own";
+
+/// The row titled `title` under `within`, or else the group: a row may be
+/// called what its group is.
+fn titled(within: &gtk::Widget, title: &str) -> Option<gtk::Widget> {
+    let row = |widget: &gtk::Widget| {
+        let row = widget.downcast_ref::<adw::PreferencesRow>();
+        row.is_some_and(|row| row.title() == title && !row.has_css_class(USERS_OWN))
+    };
+    let group = |widget: &gtk::Widget| {
+        let group = widget.downcast_ref::<adw::PreferencesGroup>();
+        group.is_some_and(|group| group.title() == title)
+    };
+    first_under(within, &row).or_else(|| first_under(within, &group))
+}
+
+fn first_under(within: &gtk::Widget, is_it: &dyn Fn(&gtk::Widget) -> bool) -> Option<gtk::Widget> {
+    if is_it(within) {
+        return Some(within.clone());
+    }
+    let mut child = within.first_child();
+    while let Some(next) = child {
+        if let Some(found) = first_under(&next, is_it) {
+            return Some(found);
+        }
+        child = next.next_sibling();
+    }
+    None
+}
 
 #[derive(PartialEq)]
 struct SidebarSnapshot {
@@ -482,7 +606,7 @@ fn sidebar_snapshot(w: &Window) -> SidebarSnapshot {
             let ready = !url.is_empty() && w.has_kept_picture(&url);
             (
                 str_of(a, "id"),
-                account_label(a),
+                account_name(a),
                 a["needs_reconnect"] == true,
                 url,
                 ready,
@@ -531,16 +655,6 @@ fn normalize_page(page: &str) -> &str {
         "assistants" => "mcp",
         other => other,
     }
-}
-
-fn account_label(account: &Value) -> String {
-    for key in ["display_name", "email", "id"] {
-        let val = str_of(account, key);
-        if !val.trim().is_empty() {
-            return val;
-        }
-    }
-    String::new()
 }
 
 fn chat_account_label(account: &Value) -> String {
@@ -637,6 +751,41 @@ impl Window {
         self.core.offers("carddav.contacts") || self.core.offers("carddav.add")
     }
 
+    /// The settings there are here, of `SETTINGS_INDEX`.
+    pub fn settings_index(&self) -> impl Iterator<Item = (&'static str, Msg, Msg, &'static str)> {
+        SETTINGS_INDEX
+            .iter()
+            .copied()
+            .filter(|(page, _, title, _)| {
+                let page_offered = match *page {
+                    "contacts" => self.has_contacts_settings(),
+                    "encryption" => self.core.offers("pgp.account.state"),
+                    "sync" => self.core.offers("sync.status"),
+                    "mcp" => self.server().is_none(),
+                    _ => true,
+                };
+                let title = *title;
+                let of_this_computer = title == msg("settings.backup.fileTitle")
+                    || title == msg("settings.network.proxy");
+                page_offered
+                    && (title != msg("contacts.localBook") || self.core.offers("carddav.contacts"))
+                    && (title != msg("contacts.addressBooks") || self.core.offers("carddav.add"))
+                    && !(of_this_computer && self.server().is_some())
+                    && (title != msg("settings.updates.autoCheck") || self.updates.supported())
+                    && (title != msg("settings.appearance.monochromeTrayIcon")
+                        || self.tray.is_hosted())
+            })
+    }
+
+    /// Open the Settings dialog on `page`, at its setting `title`.
+    pub fn preferences_at(self: &Rc<Self>, page: &str, title: Msg) {
+        self.preferences_on(page);
+        let open = self.settings_dialog.borrow().clone();
+        if let Some(open) = open.and_then(|open| open.upgrade()) {
+            open.reveal(shown_title(title));
+        }
+    }
+
     /// Whether the Settings dialog is currently open.
     pub fn settings_open(&self) -> bool {
         self.settings_dialog
@@ -698,12 +847,28 @@ impl Window {
                 toasts: toasts.clone(),
                 nav: nav.clone(),
                 active_id: RefCell::new(String::new()),
+                reveals: Cell::new(0),
                 select: RefCell::default(),
                 rebuild_sidebar: RefCell::default(),
                 on_leave: RefCell::default(),
                 on_accounts_refresh: RefCell::default(),
             }),
         };
+
+        // Once the user goes on, what comes late no longer takes them away.
+        let doing = gtk::EventControllerLegacy::new();
+        doing.set_propagation_phase(gtk::PropagationPhase::Capture);
+        let weak = settings.downgrade();
+        doing.connect_event(move |_, event| {
+            use gtk::gdk::EventType::{ButtonPress, KeyPress, Scroll, TouchBegin};
+            let goes_on = [ButtonPress, KeyPress, Scroll, TouchBegin].contains(&event.event_type());
+            if goes_on && let Some(settings) = weak.upgrade() {
+                let reveals = &settings.inner.reveals;
+                reveals.set(reveals.get() + 1);
+            }
+            glib::Propagation::Proceed
+        });
+        dialog.add_controller(doing);
 
         let search = gtk::SearchEntry::builder()
             .placeholder_text(t("kanban.actions.search"))
@@ -872,6 +1037,7 @@ impl Window {
             let sidebar_box = sidebar_box.downgrade();
             let results_box = results_box.downgrade();
             let select_fn = select_fn.clone();
+            let settings = settings.downgrade();
             search.connect_search_changed(move |entry| {
                 let (Some(w), Some(sidebar_box), Some(results_box)) =
                     (w.upgrade(), sidebar_box.upgrade(), results_box.upgrade())
@@ -891,32 +1057,7 @@ impl Window {
                 }
                 let terms: Vec<&str> = query.split_whitespace().collect();
                 let mut found = 0;
-                for &(page_id, page_title, title, keywords) in SETTINGS_INDEX {
-                    if page_id == "contacts" && !w.has_contacts_settings() {
-                        continue;
-                    }
-                    if page_id == "encryption" && !w.core.offers("pgp.account.state") {
-                        continue;
-                    }
-                    if page_id == "sync" && !w.core.offers("sync.status") {
-                        continue;
-                    }
-                    if page_id == "mcp" && w.server().is_some() {
-                        continue;
-                    }
-                    if (title == msg("settings.backup.fileTitle")
-                        || title == msg("settings.network.proxy"))
-                        && w.server().is_some()
-                    {
-                        continue;
-                    }
-                    if title == msg("updates.checkForUpdates") && !w.updates.supported() {
-                        continue;
-                    }
-                    if title == msg("settings.appearance.monochromeTrayIcon") && !w.tray.is_hosted()
-                    {
-                        continue;
-                    }
+                for (page_id, page_title, title, keywords) in w.settings_index() {
                     let haystack = format!(
                         "{} {} {}",
                         title.t().to_lowercase(),
@@ -945,11 +1086,17 @@ impl Window {
                             .css_classes(["flat", "settings-nav-item"])
                             .build();
                         let (select_fn, entry) = (select_fn.clone(), entry.downgrade());
+                        let settings = settings.clone();
                         btn.connect_clicked(move |_| {
                             if let Some(entry) = entry.upgrade() {
                                 entry.set_text("");
                             }
                             select_fn(page_id, false, true);
+                            if let Some(settings) = settings.upgrade()
+                                && title != page_title
+                            {
+                                settings.reveal(shown_title(title));
+                            }
                         });
                         results_box.append(&btn);
                     }
@@ -1210,7 +1357,7 @@ impl Window {
                 } else {
                     for account in &mail_accounts {
                         let id = str_of(account, "id");
-                        let name = account_label(account);
+                        let name = account_name(account);
                         let lost = account["needs_reconnect"] == true;
                         let avatar = w.account_avatar(account, 22);
                         add_nav(
@@ -1285,7 +1432,7 @@ impl Window {
                     } else {
                         for account in &feed_accounts {
                             let id = str_of(account, "id");
-                            let name = account_label(account);
+                            let name = account_name(account);
                             let avatar = w.account_avatar(account, 22);
                             add_nav(
                                 &sidebar_box,
@@ -1317,7 +1464,7 @@ impl Window {
                     } else {
                         for account in &local_accounts {
                             let id = str_of(account, "id");
-                            let name = account_label(account);
+                            let name = account_name(account);
                             let avatar = w.account_avatar(account, 22);
                             add_nav(
                                 &sidebar_box,
@@ -1365,7 +1512,7 @@ impl Window {
                 if let Some(account_id) = active.strip_prefix("account:") {
                     match w.account(account_id) {
                         Some(account) => {
-                            settings.set_current_title(&account_label(&account));
+                            settings.set_current_title(&account_name(&account));
                             if let Some(refresh) =
                                 settings.inner.on_accounts_refresh.borrow().clone()
                             {
@@ -1461,7 +1608,7 @@ impl Window {
         if let Some(account_id) = id.strip_prefix("account:") {
             let account = self.account(account_id)?;
             let page = self.account_settings_page(settings, account_id)?;
-            return Some(wrap_page(&account_label(&account), &page));
+            return Some(wrap_page(&account_name(&account), &page));
         }
         if let Some(chat_id) = id.strip_prefix("chat:") {
             let account = self
@@ -1514,6 +1661,40 @@ impl Window {
                 Some(wrap_page(t("mcp.title"), &self.assistants_prefs_page()))
             }
             _ => None,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// English words find a setting in any language.
+    #[test]
+    fn settings_are_found_by_their_english_words() {
+        for (page, words) in [
+            (
+                "general",
+                "appearance theme avatars sender pictures preview sidebar quiet hours notifications background shortcuts proxy network backup restore export import storage cache logs updates",
+            ),
+            (
+                "messages",
+                "reading layout tabs mark read remote images dark size font typography translation meronpan privacy codes",
+            ),
+            (
+                "composer",
+                "writing compose quote reply send enter suggestions",
+            ),
+            ("contacts", "carddav google address books"),
+            ("encryption", "openpgp keys sign keyserver"),
+            ("web", "browser profiles cookies notifications"),
+        ] {
+            for word in words.split(' ') {
+                let found = SETTINGS_INDEX.iter().any(|(of, _, _, known)| {
+                    *of == page && known.split(' ').any(|one| one == word)
+                });
+                assert!(found, "{page}: {word}");
+            }
         }
     }
 }
