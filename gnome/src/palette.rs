@@ -132,7 +132,7 @@ fn matching(all: &[Command], typed: &str) -> Vec<usize> {
 }
 
 /// A button's words and icon, wherever it has them.
-fn button_look(button: &gtk::Button) -> Option<(String, String)> {
+pub fn button_look(button: &gtk::Button) -> Option<(String, String)> {
     if let Some(content) = button.child().and_downcast::<adw::ButtonContent>() {
         return Some((content.label().to_string(), content.icon_name().to_string()));
     }

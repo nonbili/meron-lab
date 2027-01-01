@@ -20,6 +20,12 @@ fn kept(stored: (u16, Security), form: (u16, Security)) -> Security {
     if stored.0 == form.0 { stored.1 } else { form.1 }
 }
 
+/// The name of the provider an account signs in with in the browser; none for
+/// one with a password.
+fn signs_in_with(account: &Value) -> Option<&'static str> {
+    provider_name(&str_of(account, "provider")).filter(|_| account["auth_type"] != "password")
+}
+
 impl Window {
     /// Populate `group` with what an account that can't sign in needs, or its
     /// servers row. Returns `Some(row)` when `group` should be shown (`Some(None)`
@@ -32,8 +38,7 @@ impl Window {
         on_connected: Rc<dyn Fn()>,
     ) -> Option<Option<gtk::Widget>> {
         let lost = account["needs_reconnect"] == true;
-        let provider = provider_name(&str_of(account, "provider"))
-            .filter(|_| account["auth_type"] != "password");
+        let provider = signs_in_with(account);
         if !lost && provider.is_some() {
             return None;
         }
@@ -111,6 +116,84 @@ impl Window {
         }
         group.add(&row);
         Some(Some(row))
+    }
+
+    /// Fill `group` with where an account that signs in with its provider
+    /// connects, and how: the provider decides both, so they are only shown.
+    /// While it works, signing in again renews what Meron may do. The rows
+    /// added; none for any other account.
+    pub fn fill_provider_servers(
+        self: &Rc<Self>,
+        account: &Value,
+        group: &adw::PreferencesGroup,
+        on_connected: Rc<dyn Fn()>,
+    ) -> Vec<gtk::Widget> {
+        let Some(provider) = signs_in_with(account) else {
+            return Vec::new();
+        };
+        let lost = account["needs_reconnect"] == true;
+        group.set_title(t("settings.account.serverTitle"));
+        let status = if lost {
+            t("settings.account.needsReconnect")
+        } else {
+            t("settings.account.signedIn")
+        };
+        let mut rows: Vec<gtk::Widget> = [
+            (
+                "IMAP",
+                address(account, ["imap_host", "imap_port", "tls", "starttls"], 993),
+            ),
+            (
+                "SMTP",
+                address(
+                    account,
+                    ["smtp_host", "smtp_port", "smtp_tls", "smtp_starttls"],
+                    465,
+                ),
+            ),
+            (
+                t("settings.account.signInMethod"),
+                format!("{provider} (OAuth 2.0) · {status}"),
+            ),
+        ]
+        .map(|(title, value)| {
+            let row = adw::ActionRow::builder()
+                .use_markup(false)
+                .title(title)
+                .subtitle(value)
+                .subtitle_selectable(true)
+                .css_classes(["property"])
+                .build();
+            row.upcast()
+        })
+        .into();
+        // One that needs it says so at the top of the page.
+        if !lost && self.core.offers("oauth.authorizeUrl") {
+            let row = adw::ActionRow::builder()
+                .title(t("settings.account.reconnectAccount"))
+                .subtitle(tf(
+                    "settings.account.reauthorizeHint",
+                    &[("provider", &provider)],
+                ))
+                .build();
+            let button = gtk::Button::builder()
+                .label(t("settings.account.reconnectButton"))
+                .valign(gtk::Align::Center)
+                .build();
+            let (w, id) = (Rc::downgrade(self), str_of(account, "id"));
+            button.connect_clicked(move |_| {
+                if let Some(w) = w.upgrade() {
+                    w.sign_in_again(&id, on_connected.clone());
+                }
+            });
+            row.add_suffix(&button);
+            row.set_activatable_widget(Some(&button));
+            rows.push(row.upcast());
+        }
+        for row in &rows {
+            group.add(row);
+        }
+        rows
     }
 
     fn sign_in_again(self: &Rc<Self>, id: &str, on_connected: Rc<dyn Fn()>) {
@@ -310,6 +393,25 @@ fn server_summary(account: &Value) -> String {
     }
 }
 
+/// Where a server is and how it is connected to, as Meron writes it, from the
+/// account's `keys` for its host, port, TLS and STARTTLS.
+fn address(account: &Value, keys: [&str; 4], usual_port: u64) -> String {
+    let [host, port, tls, starttls] = keys;
+    let host = match str_of(account, host) {
+        host if host.is_empty() => "—".to_string(),
+        host => host,
+    };
+    let port = account[port].as_u64().filter(|port| *port > 0);
+    let security = if account[starttls] == true {
+        "STARTTLS"
+    } else if account[tls] == false {
+        t("accounts.security.none")
+    } else {
+        "TLS"
+    };
+    format!("{host}:{} ({security})", port.unwrap_or(usual_port))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -324,6 +426,28 @@ mod tests {
             kept((1143, (false, false)), (993, (true, false))),
             (true, false)
         );
+    }
+
+    #[test]
+    fn a_server_is_shown_with_its_port_and_security() {
+        let account = json!({
+            "provider": "outlook", "auth_type": "outlook_oauth",
+            "imap_host": "outlook.office365.com",
+            "smtp_host": "smtp.office365.com", "smtp_port": 587,
+            "smtp_tls": false, "smtp_starttls": true,
+        });
+        let imap = |account| address(account, ["imap_host", "imap_port", "tls", "starttls"], 993);
+        assert_eq!(imap(&account), "outlook.office365.com:993 (TLS)");
+        let keys = ["smtp_host", "smtp_port", "smtp_tls", "smtp_starttls"];
+        assert_eq!(
+            address(&account, keys, 465),
+            "smtp.office365.com:587 (STARTTLS)"
+        );
+        let open = json!({ "imap_host": "a.test", "imap_port": 143, "tls": false });
+        assert_eq!(imap(&open), "a.test:143 (None)");
+        assert_eq!(signs_in_with(&account), Some("Microsoft"));
+        let typed = json!({ "provider": "gmail", "auth_type": "password" });
+        assert_eq!(signs_in_with(&typed), None);
     }
 
     #[test]

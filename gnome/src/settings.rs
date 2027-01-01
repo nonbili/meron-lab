@@ -397,6 +397,12 @@ const SETTINGS_INDEX: &[(&str, Msg, Msg, &str)] = &[
     (
         "messages",
         msg("settings.sections.messages"),
+        msg("settings.appearance.conversationFooterButtons"),
+        "footer bottom actions reply archive delete move",
+    ),
+    (
+        "messages",
+        msg("settings.sections.messages"),
         msg("settings.appearance.messageTextSize"),
         "font scale typography zoom size",
     ),
@@ -427,6 +433,12 @@ const SETTINGS_INDEX: &[(&str, Msg, Msg, &str)] = &[
     (
         "composer",
         msg("settings.sections.composer"),
+        msg("settings.composer.defaultReply"),
+        "reply all everyone recipients quick compose",
+    ),
+    (
+        "composer",
+        msg("settings.sections.composer"),
         msg("settings.composer.quoteReplies"),
         "reply writing quote compose",
     ),
@@ -435,6 +447,12 @@ const SETTINGS_INDEX: &[(&str, Msg, Msg, &str)] = &[
         msg("settings.sections.composer"),
         msg("settings.composer.sendMessageWith"),
         "enter ctrl shortcut send compose",
+    ),
+    (
+        "composer",
+        msg("settings.sections.composer"),
+        msg("settings.composer.format"),
+        "html rich plain text formatting writing compose",
     ),
     (
         "composer",
@@ -815,6 +833,8 @@ impl Window {
                     && (title != msg("settings.updates.autoCheck") || self.updates.supported())
                     && (title != msg("settings.appearance.monochromeTrayIcon")
                         || self.tray.is_hosted())
+                    && (title != msg("settings.appearance.conversationFooterButtons")
+                        || self.prefs.footer() == "actions")
             })
     }
 

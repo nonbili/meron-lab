@@ -6,6 +6,7 @@ use super::reader::{MailThread, Redraw, recipients_line, round_button, sender_na
 use super::{Window, label, str_of};
 use crate::attachments::{Attached, Attachments, WeakAttachments};
 use crate::compose::{Draft, Opening};
+use crate::compose_defaults::Defaults;
 use crate::drafts::{Keeper, Saved, Writing, Written};
 use crate::{fold, hotkeys};
 use adw::prelude::*;
@@ -52,15 +53,16 @@ struct ReplyBox {
     files: RefCell<Option<WeakAttachments>>,
     /// Whether the user chose whom to copy in, or whether to encrypt.
     chosen: RefCell<Option<Box<dyn Fn() -> bool>>>,
-    /// What it answers the conversation with, whom Reply All would add to it
-    /// included. None while it answers a message chosen.
+    /// What it answers the conversation with, whom Reply All would add to it,
+    /// whether it does from the start, and the account's defaults. None while
+    /// it answers a message chosen.
     answers: RefCell<Option<Answers>>,
     /// The same for the conversation as it is now.
     now: Box<dyn Fn() -> Option<Answers>>,
     make: MakeReply,
 }
 
-type Answers = (Draft, Vec<String>);
+type Answers = (Draft, Vec<String>, bool, Defaults);
 
 impl ReplyBox {
     /// Answer `chosen`, or the conversation, with what is written already.
@@ -101,6 +103,68 @@ impl ReplyBox {
     }
 }
 
+/// `reply` with the `added` copied in, and then whom the account's defaults
+/// copy in.
+fn addressed(reply: &Draft, added: &[String], defaults: &Defaults) -> Draft {
+    let mut draft = Draft {
+        cc: crate::compose::cc_with(&reply.cc, added),
+        ..reply.clone()
+    };
+    defaults.add_to(&mut draft);
+    draft
+}
+
+/// Whom a quick reply copies in, of those Reply All would add to it.
+pub(super) struct Copies {
+    /// Everyone it would add.
+    pub extras: Vec<String>,
+    /// Whether it starts with all of them, as set for every reply.
+    all: bool,
+    now: RefCell<Vec<String>>,
+    /// The user said whom, rather than the setting.
+    picked: Cell<bool>,
+}
+
+impl Copies {
+    fn new(extras: Vec<String>, all: bool) -> Copies {
+        let now = if all { extras.clone() } else { Vec::new() };
+        Copies {
+            extras,
+            all,
+            now: RefCell::new(now),
+            picked: Cell::new(false),
+        }
+    }
+
+    pub fn now(&self) -> Vec<String> {
+        self.now.borrow().clone()
+    }
+
+    pub fn has(&self, entry: &String) -> bool {
+        self.now.borrow().contains(entry)
+    }
+
+    pub fn add(&self, entry: &String) {
+        if !self.has(entry) {
+            self.now.borrow_mut().push(entry.clone());
+        }
+        self.picked.set(true);
+    }
+
+    /// Everyone, as Reply All, or nobody, as Reply.
+    pub fn set_all(&self, all: bool) {
+        let now = if all { self.extras.clone() } else { Vec::new() };
+        self.now.replace(now);
+        self.picked.set(true);
+    }
+
+    /// As the next reply starts.
+    pub fn start_over(&self) {
+        self.set_all(self.all);
+        self.picked.set(false);
+    }
+}
+
 /// Marks a quick reply with words or files in it.
 const UNSENT: &str = "unsent";
 
@@ -133,6 +197,13 @@ impl Window {
             .unwrap_or_default()
     }
 
+    /// What the account's messages start with.
+    fn compose_defaults(&self, account: &str) -> Defaults {
+        self.account(account)
+            .map(|account| Defaults::of(&account))
+            .unwrap_or_default()
+    }
+
     /// The quick reply's place, the action by which a message's menu has it
     /// answer that message rather than the conversation, and what gives its
     /// attachments while it is shown.
@@ -158,7 +229,9 @@ impl Window {
                 move || {
                     let (w, messages) = (w.upgrade()?, messages.upgrade()?);
                     let messages = messages.borrow();
-                    Some(w.answer_conversation(&account, &messages, &subject))
+                    let (draft, extras) = w.answer_conversation(&account, &messages, &subject);
+                    let all = w.prefs.replies_to_all();
+                    Some((draft, extras, all, w.compose_defaults(&account)))
                 }
             };
             Rc::new(ReplyBox {
@@ -177,8 +250,12 @@ impl Window {
                         None => (this.now)(),
                     };
                     this.answers.replace(answers.clone());
-                    let (mut draft, extras) = match (chosen, answers) {
-                        (Some(message), _) => w.answer_to(&account, message, &subject),
+                    let (mut draft, extras, all, defaults) = match (chosen, answers) {
+                        (Some(message), _) => {
+                            let (draft, extras) = w.answer_to(&account, message, &subject);
+                            // Chosen with its Reply, not Reply All.
+                            (draft, extras, false, w.compose_defaults(&account))
+                        }
                         (None, Some(answers)) => answers,
                         (None, None) => return,
                     };
@@ -190,7 +267,8 @@ impl Window {
                             || !begun.is_blank()
                             || !matches!(w.prefs.footer(), "actions" | "none"),
                     );
-                    let card = w.quick_reply(&draft, extras, begun, chosen, this, &ids);
+                    let card =
+                        w.quick_reply(&draft, (extras, all), defaults, begun, chosen, this, &ids);
                     while let Some(old) = place.first_child() {
                         place.remove(&old);
                     }
@@ -257,12 +335,14 @@ impl Window {
 
     /// Meron's quick reply: write below the conversation and send, with the
     /// full editor a click away. `chosen` is the message it answers, if not the
-    /// conversation, and `begun` what is written already.
+    /// conversation, and `begun` what is written already. `extras` are whom
+    /// Reply All would add, and whether it does from the start.
     #[allow(clippy::too_many_arguments)]
     fn quick_reply(
         self: &Rc<Self>,
         reply: &Draft,
-        extras: Vec<String>,
+        (mut extras, all): (Vec<String>, bool),
+        defaults: Defaults,
         begun: Begun,
         chosen: Option<&Value>,
         place: &Rc<ReplyBox>,
@@ -334,8 +414,16 @@ impl Window {
         for button in [&attach, &send] {
             button.set_valign(gtk::Align::Center);
         }
-        // Whom Reply all would add, copied in from the recipients' line.
-        let added: Rc<RefCell<Vec<String>>> = Rc::default();
+        // Whom Reply all would add, copied in from the recipients' line: not
+        // anyone the account's defaults reach already.
+        let usual = addressed(reply, &[], &defaults);
+        extras.retain(|entry| !usual.goes_to(entry));
+        let copies = Rc::new(Copies::new(extras, all));
+        // The reply with everyone it goes to, as it is shown and sent.
+        let whole = {
+            let (reply, copies) = (reply.clone(), copies.clone());
+            Rc::new(move || addressed(&reply, &copies.now(), &defaults))
+        };
         let identities = {
             let accounts = self.accounts.borrow();
             let account = self.account(&reply.account);
@@ -414,17 +502,15 @@ impl Window {
 
         // Encrypted when what it answers was, or everyone has a key.
         let lock = {
-            let (reply, added) = (reply.clone(), added.clone());
-            let sent_from = sent_from.clone();
-            Lock::new(self, reply.secrecy.clone(), move || Route {
-                account: reply.account.clone(),
-                from: sent_from(),
-                to: vec![
-                    reply.to.clone(),
-                    crate::compose::cc_with(&reply.cc, &added.borrow()),
-                    reply.bcc.clone(),
-                ],
-                in_reply_to: reply.in_reply_to.clone(),
+            let (whole, sent_from) = (whole.clone(), sent_from.clone());
+            Lock::new(self, reply.secrecy.clone(), move || {
+                let reply = whole();
+                Route {
+                    account: reply.account,
+                    from: sent_from(),
+                    to: vec![reply.to, reply.cc, reply.bcc],
+                    in_reply_to: reply.in_reply_to,
+                }
             })
         };
 
@@ -456,7 +542,7 @@ impl Window {
         let written = {
             let (buffer, files) = (buffer.clone(), attachments.clone());
             let lock = lock.clone();
-            let (reply, added) = (reply.clone(), added.clone());
+            let whole = whole.clone();
             let signs = signs.downgrade();
             let sent_from = sent_from.clone();
             move || {
@@ -467,6 +553,7 @@ impl Window {
                     .to_string();
                 let files = files.files();
                 let blank = text.trim().is_empty() && files.is_empty();
+                let reply = whole();
                 let draft = Draft {
                     from: sent_from(),
                     body: if blank {
@@ -479,13 +566,12 @@ impl Window {
                     },
                     quote: String::new(),
                     attachments: files,
-                    cc: crate::compose::cc_with(&reply.cc, &added.borrow()),
                     secrecy: if blank {
                         Secrecy::default()
                     } else {
                         lock.secrecy()
                     },
-                    ..reply.clone()
+                    ..reply
                 };
                 Written { draft, blank }
             }
@@ -534,7 +620,7 @@ impl Window {
         self.look_after(looked_after.clone());
 
         let (recipients, plain_again) =
-            recipients_line(reply, extras, added.clone(), full.clone(), &lock).unzip();
+            recipients_line(move || whole(), copies.clone(), full.clone(), &lock).unzip();
 
         let (sender, usual_sender) = {
             let (lock, on_choice) = (lock.clone(), can_send.clone());
@@ -554,7 +640,7 @@ impl Window {
         // The draft moves to a tab of its own, as Meron's full editor does.
         let (w, draft) = (self.clone(), reply.clone());
         let (moving, moving_files) = (buffer.clone(), attachments.clone());
-        let moving_added = added.clone();
+        let moving_copies = copies.clone();
         let moved_plain = plain_again.clone();
         let (moving_slot, starting) = (slot.clone(), new_keeper.clone());
         let moving_lock = lock.clone();
@@ -576,7 +662,8 @@ impl Window {
                     from: sent_from(),
                     body,
                     attachments: moving_files.files(),
-                    cc: crate::compose::cc_with(&draft.cc, &moving_added.borrow()),
+                    // The editor adds the account's defaults itself.
+                    cc: crate::compose::cc_with(&draft.cc, &moving_copies.now()),
                     secrecy: moving_lock.secrecy(),
                     ..draft.clone()
                 },
@@ -596,7 +683,7 @@ impl Window {
                     signs.set_active(true);
                 }
                 moving_files.clear();
-                // Whom it copied in went with it: the next reply starts plain.
+                // Whom it copied in went with it: the next reply starts anew.
                 if let Some(plain_again) = &moved_plain {
                     plain_again();
                 }
@@ -661,9 +748,9 @@ impl Window {
             })
         };
         place.take.replace(Some(take));
-        let (copied, locked) = (added.clone(), Rc::downgrade(&lock));
+        let (copied, locked) = (copies.clone(), Rc::downgrade(&lock));
         place.chosen.replace(Some(Box::new(move || {
-            !copied.borrow().is_empty() || locked.upgrade().is_some_and(|lock| lock.is_chosen())
+            copied.picked.get() || locked.upgrade().is_some_and(|lock| lock.is_chosen())
         })));
         let do_send = move |at: Option<i64>| {
             let (Some(button), Some(writing)) = (button.upgrade(), writing.upgrade()) else {
@@ -786,7 +873,7 @@ impl Window {
                 if let Some(signs) = signs.upgrade() {
                     signs.set_active(true);
                 }
-                // The next reply starts as a plain one, as in Meron.
+                // The next reply goes to whom it usually does, as in Meron.
                 if let Some(plain_again) = &plain_again {
                     plain_again();
                 }
@@ -1121,6 +1208,59 @@ pub fn in_empty_reply(widget: &gtk::Widget) -> bool {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn a_reply_to_everyone_can_be_one_to_the_sender_alone() {
+        let extras = vec!["bo@b.test".to_string(), "cy@b.test".to_string()];
+        let copies = Copies::new(extras.clone(), true);
+        assert_eq!(copies.now(), extras);
+        assert!(!copies.picked.get());
+        copies.set_all(false);
+        assert!(copies.now().is_empty() && copies.picked.get());
+        // Only that one reply.
+        copies.start_over();
+        assert_eq!(copies.now(), extras);
+        assert!(!copies.picked.get());
+    }
+
+    #[test]
+    fn a_reply_to_the_sender_copies_in_who_is_picked() {
+        let extras = vec!["bo@b.test".to_string(), "cy@b.test".to_string()];
+        let copies = Copies::new(extras.clone(), false);
+        assert!(copies.now().is_empty());
+        copies.add(&extras[1]);
+        copies.add(&extras[1]);
+        assert_eq!(copies.now(), extras[1..]);
+        assert!(copies.picked.get() && !copies.has(&extras[0]));
+        copies.set_all(true);
+        assert_eq!(copies.now(), extras);
+        copies.start_over();
+        assert!(copies.now().is_empty());
+    }
+
+    #[test]
+    fn a_reply_copies_in_whom_the_account_always_does() {
+        let account = json!({ "compose_defaults": {
+            "reply_to": "team@a.test",
+            "cc": "Records <records@a.test>, bo@b.test",
+            "bcc": "archive@a.test, dee@b.test",
+        }});
+        let reply = Draft {
+            cc: "cy@b.test".into(),
+            ..Draft::to("Bo <BO@b.test>")
+        };
+        let defaults = Defaults::of(&account);
+        let plain = addressed(&reply, &[], &defaults);
+        assert_eq!(plain.to, "Bo <BO@b.test>");
+        assert_eq!(plain.cc, "cy@b.test, Records <records@a.test>");
+        assert_eq!(plain.bcc, "archive@a.test, dee@b.test");
+        assert_eq!(plain.reply_to, "team@a.test");
+        // Those Reply All would add, one hidden from the rest excepted.
+        assert!(plain.goes_to("Dee <DEE@b.test>") && !plain.goes_to("eve@b.test"));
+        let wide = addressed(&reply, &["eve@b.test".into()], &defaults);
+        assert_eq!(wide.cc, "cy@b.test, eve@b.test, Records <records@a.test>");
+        assert_eq!(addressed(&reply, &[], &Defaults::default()), reply);
+    }
 
     #[test]
     fn a_reply_offers_every_address_of_its_account() {

@@ -547,6 +547,7 @@ impl Window {
                 keeper: Some(reply.keeper.clone()),
                 // In its text already.
                 signed: true,
+                addressed: true,
                 formatted: false,
             },
         );

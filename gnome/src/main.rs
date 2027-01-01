@@ -47,6 +47,7 @@ mod chats;
 mod chips;
 mod column_fold;
 mod compose;
+mod compose_defaults;
 mod connection;
 mod contact_accounts;
 mod contacts;

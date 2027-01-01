@@ -3,6 +3,7 @@
 
 use super::attachments::{Attached, Attachments, Drags, drop_area};
 use super::chips::{Chips, Fields};
+use super::compose_defaults::{Added, Defaults, default_from};
 use super::drafts::{Keeper, Saved, Writing, Written};
 use super::i18n::{because, plain, send_with, t, tf};
 use super::lock::{Guard, Lock, Route, Secrecy};
@@ -12,7 +13,7 @@ use chrono::{Local, TimeZone};
 use gtk::glib;
 use serde_json::{Value, json};
 use std::cell::{Cell, RefCell};
-use std::rc::Rc;
+use std::rc::{Rc, Weak};
 
 /// Marks a forwarded message in the body, as Meron's other apps write it.
 pub const FORWARDED_MESSAGE_MARKER: &str = "---------- Forwarded message ---------";
@@ -27,6 +28,8 @@ pub struct Draft {
     pub to: String,
     pub cc: String,
     pub bcc: String,
+    /// Where answers to it go; empty for the address it goes out from.
+    pub reply_to: String,
     pub subject: String,
     pub body: String,
     /// What keeps a reply in its conversation for every mail app.
@@ -53,6 +56,9 @@ pub struct Opening {
     pub keeper: Option<Rc<Keeper>>,
     /// Its text is whole: no signature is added.
     pub signed: bool,
+    /// Whom it goes to, and from which address, is as it was left: nothing of
+    /// its account's defaults is added.
+    pub addressed: bool,
     /// It has formatting, which editing it here drops.
     pub formatted: bool,
 }
@@ -114,6 +120,15 @@ impl Draft {
         }
     }
 
+    /// Whether it goes to the address of `entry`.
+    pub fn goes_to(&self, entry: &str) -> bool {
+        let address = bare_address(entry);
+        [&self.to, &self.cc, &self.bcc]
+            .iter()
+            .flat_map(|list| split_addresses(list))
+            .any(|entry| bare_address(&entry) == address)
+    }
+
     /// What the core's `send` takes. The core fills in the sender's address
     /// and name from the account.
     pub fn send_params(&self) -> Value {
@@ -123,6 +138,7 @@ impl Draft {
             "to": self.to,
             "cc": self.cc,
             "bcc": self.bcc,
+            "reply_to": self.reply_to,
             "subject": self.subject,
             "body": self.body,
             "in_reply_to": self.in_reply_to,
@@ -236,8 +252,8 @@ pub fn reply_target(messages: &[Value]) -> Option<&Value> {
 }
 
 /// The alias of `account` a reply to the conversation goes out from: the one
-/// it was last written from, else the one it was sent to. Empty for the
-/// account's own address.
+/// it was last written from, else the one it was sent to, else the account's
+/// default. Empty for the account's own address.
 pub fn answering_alias(account: &Value, messages: &[Value]) -> String {
     let own = str_of(account, "email").to_lowercase();
     let aliases: Vec<String> = account["aliases"]
@@ -266,7 +282,7 @@ pub fn answering_alias(account: &Value, messages: &[Value]) -> String {
         return alias(&from).filter(|_| from != own).unwrap_or_default();
     }
     let Some(target) = reply_target(messages) else {
-        return String::new();
+        return default_from(account);
     };
     let reached: Vec<String> =
         split_addresses(&format!("{}, {}", text(target, "to"), text(target, "cc")))
@@ -276,9 +292,39 @@ pub fn answering_alias(account: &Value, messages: &[Value]) -> String {
     if reached.contains(&own) {
         return String::new();
     }
-    reached
-        .iter()
-        .find_map(|address| alias(address))
+    if let Some(alias) = reached.iter().find_map(|address| alias(address)) {
+        return alias;
+    }
+    // Else the only one at a domain it was sent to.
+    let domain = |address: &str| {
+        let (_, domain) = address.rsplit_once('@')?;
+        Some(domain.trim().to_lowercase()).filter(|domain| !domain.is_empty())
+    };
+    let domains: Vec<String> = reached.iter().filter_map(|to| domain(to)).collect();
+    let mut near: Vec<String> = Vec::new();
+    for address in std::iter::once(&own).chain(&aliases) {
+        if domain(address).is_some_and(|domain| domains.contains(&domain))
+            && !near.iter().any(|known| known.eq_ignore_ascii_case(address))
+        {
+            near.push(address.clone());
+        }
+    }
+    match &near[..] {
+        [only] if *only == own => String::new(),
+        [only] => only.clone(),
+        _ => default_from(account),
+    }
+}
+
+/// The address of `account` a copy of `message` goes out from: the one it was
+/// sent from, when that is one of the account's, its own spelled out. Else
+/// empty, for the account's default.
+pub fn sent_from(account: &Value, message: &Value) -> String {
+    let from = bare_address(&text(message, "from_addr"));
+    let aliases = account["aliases"].as_array().into_iter().flatten();
+    std::iter::once(str_of(account, "email"))
+        .chain(aliases.map(|alias| str_of(alias, "email")))
+        .find(|address| !address.is_empty() && address.eq_ignore_ascii_case(&from))
         .unwrap_or_default()
 }
 
@@ -533,7 +579,7 @@ pub fn reply_quote(messages: &[Value]) -> String {
     else {
         return String::new();
     };
-    let body = text(message, "body");
+    let body = body_of(message);
     if body.trim().is_empty() {
         return String::new();
     }
@@ -605,7 +651,17 @@ pub fn with_quote(written: &str, quote: &str) -> String {
 }
 
 fn forwarded_body(message: &Value) -> String {
-    format!("{}{}", forwarded_head(message), text(message, "body"))
+    format!("{}{}", forwarded_head(message), body_of(message))
+}
+
+/// A message's text: its HTML's, where it came with none of its own.
+fn body_of(message: &Value) -> String {
+    let body = text(message, "body");
+    if body.trim().is_empty() {
+        super::rich::text_of_mail(&text(message, "body_html"))
+    } else {
+        body
+    }
 }
 
 /// What says of a forwarded message whose it was, over its text.
@@ -743,14 +799,17 @@ impl Window {
             Mailbox::Account { id, .. } => id.clone(),
             _ => String::new(),
         };
-        let chosen = senders
-            .iter()
-            .position(|sender| {
-                sender.account == draft.account && sender.from.eq_ignore_ascii_case(&draft.from)
-            })
-            .or_else(|| senders.iter().position(|s| s.account == draft.account))
-            .or_else(|| senders.iter().position(|s| s.account == shown))
-            .unwrap_or(0);
+        let chosen = first_sender(&accounts, &senders, &draft, &shown, opening.addressed);
+        let defaults_of = {
+            let accounts = accounts.clone();
+            move |id: &str| {
+                let account = accounts.iter().find(|account| str_of(account, "id") == id);
+                account.map(Defaults::of).unwrap_or_default()
+            }
+        };
+        let defaults = defaults_of(&senders[chosen].account);
+        let added = (!opening.addressed).then(|| defaults.add_to(&mut draft));
+        let added = Rc::new(RefCell::new(added));
         let from = gtk::DropDown::from_strings(&names);
         from.set_selected(chosen as u32);
         from.set_halign(gtk::Align::Start);
@@ -770,8 +829,8 @@ impl Window {
         from.set_factory(Some(&shortened));
 
         let together = Rc::<Fields>::default();
-        let [to, cc, bcc] =
-            [&draft.to, &draft.cc, &draft.bcc].map(|list| Chips::new(list, &together));
+        let [to, cc, bcc, reply_to] = [&draft.to, &draft.cc, &draft.bcc, &draft.reply_to]
+            .map(|list| Chips::new(list, &together));
         let subject = gtk::Entry::builder().has_frame(false).hexpand(true).build();
         let copies = gtk::ToggleButton::builder()
             .valign(gtk::Align::Start)
@@ -860,6 +919,15 @@ impl Window {
                 .sync_create()
                 .build();
         }
+        // For a message that has one, or whose account sets one. Once shown it
+        // stays, so clearing it doesn't take the field away.
+        let reply_to_row = row(
+            t("chat.replyTo"),
+            reply_to.widget().upcast_ref(),
+            reply_to.entry.upcast_ref(),
+        );
+        reply_to_row
+            .set_visible(!draft.reply_to.trim().is_empty() || !defaults.reply_to.trim().is_empty());
         let first = Rc::downgrade(&cc);
         copies.connect_clicked(move |copies| {
             if let Some(cc) = first.upgrade().filter(|_| copies.is_active()) {
@@ -992,8 +1060,16 @@ impl Window {
         );
         body.buffer().set_text(whole);
         // Formatted as the account's mail is read, as in Meron. It goes out
-        // so only once there is formatting in it.
-        rich.set_on(draft.rich.is_some() || senders[chosen].formats);
+        // so only once there is formatting in it. The format set for all mail
+        // comes first, but for formatting that is there already.
+        rich.set_on(
+            draft.rich.is_some()
+                || match self.prefs.format() {
+                    "rich" => true,
+                    "plain" => false,
+                    _ => senders[chosen].formats,
+                },
+        );
         rich.show(
             draft.rich.as_deref().unwrap_or_default(),
             moved_down(&draft.body, whole),
@@ -1033,7 +1109,7 @@ impl Window {
             "document-edit-symbolic",
         );
 
-        for field in [&to, &cc, &bcc] {
+        for field in [&to, &cc, &bcc, &reply_to] {
             let (from, senders) = (from.downgrade(), senders.clone());
             let taking = Rc::downgrade(field);
             let accept: crate::recipients::Accept = Box::new(move |text| {
@@ -1067,18 +1143,19 @@ impl Window {
         });
         // The message as its fields have it now.
         let written = {
-            let (from, to, cc, bcc, subject, buffer) = (
+            let (from, to, cc, bcc, reply_to, subject, buffer) = (
                 from.clone(),
                 to.clone(),
                 cc.clone(),
                 bcc.clone(),
+                reply_to.clone(),
                 subject.clone(),
                 body.buffer(),
             );
             let (files, signed) = (attachments.clone(), signed.clone());
             let lock = lock.clone();
             let rich = rich.clone();
-            let senders = senders.clone();
+            let (senders, added) = (senders.clone(), added.clone());
             let (answers, quote) = (draft.answers, draft.quote.clone());
             let (in_reply_to, references, extra) = (
                 draft.in_reply_to.clone(),
@@ -1093,6 +1170,7 @@ impl Window {
                     to: to.text(),
                     cc: cc.text(),
                     bcc: bcc.text(),
+                    reply_to: reply_to.text(),
                     subject: subject.text().to_string(),
                     body: buffer
                         .text(&buffer.start_iter(), &buffer.end_iter(), false)
@@ -1110,9 +1188,13 @@ impl Window {
                 // The quote alone is nothing written either.
                 let text = draft.body.trim();
                 let text = text.strip_suffix(quote.trim()).unwrap_or(text).trim();
-                let addressed = [&draft.to, &draft.cc, &draft.bcc, &draft.subject]
-                    .iter()
-                    .any(|field| !field.trim().is_empty());
+                // Nor is what the account's defaults put there.
+                let addressed = !draft.subject.trim().is_empty()
+                    || !added
+                        .borrow()
+                        .as_ref()
+                        .unwrap_or(&Added::default())
+                        .is_all_of(&draft);
                 // A reply is addressed from the start.
                 let blank = (text.is_empty()
                     || text == signed.borrow().as_deref().unwrap_or_default().trim())
@@ -1235,7 +1317,7 @@ impl Window {
                         return unlock();
                     }
                     if !w
-                        .sure_of_recipients(&[&draft.to, &draft.cc, &draft.bcc])
+                        .sure_of_recipients(&[&draft.to, &draft.cc, &draft.bcc, &draft.reply_to])
                         .await
                     {
                         return unlock();
@@ -1363,7 +1445,7 @@ impl Window {
 
         let weak = Rc::downgrade(&lock);
         from.connect_selected_notify(move |_| reroute(&weak));
-        for row in [&to, &cc, &bcc] {
+        for row in [&to, &cc, &bcc, &reply_to] {
             row.connect_changed(changed.clone());
         }
         let on_subject = changed.clone();
@@ -1377,12 +1459,47 @@ impl Window {
         let w = Rc::downgrade(self);
         let buffer = body.buffer();
         let chosen = Rc::downgrade(&keeper);
+        let fields = [&to, &cc, &bcc, &reply_to].map(Rc::downgrade);
+        let (reply_to_row, together) = (reply_to_row.downgrade(), Rc::downgrade(&together));
+        let last = RefCell::new(senders[from.selected() as usize].account.clone());
         from.connect_selected_notify(move |from| {
             if let Some(keeper) = chosen.upgrade() {
                 keeper.release();
             }
             let Some(w) = w.upgrade() else { return };
             let account = &senders[from.selected() as usize].account;
+            // And has defaults of its own. Put in once that is settled: each
+            // change has the message read.
+            let mut trades = None;
+            if last.replace(account.clone()) != *account
+                && let Some(added) = &mut *added.borrow_mut()
+                && let [Some(to), Some(cc), Some(bcc), Some(reply_to)] =
+                    fields.each_ref().map(Weak::upgrade)
+            {
+                let defaults = defaults_of(account);
+                let mut traded = Draft {
+                    to: to.text(),
+                    cc: cc.text(),
+                    bcc: bcc.text(),
+                    reply_to: reply_to.text(),
+                    ..Draft::default()
+                };
+                added.trade(&defaults, &mut traded);
+                trades = Some((traded, [cc, bcc, reply_to], defaults));
+            }
+            if let Some((traded, [cc, bcc, reply_to], defaults)) = trades {
+                cc.replace(&traded.cc);
+                bcc.replace(&traded.bcc);
+                reply_to.replace(&traded.reply_to);
+                if let Some(together) = together.upgrade() {
+                    together.start_over();
+                }
+                if let Some(row) = reply_to_row.upgrade() {
+                    let has = [&traded.reply_to, &defaults.reply_to];
+                    let has = has.iter().any(|list| !list.trim().is_empty());
+                    row.set_visible(row.is_visible() || has);
+                }
+            }
             let next = w.signature_of(account);
             let text = buffer.text(&buffer.start_iter(), &buffer.end_iter(), false);
             let old = signed.borrow().clone();
@@ -1507,6 +1624,38 @@ fn senders(accounts: &[Value]) -> Vec<Sender> {
     senders
 }
 
+/// Which of `senders` a message opens with: the one it says, in the account it
+/// says, else in the one `shown`, else in the first. New mail that says none,
+/// forwards included, has its account's default. A reply does say: empty is
+/// the account's own address, which the mail it answers was sent to.
+fn first_sender(
+    accounts: &[Value],
+    senders: &[Sender],
+    draft: &Draft,
+    shown: &str,
+    addressed: bool,
+) -> usize {
+    let has = |id: &str| accounts.iter().any(|account| str_of(account, "id") == id);
+    let account = [draft.account.as_str(), shown]
+        .into_iter()
+        .find(|id| !id.is_empty() && has(id))
+        .map_or_else(|| senders[0].account.clone(), str::to_string);
+    // One picked for an account that can't send is not this one's.
+    let says = account == draft.account && (addressed || draft.answers || !draft.from.is_empty());
+    let from = if says {
+        draft.from.clone()
+    } else {
+        let known = accounts.iter().find(|known| str_of(known, "id") == account);
+        known.map(default_from).unwrap_or_default()
+    };
+    let find = |from: &str| {
+        senders
+            .iter()
+            .position(|one| one.account == account && one.from.eq_ignore_ascii_case(from))
+    };
+    find(&from).or_else(|| find("")).unwrap_or(0)
+}
+
 /// Who a send missed, apart from who may have it already: sending those
 /// again could deliver a duplicate.
 fn undelivered_warning(result: &Value) -> Option<String> {
@@ -1563,6 +1712,92 @@ mod tests {
         // Not one that hasn't been sent.
         let unsent = json!({ "outgoing": true, "unsent": true, "from_addr": "desk@a.test" });
         assert_eq!(alias(&[to("sales@a.test"), unsent]), "Sales@a.test");
+    }
+
+    #[test]
+    fn a_reply_to_no_address_of_the_account_goes_out_from_its_default() {
+        let account = |aliases: &[&str]| {
+            let aliases: Vec<Value> = aliases.iter().map(|a| json!({ "email": a })).collect();
+            json!({
+                "email": "ann@a.test",
+                "aliases": aliases,
+                "compose_defaults": { "from": "desk@a.test" },
+            })
+        };
+        let to = |to: &str| [json!({ "to": to, "outgoing": false })];
+        let two = account(&["desk@a.test", "ann@b.test"]);
+        assert_eq!(answering_alias(&two, &to("list@c.test")), "desk@a.test");
+        assert_eq!(answering_alias(&two, &to("ann@a.test")), "");
+        // The only one at a domain it went to, unless there are more.
+        assert_eq!(answering_alias(&two, &to("all@B.test")), "ann@b.test");
+        assert_eq!(answering_alias(&two, &to("all@a.test")), "desk@a.test");
+        let one = json!({ "email": "ann@a.test", "aliases": [{ "email": "x@b.test" }],
+            "compose_defaults": { "from": "x@b.test" } });
+        assert_eq!(answering_alias(&one, &to("all@a.test")), "");
+    }
+
+    #[test]
+    fn a_message_opens_with_the_address_it_is_to_go_out_from() {
+        let accounts = [
+            json!({ "id": "ann", "email": "ann@a.test", "aliases": [{ "email": "desk@a.test" }],
+                "compose_defaults": { "from": "desk@a.test" } }),
+            json!({ "id": "bo", "email": "bo@b.test", "aliases": [{ "email": "x@b.test" }] }),
+        ];
+        let senders = senders(&accounts);
+        let opens = |account: &str, from: &str, answers, shown: &str, addressed| {
+            let draft = Draft {
+                account: account.into(),
+                from: from.into(),
+                answers,
+                ..Draft::default()
+            };
+            let sender = &senders[first_sender(&accounts, &senders, &draft, shown, addressed)];
+            (sender.account.clone(), sender.from.clone())
+        };
+        let is = |account: &str, from: &str| (account.to_string(), from.to_string());
+        // New mail, where nothing says otherwise.
+        assert_eq!(opens("", "", false, "", false), is("ann", "desk@a.test"));
+        assert_eq!(opens("", "", false, "bo", false), is("bo", ""));
+        assert_eq!(
+            opens("ann", "", false, "bo", false),
+            is("ann", "desk@a.test")
+        );
+        // The account's own, spelled out.
+        assert_eq!(opens("ann", "ann@a.test", false, "", false), is("ann", ""));
+        // A reply to what came to its own address, and a draft left with it.
+        assert_eq!(opens("ann", "", true, "", false), is("ann", ""));
+        assert_eq!(opens("ann", "", false, "", true), is("ann", ""));
+        assert_eq!(
+            opens("bo", "X@b.test", true, "", false),
+            is("bo", "x@b.test")
+        );
+        // An account that can't send, and an alias that is gone.
+        assert_eq!(
+            opens("cy", "c@c.test", true, "", false),
+            is("ann", "desk@a.test")
+        );
+        assert_eq!(opens("bo", "gone@b.test", true, "", false), is("bo", ""));
+    }
+
+    #[test]
+    fn a_copy_goes_out_from_where_the_message_did() {
+        let account = json!({ "email": "Ann@a.test", "aliases": [{ "email": "desk@a.test" }] });
+        let from = |from: &str| sent_from(&account, &json!({ "from_addr": from }));
+        assert_eq!(from("ann@A.test"), "Ann@a.test");
+        assert_eq!(from("DESK@a.test"), "desk@a.test");
+        assert_eq!(from("bo@b.test"), "");
+        assert_eq!(from(""), "");
+    }
+
+    #[test]
+    fn a_mail_of_html_alone_is_quoted_and_forwarded_with_its_text() {
+        let message = json!({
+            "id": "m", "from_addr": "bo@b.test", "subject": "Plans", "date": 0,
+            "body": " \n", "body_html": "<p>Only <b>in HTML</b></p>", "outgoing": false,
+        });
+        let messages = [message];
+        assert!(reply_quote(&messages).ends_with("> Only in HTML"));
+        assert!(forwarded_body(&messages[0]).ends_with("\n\nOnly in HTML"));
     }
 
     #[test]

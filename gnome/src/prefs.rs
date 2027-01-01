@@ -14,6 +14,8 @@ use std::rc::Rc;
 pub const READ_AFTER: &str = "mark_as_read_after";
 pub const QUOTE: &str = "quote_replies";
 pub const SEND_KEY: &str = "send_shortcut";
+pub const DEFAULT_REPLY: &str = "default_reply";
+pub const FORMAT: &str = "compose_format";
 pub const SUGGEST: &str = "suggest_contacts_from";
 pub const QUIET_HOURS: &str = "quiet_hours";
 pub const CODES: &str = "detect_one_time_codes";
@@ -46,6 +48,7 @@ pub const FIRST_DAY: &str = "first_day_of_week";
 
 pub const LAYOUT: &str = "conversation_layout";
 pub const TOOLBAR: &str = "conversation_toolbar";
+pub const FOOTER_ACTIONS: &str = "conversation_footer_actions";
 
 const KEYS: &[&str] = &[
     crate::i18n::LANGUAGE,
@@ -56,6 +59,8 @@ const KEYS: &[&str] = &[
     READ_AFTER,
     QUOTE,
     SEND_KEY,
+    DEFAULT_REPLY,
+    FORMAT,
     SUGGEST,
     QUIET_HOURS,
     CODES,
@@ -82,16 +87,18 @@ const KEYS: &[&str] = &[
     LOCAL_CALENDAR,
     LAYOUT,
     TOOLBAR,
+    FOOTER_ACTIONS,
     crate::views::VIEWS,
     crate::rail_order::ORDER,
 ];
 
 /// What can stand at the top of a conversation, by Meron's names, in the
 /// order those that don't are listed.
-const TOOLS: [(&str, Msg); 9] = [
+const TOOLS: [(&str, Msg); 10] = [
     ("archive", msg("notification.actionArchive")),
     ("spam", msg("threads.actions.markAsSpam")),
     ("delete", msg("buttons.delete")),
+    ("unread", msg("threads.actions.markAsUnread")),
     ("tasks", msg("tasks.addFromMessage")),
     ("star", msg("chat.star")),
     ("print", msg("chat.actions.print")),
@@ -100,9 +107,48 @@ const TOOLS: [(&str, Msg); 9] = [
     ("mute", msg("chats.mute")),
 ];
 const USUAL_TOOLS: [&str; 4] = ["archive", "delete", "tasks", "star"];
+/// The same for the buttons under a conversation, in place of the reply box.
+const FOOTER_TOOLS: [(&str, Msg); 15] = [
+    ("reply", msg("chat.actions.reply")),
+    ("replyAll", msg("chat.actions.replyAll")),
+    ("forward", msg("chat.actions.forward")),
+    ("archive", msg("notification.actionArchive")),
+    ("delete", msg("buttons.delete")),
+    ("move", msg("threads.moveConversation")),
+    ("unread", msg("threads.actions.markAsUnread")),
+    ("star", msg("chat.star")),
+    ("tags", msg("tags.title")),
+    ("tasks", msg("tasks.addFromMessage")),
+    ("spam", msg("threads.actions.markAsSpam")),
+    ("print", msg("chat.actions.print")),
+    ("saveEml", msg("chat.actions.saveAsEml")),
+    ("openInNewWindow", msg("threads.actions.openInNewWindow")),
+    ("mute", msg("chats.mute")),
+];
+const USUAL_FOOTER_TOOLS: [&str; 4] = ["reply", "replyAll", "forward", "delete"];
+
+/// A row of buttons the user picks, and puts in order.
+#[derive(Clone, Copy)]
+struct Buttons {
+    key: &'static str,
+    all: &'static [(&'static str, Msg)],
+    usual: &'static [&'static str],
+}
+
+const TOOLBAR_BUTTONS: Buttons = Buttons {
+    key: TOOLBAR,
+    all: &TOOLS,
+    usual: &USUAL_TOOLS,
+};
+const FOOTER_BUTTONS: Buttons = Buttons {
+    key: FOOTER_ACTIONS,
+    all: &FOOTER_TOOLS,
+    usual: &USUAL_FOOTER_TOOLS,
+};
 
 /// The seconds Meron offers before an open conversation counts as read.
 const READ_CHOICES: [i64; 6] = [0, 1, 2, 3, 5, -1];
+const FORMATS: [&str; 3] = ["auto", "rich", "plain"];
 const SUGGEST_CHOICES: [&str; 3] = ["everyone", "written", "none"];
 const SCALES: [i64; 9] = [80, 90, 100, 110, 125, 150, 200, 300, 400];
 
@@ -273,6 +319,22 @@ impl Prefs {
         self.0.borrow()[SEND_KEY] == "enter"
     }
 
+    /// Whether the quick reply goes to everyone unless told otherwise, rather
+    /// than to the sender alone.
+    pub fn replies_to_all(&self) -> bool {
+        self.0.borrow()[DEFAULT_REPLY] == "all"
+    }
+
+    /// What a message is written in: "rich" or "plain" text, or "auto", by its
+    /// account and what it answers.
+    pub fn format(&self) -> &'static str {
+        let set = self.0.borrow()[FORMAT].clone();
+        FORMATS
+            .into_iter()
+            .find(|choice| set == *choice)
+            .unwrap_or("auto")
+    }
+
     /// Whose addresses are suggested, as the core takes it.
     pub fn suggests_from(&self) -> &'static str {
         let set = self.0.borrow()[SUGGEST].clone();
@@ -353,12 +415,21 @@ impl Prefs {
 
     /// What stands at the top of a conversation, in order.
     pub fn toolbar(&self) -> Vec<&'static str> {
-        if !self.0.borrow()[TOOLBAR].is_array() {
-            return USUAL_TOOLS.to_vec();
+        self.buttons(TOOLBAR_BUTTONS)
+    }
+
+    /// The buttons under a conversation, for who has those there, in order.
+    pub fn footer_buttons(&self) -> Vec<&'static str> {
+        self.buttons(FOOTER_BUTTONS)
+    }
+
+    fn buttons(&self, of: Buttons) -> Vec<&'static str> {
+        if !self.0.borrow()[of.key].is_array() {
+            return of.usual.to_vec();
         }
         let mut pinned = Vec::new();
-        for set in self.list(TOOLBAR) {
-            if let Some((id, _)) = TOOLS.iter().find(|(id, _)| *id == set)
+        for set in self.list(of.key) {
+            if let Some((id, _)) = of.all.iter().find(|(id, _)| *id == set)
                 && !pinned.contains(id)
             {
                 pinned.push(*id);
@@ -830,22 +901,19 @@ impl Window {
             FITS_WIDE,
             prefs.fits_wide(),
         ));
-        at_opening.add(
-            &self
-                .pref_toggles(
-                    t("settings.appearance.conversationFooter"),
-                    t("settings.appearance.conversationFooterHint"),
-                    FOOTER,
-                    &long_names([
-                        t("settings.appearance.conversationFooterReply"),
-                        t("settings.appearance.conversationFooterActions"),
-                        t("settings.appearance.conversationFooterNone"),
-                    ]),
-                    FOOTERS.iter().map(|value| json!(value)).collect(),
-                    &json!(prefs.footer()),
-                )
-                .0,
+        let (footer, footers) = self.pref_toggles(
+            t("settings.appearance.conversationFooter"),
+            t("settings.appearance.conversationFooterHint"),
+            FOOTER,
+            &long_names([
+                t("settings.appearance.conversationFooterReply"),
+                t("settings.appearance.conversationFooterActions"),
+                t("settings.appearance.conversationFooterNone"),
+            ]),
+            FOOTERS.iter().map(|value| json!(value)).collect(),
+            &json!(prefs.footer()),
         );
+        at_opening.add(&footer);
         page.add(&at_opening);
 
         let toolbar_group = adw::PreferencesGroup::builder()
@@ -856,8 +924,20 @@ impl Window {
             .subtitle(t("settings.appearance.conversationToolbarHint"))
             .build();
         let pinned = Rc::new(RefCell::new(prefs.toolbar()));
-        self.fill_toolbar(&toolbar, &pinned, &Rc::default());
+        self.fill_buttons(TOOLBAR_BUTTONS, &toolbar, &pinned, &Rc::default());
         toolbar_group.add(&toolbar);
+        // Only for who has buttons there.
+        let below = adw::ExpanderRow::builder()
+            .title(t("settings.appearance.conversationFooterButtons"))
+            .visible(prefs.footer() == "actions")
+            .build();
+        let pinned = Rc::new(RefCell::new(prefs.footer_buttons()));
+        self.fill_buttons(FOOTER_BUTTONS, &below, &pinned, &Rc::default());
+        toolbar_group.add(&below);
+        footers.connect_active_notify(move |footers| {
+            let chosen = FOOTERS.get(footers.active() as usize);
+            below.set_visible(chosen == Some(&"actions"));
+        });
         page.add(&toolbar_group);
 
         let typography = adw::PreferencesGroup::builder()
@@ -888,11 +968,12 @@ impl Window {
         page
     }
 
-    /// What can be at the top of a conversation: what is, in its order, then
-    /// the rest, each with a switch. `chosen` has each change at once, so one
+    /// What can be in a row of buttons: what is, in its order, then the rest,
+    /// each with a switch. `chosen` has each change at once, so one
     /// made while another is being kept adds to it.
-    fn fill_toolbar(
+    fn fill_buttons(
         self: &Rc<Self>,
+        of: Buttons,
         list: &adw::ExpanderRow,
         chosen: &Rc<RefCell<Vec<&'static str>>>,
         rows: &Rc<RefCell<Vec<adw::ActionRow>>>,
@@ -912,22 +993,22 @@ impl Window {
                     let Some(w) = w.upgrade() else { return };
                     let draw = || {
                         if let Some(list) = list.upgrade() {
-                            w.fill_toolbar(&list, &chosen, &rows);
+                            w.fill_buttons(of, &list, &chosen, &rows);
                         }
                     };
                     draw();
                     let tools = chosen.borrow().clone();
-                    if !w.change_pref(TOOLBAR, json!(tools)).await {
-                        chosen.replace(w.prefs.toolbar());
+                    if !w.change_pref(of.key, json!(tools)).await {
+                        chosen.replace(w.prefs.buttons(of));
                         draw();
                     }
                 });
             })
         };
-        let rest = TOOLS.iter().filter(|(id, _)| !pinned.contains(id));
+        let rest = of.all.iter().filter(|(id, _)| !pinned.contains(id));
         let all = pinned
             .iter()
-            .filter_map(|id| TOOLS.iter().find(|(tool, _)| tool == id))
+            .filter_map(|id| of.all.iter().find(|(tool, _)| tool == id))
             .chain(rest);
         for (at, (id, title)) in all.enumerate() {
             let row = adw::ActionRow::builder().title(title.t()).build();
@@ -1349,6 +1430,22 @@ impl Window {
         let group = adw::PreferencesGroup::builder()
             .title(t("settings.sections.general"))
             .build();
+        let (default_reply, _) = self.pref_toggles(
+            t("settings.composer.defaultReply"),
+            t("settings.composer.defaultReplyHint"),
+            DEFAULT_REPLY,
+            &[
+                t("chat.actions.reply").into(),
+                t("chat.actions.replyAll").into(),
+            ],
+            vec![json!("reply"), json!("all")],
+            &json!(if prefs.replies_to_all() {
+                "all"
+            } else {
+                "reply"
+            }),
+        );
+        group.add(&default_reply);
         group.add(&self.pref_switch(
             t("settings.composer.quoteReplies"),
             t("settings.composer.quoteRepliesHint"),
@@ -1382,6 +1479,18 @@ impl Window {
         });
         group.add(&send_with);
         group.add(&self.pref_choice(
+            t("settings.composer.format"),
+            t("settings.composer.formatHint"),
+            FORMAT,
+            &[
+                t("settings.composer.formatAuto").into(),
+                t("composer.modes.richText").into(),
+                t("composer.modes.plainText").into(),
+            ],
+            FORMATS.iter().map(|value| json!(value)).collect(),
+            &json!(prefs.format()),
+        ));
+        group.add(&self.pref_choice(
             t("settings.composer.suggestFrom"),
             t("settings.composer.suggestFromHint"),
             SUGGEST,
@@ -1413,6 +1522,8 @@ mod tests {
             assert_eq!(prefs.read_after(), Some(0));
             assert!(!prefs.quotes() && !prefs.enter_sends() && prefs.avatars());
             assert_eq!(prefs.suggests_from(), "everyone");
+            assert_eq!(prefs.format(), "auto");
+            assert!(!prefs.replies_to_all());
             assert_eq!(prefs.message_scale(), 1.0);
         }
     }
@@ -1433,6 +1544,11 @@ mod tests {
         assert!(prefs(json!({ TOOLBAR: [] })).toolbar().is_empty());
         let pinned = prefs(json!({ TOOLBAR: ["star", "launch", "print", "star"] }));
         assert_eq!(pinned.toolbar(), ["star", "print"]);
+        let unread = prefs(json!({ TOOLBAR: ["unread", "archive", "reply"] }));
+        assert_eq!(unread.toolbar(), ["unread", "archive"]);
+        assert_eq!(unset.footer_buttons(), USUAL_FOOTER_TOOLS);
+        let below = prefs(json!({ FOOTER_ACTIONS: ["move", "reply", "launch", "move"] }));
+        assert_eq!(below.footer_buttons(), ["move", "reply"]);
         // Shown whole, there is nothing to scroll.
         let both = prefs(json!({ LONG_SCROLLS: true, LONG_WHOLE: true }));
         assert_eq!(both.long(), Long::Whole);

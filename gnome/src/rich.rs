@@ -533,6 +533,67 @@ pub fn plain(lines: &[Line]) -> String {
     lines.iter().map(text_of).collect::<Vec<_>>().join("\n")
 }
 
+/// The text of a mail's HTML, whatever is in it: what the editor has nothing
+/// for is left out, and what it says in it kept.
+pub fn text_of_mail(html: &str) -> String {
+    if let Some(lines) = from_html(html) {
+        return plain(&lines).trim().to_string();
+    }
+    let lower = html.to_ascii_lowercase();
+    let mut lines = vec![String::new()];
+    let add = |lines: &mut Vec<String>, text: &str| {
+        let line = lines.last_mut().expect("there is always one");
+        for c in text.chars() {
+            match c {
+                ' ' | '\n' | '\t' | '\r' if line.is_empty() || line.ends_with(' ') => {}
+                '\n' | '\t' | '\r' => line.push(' '),
+                c => line.push(c),
+            }
+        }
+    };
+    let mut at = 0;
+    while let Some(open) = html[at..].find('<').map(|open| at + open) {
+        add(&mut lines, &html[at..open]);
+        let rest = &lower[open..];
+        let name: String = rest[1..]
+            .chars()
+            .take_while(|c| c.is_ascii_alphanumeric() || *c == '/')
+            .collect();
+        // None of what these hold is said in the mail.
+        let end = if rest.starts_with("<!--") {
+            rest.find("-->").map(|end| end + 3)
+        } else if matches!(name.as_str(), "head" | "style" | "script" | "title") {
+            let close = rest.find(&format!("</{name}"));
+            close.and_then(|close| rest[close..].find('>').map(|end| close + end + 1))
+        } else {
+            rest.find('>').map(|end| end + 1)
+        };
+        let begun = lines.last().is_some_and(|line| !line.trim().is_empty());
+        match name.trim_matches('/') {
+            "p" | "h1" | "h2" | "h3" | "h4" | "h5" | "h6" | "blockquote" | "pre" | "hr" => {
+                lines.extend([String::new(), String::new()]);
+            }
+            "div" | "ul" | "ol" | "li" | "table" | "tr" if begun => lines.push(String::new()),
+            "br" => lines.push(String::new()),
+            "td" | "th" => add(&mut lines, " "),
+            _ => {}
+        }
+        at = end.map_or(html.len(), |end| open + end);
+    }
+    add(&mut lines, &html[at..]);
+    let mut text = String::new();
+    for line in lines {
+        let line = unescaped(line.trim()).replace('\u{a0}', " ");
+        // One blank line at most, and none to begin with.
+        if line.trim().is_empty() && (text.is_empty() || text.ends_with("\n\n")) {
+            continue;
+        }
+        text.push_str(line.trim_end());
+        text.push('\n');
+    }
+    text.trim_end().to_string()
+}
+
 const BOLD: &str = "bold";
 const ITALIC: &str = "italic";
 const UNDERLINE: &str = "underline";
@@ -1527,6 +1588,22 @@ mod tests {
         );
         // Not an item: a year.
         assert_eq!(html("2026. Then"), "<p>2026. Then</p>");
+    }
+
+    #[test]
+    fn a_mail_of_html_alone_has_a_text() {
+        assert_eq!(text_of_mail("<p>Only <b>in HTML</b></p>"), "Only in HTML");
+        // With what the editor can't show.
+        assert_eq!(
+            text_of_mail(
+                "<html><head><title>No</title></head><body><style>p { color: red }</style>\
+                 <!-- <p>nor this --><table><tr><td>Tea &amp;\n  cake</td><td>\u{a3}5</td></tr>\
+                 <tr><td>Été</td></tr></table><p></p><div><div>Bye<br>Ann&nbsp;&lt;3</div></div>\
+                 <script>if (a > b) {}</script></body></html>"
+            ),
+            "Tea & cake \u{a3}5\nÉté\n\nBye\nAnn <3"
+        );
+        assert_eq!(text_of_mail("<table><img src=x></table>"), "");
     }
 
     #[test]

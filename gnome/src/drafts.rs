@@ -736,6 +736,7 @@ impl Window {
                             Opening {
                                 keeper: Some(keeper.clone()),
                                 signed: true,
+                                addressed: true,
                                 formatted: false,
                             },
                         ) {
@@ -1049,10 +1050,6 @@ async fn settle_all(writings: &[Writing]) -> Result<bool, String> {
 /// editor has no field for goes along in `extra`, so a save keeps it.
 pub fn reopened(message: &Value) -> Draft {
     let mut extra = json!({});
-    let reply_to = str_of(message, "reply_to");
-    if !reply_to.trim().is_empty() {
-        extra["reply_to"] = json!(reply_to);
-    }
     let forwards = &message["draft_forwards"];
     if forwards.is_object() {
         extra["forwards"] = json!(str_of(forwards, "message_id"));
@@ -1078,6 +1075,7 @@ pub fn reopened(message: &Value) -> Draft {
         to: str_of(message, "to"),
         cc: str_of(message, "cc"),
         bcc: str_of(message, "bcc"),
+        reply_to: str_of(message, "reply_to"),
         subject: str_of(message, "subject"),
         body: str_of(message, "body"),
         in_reply_to,
@@ -1098,6 +1096,7 @@ pub fn as_new(message: &Value) -> Draft {
     Draft {
         from: String::new(),
         bcc: String::new(),
+        reply_to: String::new(),
         in_reply_to: String::new(),
         references: String::new(),
         extra: json!({}),
@@ -1196,6 +1195,6 @@ mod tests {
             ("Hi", "Hello")
         );
         assert!(draft.in_reply_to.is_empty() && draft.references.is_empty());
-        assert!(draft.bcc.is_empty() && draft.extra == json!({}));
+        assert!(draft.bcc.is_empty() && draft.reply_to.is_empty() && draft.extra == json!({}));
     }
 }

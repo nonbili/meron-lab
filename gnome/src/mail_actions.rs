@@ -865,7 +865,11 @@ impl Window {
             .and_downcast::<gtk::TextView>()
             .filter(|text| text.is_mapped() && text.is_sensitive() && text.is_editable());
         let Some(text) = below else {
-            return self.answer_one(message, Draft::reply, &quoted);
+            let make = match self.prefs.replies_to_all() {
+                true => Draft::reply_all,
+                false => Draft::reply,
+            };
+            return self.answer_one(message, make, &quoted);
         };
         let buffer = text.buffer();
         let written = buffer.text(&buffer.start_iter(), &buffer.end_iter(), false);

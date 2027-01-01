@@ -73,7 +73,6 @@ impl Window {
         let mut tools: Vec<(&str, gtk::Button)> = Vec::new();
         if place.archivable {
             let archive = round_button("folder-symbolic", t("notification.actionArchive"));
-            archive.set_widget_name(hotkeys::ARCHIVE);
             let (w, params, of) = (self.clone(), ids.params(), ids.clone());
             archive.connect_clicked(move |button| {
                 w.clone().remove_thread(
@@ -103,7 +102,6 @@ impl Window {
                 t("buttons.delete")
             },
         );
-        delete.set_widget_name(hotkeys::DELETE);
         let (w, params, of) = (self.clone(), ids.params(), ids.clone());
         delete.connect_clicked(move |button| {
             // The window it is in, which may be one of its own.
@@ -166,7 +164,6 @@ impl Window {
             })
             .active(starred)
             .build();
-        star.set_widget_name(hotkeys::STAR);
         star.add_css_class("flat");
         star.add_css_class("circular");
         if starred {
@@ -222,6 +219,7 @@ impl Window {
                 }
             });
         });
+        tools.push(("unread", self.unread_button(&row, &as_shown, changed)));
         tools.push(("star", star.upcast()));
 
         let print = round_button("document-print-symbolic", t("chat.actions.print"));
@@ -244,6 +242,10 @@ impl Window {
             tools.push(("mute", self.mute_button(thread_id, muted)));
         }
 
+        for (id, button) in &tools {
+            button.set_widget_name(&hotkeys::tool_name(id));
+        }
+
         let actions = gtk::Box::new(gtk::Orientation::Horizontal, 2);
         actions.add_css_class(crate::palette::OFFERED);
         let pinned = self.prefs.toolbar();
@@ -264,7 +266,15 @@ impl Window {
         );
         tools.retain(|(id, _)| !pinned.contains(id));
 
-        // More: replying in the full editor, and marking unread.
+        // The key for it marks unread, as it does in a list, whatever the
+        // button would: that one may be about to read what is opening.
+        let key = gtk::Button::builder().visible(false).build();
+        key.set_widget_name(hotkeys::UNREAD);
+        let w = self.clone();
+        key.connect_clicked(move |_| w.mark_thread(&row, Mark::Read(false)));
+        actions.append(&key);
+
+        // More: replying in the full editor, and what isn't pinned.
         let more_box = gtk::Box::new(gtk::Orientation::Vertical, 0);
         more_box.add_css_class(crate::palette::OFFERED);
         let more = gtk::MenuButton::builder()
@@ -400,14 +410,6 @@ impl Window {
                 shown.set_visible(w.in_current_tab(&owner));
             }
         });
-        let unread = item("mail-unread-symbolic", t("threads.actions.markAsUnread"));
-        unread.set_widget_name(hotkeys::UNREAD);
-        let w = self.clone();
-        let menu = more.downgrade();
-        unread.connect_clicked(move |_| {
-            close(&menu);
-            w.mark_thread(&row, Mark::Read(false));
-        });
         more_box.append(&gtk::Separator::new(gtk::Orientation::Horizontal));
         // Each with its icon.
         let mut others: Vec<crate::ask::Choice> = Vec::new();
@@ -436,7 +438,11 @@ impl Window {
         }
         for (icon, text, run) in others {
             let menu = more.downgrade();
-            item(icon, text).connect_clicked(move |_| {
+            let entry = item(icon, text);
+            if icon == "meron-tag-symbolic" {
+                entry.set_widget_name(&hotkeys::tool_name("tags"));
+            }
+            entry.connect_clicked(move |_| {
                 if let Some(menu) = menu.upgrade() {
                     menu.popdown();
                 }
@@ -485,6 +491,40 @@ impl Window {
         (header, actions, more_pill)
     }
 
+    /// Marks a conversation read where something in it is unread, else unread.
+    /// Its tooltip says which.
+    fn unread_button(
+        self: &Rc<Self>,
+        row: &Value,
+        messages: &(impl Fn() -> Vec<Value> + Clone + 'static),
+        changed: &RefCell<Vec<Redraw>>,
+    ) -> gtk::Button {
+        let button = round_button("mail-unread-symbolic", t("threads.actions.markAsUnread"));
+        let look: Redraw = {
+            let (button, messages) = (button.downgrade(), messages.clone());
+            Rc::new(move || {
+                let Some(button) = button.upgrade() else {
+                    return;
+                };
+                let (icon, text) = match has_unread(&messages()) {
+                    true => ("meron-mail-read-symbolic", t("threads.actions.markAsRead")),
+                    false => ("mail-unread-symbolic", t("threads.actions.markAsUnread")),
+                };
+                button.set_icon_name(icon);
+                button.set_tooltip_text(Some(text));
+            })
+        };
+        look();
+        changed.borrow_mut().push(look);
+        let (w, row, messages) = (Rc::downgrade(self), row.clone(), messages.clone());
+        button.connect_clicked(move |_| {
+            if let Some(w) = w.upgrade() {
+                w.mark_thread(&row, Mark::Read(has_unread(&messages())));
+            }
+        });
+        button
+    }
+
     /// Mutes a conversation, or lets its new mail be told of again. Its
     /// tooltip says which, as it also names it in the menu.
     fn mute_button(self: &Rc<Self>, thread_id: &str, muted: bool) -> gtk::Button {
@@ -522,4 +562,8 @@ impl Window {
         });
         button
     }
+}
+
+fn has_unread(messages: &[Value]) -> bool {
+    messages.iter().any(|message| message["unread"] == true)
 }

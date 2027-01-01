@@ -92,7 +92,7 @@ fn closed(entry: String) -> String {
 }
 
 /// The recipients a list opens with, and what of it is still being typed.
-fn opened(list: &str) -> (Vec<String>, String) {
+pub fn opened(list: &str) -> (Vec<String>, String) {
     let (entries, left) = finished(list);
     let mut entries: Vec<String> = entries.into_iter().map(closed).collect();
     if is_complete(&left) {
@@ -103,7 +103,7 @@ fn opened(list: &str) -> (Vec<String>, String) {
 }
 
 /// The list they make together.
-fn joined(entries: &[String], typed: &str) -> String {
+pub fn joined(entries: &[String], typed: &str) -> String {
     let typed = Some(typed.trim()).filter(|typed| !typed.is_empty());
     let all: Vec<&str> = entries.iter().map(String::as_str).chain(typed).collect();
     all.join(", ")
@@ -154,6 +154,16 @@ impl Fields {
         }
         let held = self.held();
         self.history.borrow_mut().note(held);
+    }
+
+    /// What the fields hold now is what Undo stops at: before it they were
+    /// another account's.
+    pub fn start_over(&self) {
+        let now = self.held();
+        self.history.replace(History {
+            now,
+            ..History::default()
+        });
     }
 
     fn held(&self) -> Vec<Held> {
@@ -673,6 +683,12 @@ impl Chips {
         let (done, left) = finished(text);
         let mut entries = self.entries.borrow().clone();
         entries.extend(done);
+        self.set(entries, &left);
+    }
+
+    /// Hold `list` in place of what there is.
+    pub fn replace(self: &Rc<Self>, list: &str) {
+        let (entries, left) = opened(list);
         self.set(entries, &left);
     }
 

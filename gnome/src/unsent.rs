@@ -205,6 +205,7 @@ impl Window {
             let opening = Opening {
                 keeper: Some(keeper.clone()),
                 signed: true,
+                addressed: true,
                 formatted: false,
             };
             if self.compose_from(read_draft(&entry["draft"]), opening) {
@@ -287,6 +288,7 @@ pub fn write_draft(draft: &Draft) -> Value {
         "to": draft.to,
         "cc": draft.cc,
         "bcc": draft.bcc,
+        "reply_to": draft.reply_to,
         "subject": draft.subject,
         "body": draft.body,
         "in_reply_to": draft.in_reply_to,
@@ -316,12 +318,22 @@ fn read_draft(kept: &Value) -> Draft {
         lines.iter().map(line).collect()
     });
     let guard = str_of(kept, "guard");
+    let (mut reply_to, mut extra) = (str_of(kept, "reply_to"), kept["extra"].clone());
+    // Where earlier versions kept it.
+    if let Some(old) = extra
+        .as_object_mut()
+        .and_then(|extra| extra.remove("reply_to"))
+        && reply_to.is_empty()
+    {
+        reply_to = old.as_str().unwrap_or_default().to_string();
+    }
     Draft {
         account: str_of(kept, "account"),
         from: str_of(kept, "from"),
         to: str_of(kept, "to"),
         cc: str_of(kept, "cc"),
         bcc: str_of(kept, "bcc"),
+        reply_to,
         subject: str_of(kept, "subject"),
         body: str_of(kept, "body"),
         in_reply_to: str_of(kept, "in_reply_to"),
@@ -348,7 +360,7 @@ fn read_draft(kept: &Value) -> Draft {
         },
         quote: str_of(kept, "quote"),
         rich,
-        extra: kept["extra"].clone(),
+        extra,
     }
 }
 
@@ -416,6 +428,7 @@ mod tests {
             to: "Bob <bob@x.com>".into(),
             cc: "c@x.com".into(),
             bcc: "d@x.com".into(),
+            reply_to: "e@x.com".into(),
             subject: "Lunch".into(),
             body: "Hi\n\nthere".into(),
             in_reply_to: "<1@x.com>".into(),
@@ -451,5 +464,8 @@ mod tests {
         }
         let plain = Draft::default();
         assert_eq!(read_draft(&write_draft(&plain)), plain);
+        let old = read_draft(&json!({ "extra": { "reply_to": "e@x.com", "forwards": "1" } }));
+        assert_eq!(old.reply_to, "e@x.com");
+        assert_eq!(old.extra, json!({ "forwards": "1" }));
     }
 }

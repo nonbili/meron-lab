@@ -538,6 +538,20 @@ fn changed(overrides: &Value, shortcut: &Shortcut, chord: Option<Chord>) -> Valu
     Value::Object(all)
 }
 
+/// What the button of a conversation's action `id`, by Meron's name for it, is
+/// called: as the key for it finds it, where there is one.
+pub fn tool_name(id: &str) -> String {
+    match id {
+        "reply" => REPLY.into(),
+        "replyAll" => REPLY_ALL.into(),
+        "forward" => FORWARD.into(),
+        "archive" => ARCHIVE.into(),
+        "delete" => DELETE.into(),
+        "star" => STAR.into(),
+        id => format!("tool-{id}"),
+    }
+}
+
 /// The first widget in `root` called `name`, menus included.
 pub fn named(root: &gtk::Widget, name: &str) -> Option<gtk::Widget> {
     let mut look = vec![root.clone()];

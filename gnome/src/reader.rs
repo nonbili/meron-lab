@@ -7,7 +7,7 @@ use super::i18n::{because, plain, t, tf};
 use super::lock::Lock;
 use super::mail_web::MAIL_BASE;
 use super::marks::Mark;
-use super::quick_reply::looked_at;
+use super::quick_reply::{Copies, looked_at};
 use super::stack::Stack;
 use super::{Target, Window, label, scrolled, str_of};
 use crate::attachments::Attached;
@@ -487,6 +487,7 @@ impl Window {
                 messages.clone(),
                 bodies.clone(),
                 rows.clone(),
+                changed.clone(),
             ));
             let params = with(ids.params(), json!({ "thread_id": thread_id, "limit": 50 }));
             // Changes come in bursts, and one read may overtake another.
@@ -682,10 +683,15 @@ impl Window {
             footer.append(reply);
         }
         if choice == "actions" {
-            let bar = action_bar(&actions, &more);
+            let picked = self.prefs.footer_buttons();
+            let bar = action_bar(&picked, &actions, &more, || self.move_button(ids));
+            let has_any = bar.first_child().is_some();
+            bar.set_visible(has_any);
             footer.append(&bar);
             if let Some(reply) = &reply {
-                reply.connect_visible_notify(move |reply| bar.set_visible(!reply.is_visible()));
+                reply.connect_visible_notify(move |reply| {
+                    bar.set_visible(has_any && !reply.is_visible());
+                });
             }
         }
         let width = gtk::SizeGroup::new(gtk::SizeGroupMode::Horizontal);
@@ -920,6 +926,7 @@ impl Window {
             Opening {
                 keeper: Some(keeper),
                 signed: true,
+                addressed: true,
                 formatted,
             },
         )
@@ -983,9 +990,7 @@ impl Window {
             let (attachments, missing) = w.copy_files(&message, &keeper).await;
             let (draft, formatted) = with_formatting(&message, crate::drafts::as_new(&message));
             let account = w.account(&draft.account);
-            let from = account.map(|account| {
-                crate::compose::answering_alias(&account, std::slice::from_ref(&message))
-            });
+            let from = account.map(|account| crate::compose::sent_from(&account, &message));
             w.come_forward();
             let opened = w.compose_from(
                 Draft {
@@ -997,6 +1002,7 @@ impl Window {
                     keeper: Some(keeper),
                     signed: true,
                     formatted,
+                    ..Opening::default()
                 },
             );
             // The rest is there to send.
@@ -1008,10 +1014,7 @@ impl Window {
 
     /// Pass on the latest of `messages`, its files with it.
     pub fn forward(self: &Rc<Self>, account: &str, messages: &[Value], subject: &str) {
-        let draft = Draft {
-            from: self.alias_answering(account, messages),
-            ..Draft::forward(account, messages, subject)
-        };
+        let draft = Draft::forward(account, messages, subject);
         let Some(message) = crate::compose::forwarded(messages).cloned() else {
             self.compose(draft);
             return;
@@ -1020,7 +1023,11 @@ impl Window {
         glib::spawn_future_local(async move {
             let keeper = Keeper::new(&w.core);
             let (attachments, missing) = w.copy_files(&message, &keeper).await;
-            let (draft, formatted) = crate::compose::with_forwarded_formatting(&message, draft);
+            // None is left out of one meant to be plain text.
+            let (draft, formatted) = match w.prefs.format() {
+                "plain" => (draft, false),
+                _ => crate::compose::with_forwarded_formatting(&message, draft),
+            };
             w.come_forward();
             let opened = w.compose_from(
                 Draft {
@@ -1029,8 +1036,8 @@ impl Window {
                 },
                 Opening {
                     keeper: Some(keeper),
-                    signed: false,
                     formatted,
+                    ..Opening::default()
                 },
             );
             // The rest is there to send.
@@ -1615,69 +1622,76 @@ fn bubble_card(
     card
 }
 
-/// Reply, reply all, forward and delete in a row under the conversation, for
-/// who chose them instead of the box. Each is the conversation's own action,
-/// in the pills at its top.
-fn action_bar(actions: &gtk::Box, more: &gtk::Box) -> gtk::Box {
-    let bar = gtk::Box::new(gtk::Orientation::Horizontal, 2);
-    bar.add_css_class("toolbar-pill");
-    bar.set_halign(gtk::Align::Center);
-    for (root, name, icon, text) in [
-        (
-            more,
-            hotkeys::REPLY,
-            "mail-reply-sender-symbolic",
-            t("chat.actions.reply"),
-        ),
-        (
-            more,
-            hotkeys::REPLY_ALL,
-            "mail-reply-all-symbolic",
-            t("chat.actions.replyAll"),
-        ),
-        (
-            more,
-            hotkeys::FORWARD,
-            "mail-forward-symbolic",
-            t("chat.actions.forward"),
-        ),
-        (
-            actions,
-            hotkeys::DELETE,
-            "user-trash-symbolic",
-            t("buttons.delete"),
-        ),
-    ] {
-        let Some(own) = hotkeys::named(root.upcast_ref(), name).and_downcast::<gtk::Button>()
+/// The buttons the user picked, in a row under the conversation, for who chose
+/// them instead of the box. Each is the conversation's own action, in the
+/// pills at its top or their menu; `mover` makes the one that has a list.
+fn action_bar(
+    picked: &[&str],
+    actions: &gtk::Box,
+    more: &gtk::Box,
+    mover: impl Fn() -> gtk::MenuButton,
+) -> adw::WrapBox {
+    let bar = adw::WrapBox::builder()
+        .child_spacing(2)
+        .align(0.5)
+        .halign(gtk::Align::Center)
+        .css_classes(["toolbar-pill"])
+        .build();
+    for id in picked {
+        if *id == "move" {
+            let button = mover();
+            let look = adw::ButtonContent::builder()
+                .icon_name(button.icon_name().unwrap_or_default())
+                .label(button.tooltip_text().unwrap_or_default())
+                .build();
+            button.set_child(Some(&look));
+            button.set_direction(gtk::ArrowType::Up);
+            button.remove_css_class("circular");
+            bar.append(&button);
+            continue;
+        }
+        // Not every conversation has each.
+        let name = hotkeys::tool_name(id);
+        let own = [more, actions]
+            .into_iter()
+            .find_map(|root| hotkeys::named(root.upcast_ref(), &name))
+            .and_downcast::<gtk::Button>();
+        let Some((own, (text, icon))) =
+            own.and_then(|own| crate::palette::button_look(&own).map(|look| (own, look)))
         else {
             continue;
         };
-        let button = gtk::Button::builder()
-            .child(
-                &adw::ButtonContent::builder()
-                    .icon_name(icon)
-                    .label(text)
-                    .build(),
-            )
+        let look = adw::ButtonContent::builder()
+            .icon_name(icon)
+            .label(text)
             .build();
+        let button = gtk::Button::builder().child(&look).build();
         button.add_css_class("flat");
-        if name == hotkeys::DELETE {
+        if *id == "delete" {
             button.add_css_class("error");
         }
-        let shown = own.clone();
+        // A star says what pressing it would do now.
+        let look = look.downgrade();
+        own.connect_tooltip_text_notify(move |own| {
+            if let (Some(look), Some((text, icon))) =
+                (look.upgrade(), crate::palette::button_look(own))
+            {
+                look.set_label(&text);
+                look.set_icon_name(&icon);
+            }
+        });
+        if *id == "replyAll" {
+            // It comes and goes with whom it would add.
+            own.bind_property("visible", &button, "visible")
+                .sync_create()
+                .build();
+        }
         let own = own.downgrade();
         button.connect_clicked(move |_| {
             if let Some(own) = own.upgrade() {
                 own.emit_clicked();
             }
         });
-        if name == hotkeys::REPLY_ALL {
-            // It comes and goes with whom it would add.
-            shown
-                .bind_property("visible", &button, "visible")
-                .sync_create()
-                .build();
-        }
         bar.append(&button);
     }
     bar
@@ -1809,47 +1823,50 @@ pub(crate) fn plain_body(message: &Value, fold: &FoldBox, search: Option<&Thread
 /// line opens the full editor, where the addresses can be changed. When
 /// Reply all would reach more people, it lists them instead, each to copy
 /// in on this reply with a click, and the editor is one item further down:
-/// Meron lists them on hover, which GNOME has no menus for. None when the
-/// reply has nobody to go to.
+/// Meron lists them on hover, which GNOME has no menus for. `whole` gives the
+/// reply with the `copies` in it. None when it has nobody to go to. Also gives
+/// what has the next reply start with whom it usually copies in.
 pub(super) fn recipients_line(
-    reply: &Draft,
-    extras: Vec<String>,
-    added: Rc<RefCell<Vec<String>>>,
+    whole: impl Fn() -> Draft + Clone + 'static,
+    copies: Rc<Copies>,
     full: gtk::Button,
     lock: &Rc<Lock>,
 ) -> Option<(gtk::Widget, Rc<dyn Fn()>)> {
-    if reply.to.trim().is_empty() {
+    if whole().to.trim().is_empty() {
         return None;
     }
     let shown = gtk::Label::builder()
         .ellipsize(gtk::pango::EllipsizeMode::End)
         .css_classes(["caption", "dim-label"])
         .build();
-    let (to, cc) = (reply.to.clone(), reply.cc.clone());
     let show = {
-        let (shown, added, lock) = (shown.clone(), added.clone(), lock.clone());
+        let (shown, lock) = (shown.clone(), lock.clone());
         move || {
             lock.rerouted();
-            let cc = crate::compose::cc_with(&cc, &added.borrow());
-            let mut markup = format!(
-                "<b>{}</b> {}",
-                glib::markup_escape_text(t("composer.fields.to")),
-                glib::markup_escape_text(&crate::compose::summarize_addresses(&to))
-            );
-            if !cc.is_empty() {
-                markup.push_str(&format!(
-                    "  <b>{}</b> {}",
-                    glib::markup_escape_text(t("composer.fields.cc")),
-                    glib::markup_escape_text(&crate::compose::summarize_addresses(&cc))
-                ));
-            }
-            shown.set_markup(&markup);
+            let Draft { to, cc, bcc, .. } = whole();
+            let fields = [
+                (t("composer.fields.to"), &to),
+                (t("composer.fields.cc"), &cc),
+                (t("composer.fields.bcc"), &bcc),
+            ];
+            let markup: Vec<String> = fields
+                .iter()
+                .filter(|(_, list)| !list.trim().is_empty())
+                .map(|(field, list)| {
+                    format!(
+                        "<b>{}</b> {}",
+                        glib::markup_escape_text(field),
+                        glib::markup_escape_text(&crate::compose::summarize_addresses(list))
+                    )
+                })
+                .collect();
+            shown.set_markup(&markup.join("  "));
             // Everyone, spelled out.
-            shown.set_tooltip_text(Some(&crate::compose::cc_with(&to, &[cc])));
+            shown.set_tooltip_text(Some(&crate::compose::cc_with(&to, &[cc, bcc])));
         }
     };
     show();
-    if extras.is_empty() {
+    if copies.extras.is_empty() {
         let button = gtk::Button::builder().child(&shown).build();
         button.add_css_class("flat");
         button.add_css_class("recipients");
@@ -1880,34 +1897,73 @@ pub(super) fn recipients_line(
         list.append(&item);
         item
     };
-    let mut copies = Vec::new();
-    for entry in extras {
+    let mut items = Vec::new();
+    for entry in &copies.extras {
         let row = gtk::Box::new(gtk::Orientation::Horizontal, 8);
         let cc = label(t("composer.fields.cc"), &["dim-label"]);
         cc.add_css_class("heading");
         row.append(&cc);
-        row.append(&label(&crate::compose::address_name(&entry), &[]));
+        row.append(&label(&crate::compose::address_name(entry), &[]));
         let copy = item(row.upcast_ref());
-        copy.set_tooltip_text(Some(&entry));
-        let (added, show, menu) = (added.clone(), show.clone(), popover.downgrade());
-        copy.connect_clicked(move |copy| {
+        copy.set_tooltip_text(Some(entry));
+        items.push((copy, entry.clone()));
+    }
+    let choice = |icon: &str, text: &str| {
+        item(
+            adw::ButtonContent::builder()
+                .icon_name(icon)
+                .label(text)
+                .halign(gtk::Align::Start)
+                .build()
+                .upcast_ref(),
+        )
+    };
+    let alone = choice("mail-reply-sender-symbolic", t("chat.actions.reply"));
+    let everyone = choice("mail-reply-all-symbolic", t("chat.actions.replyAll"));
+    // Those copied in already aren't offered, nor is what changes nothing.
+    let refresh = {
+        let weak: Vec<_> = items
+            .iter()
+            .map(|(copy, entry)| (copy.downgrade(), entry.clone()))
+            .collect();
+        let (copies, show) = (copies.clone(), show.clone());
+        let (alone, everyone) = (alone.downgrade(), everyone.downgrade());
+        Rc::new(move || {
+            for (copy, entry) in &weak {
+                if let Some(copy) = copy.upgrade() {
+                    copy.set_visible(!copies.has(entry));
+                }
+            }
+            let copied = copies.now().len();
+            if let Some(alone) = alone.upgrade() {
+                alone.set_visible(copied > 0);
+            }
+            if let Some(everyone) = everyone.upgrade() {
+                everyone.set_visible(copies.extras.len() > copied + 1);
+            }
+            show();
+        })
+    };
+    refresh();
+    let on_click = |button: &gtk::Button, change: Box<dyn Fn(&Copies)>| {
+        let (copies, refresh, menu) = (copies.clone(), refresh.clone(), popover.downgrade());
+        button.connect_clicked(move |_| {
             if let Some(menu) = menu.upgrade() {
                 menu.popdown();
             }
-            copy.set_visible(false);
-            added.borrow_mut().push(entry.clone());
-            show();
+            change(&copies);
+            refresh();
         });
-        copies.push(copy);
+    };
+    for (copy, entry) in items {
+        on_click(&copy, Box::new(move |copies| copies.add(&entry)));
     }
+    on_click(&alone, Box::new(|copies| copies.set_all(false)));
+    on_click(&everyone, Box::new(|copies| copies.set_all(true)));
     list.append(&gtk::Separator::new(gtk::Orientation::Horizontal));
-    let edit = item(
-        adw::ButtonContent::builder()
-            .icon_name("view-fullscreen-symbolic")
-            .label(t("composer.actions.openFullEditor"))
-            .halign(gtk::Align::Start)
-            .build()
-            .upcast_ref(),
+    let edit = choice(
+        "view-fullscreen-symbolic",
+        t("composer.actions.openFullEditor"),
     );
     let menu = popover.downgrade();
     edit.connect_clicked(move |_| {
@@ -1920,11 +1976,8 @@ pub(super) fn recipients_line(
     });
     // Forgets whom this reply copied in, offering them again.
     let plain_again: Rc<dyn Fn()> = Rc::new(move || {
-        added.borrow_mut().clear();
-        for copy in &copies {
-            copy.set_visible(true);
-        }
-        show();
+        copies.start_over();
+        refresh();
     });
     Some((button.upcast(), plain_again))
 }

@@ -3,7 +3,7 @@
 //! arrives while it is read. As in Meron, it is read again when the core says
 //! its account's mail changed.
 
-use super::reader::{Drawn, MailThread, is_draft, with};
+use super::reader::{Drawn, MailThread, Redraw, is_draft, with};
 use super::{Window, fold, str_of};
 use adw::prelude::*;
 use gtk::glib;
@@ -78,6 +78,8 @@ pub struct Arrivals {
     messages: Weak<RefCell<Vec<Value>>>,
     bodies: Weak<fold::Bodies>,
     rows: Weak<RefCell<Vec<Drawn>>>,
+    /// What else shows the messages.
+    changed: Weak<RefCell<Vec<Redraw>>>,
     /// Those not read yet, and for how many seconds each was seen.
     waiting: RefCell<Vec<(String, u32)>>,
     looking: Cell<bool>,
@@ -90,6 +92,7 @@ impl Arrivals {
         messages: Weak<RefCell<Vec<Value>>>,
         bodies: Weak<fold::Bodies>,
         rows: Weak<RefCell<Vec<Drawn>>>,
+        changed: Weak<RefCell<Vec<Redraw>>>,
     ) -> Arrivals {
         Arrivals {
             window,
@@ -97,6 +100,7 @@ impl Arrivals {
             messages,
             bodies,
             rows,
+            changed,
             waiting: RefCell::default(),
             looking: Cell::new(false),
         }
@@ -175,6 +179,9 @@ impl Arrivals {
                         shown["unread"] = json!(false);
                     }
                 }
+            }
+            if let Some(changed) = self.changed.upgrade() {
+                changed.borrow().iter().for_each(|redraw| redraw());
             }
             w.reload_quiet();
         }

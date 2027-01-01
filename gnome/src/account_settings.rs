@@ -147,7 +147,7 @@ impl Window {
             .visible(false)
             .build();
         let top_row: Rc<RefCell<Option<gtk::Widget>>> = Rc::default();
-        let normal_row: Rc<RefCell<Option<gtk::Widget>>> = Rc::default();
+        let normal_rows: Rc<RefCell<Vec<gtk::Widget>>> = Rc::default();
         let cert_rows: Rc<RefCell<Vec<gtk::Widget>>> = Rc::default();
         let last_conn: Rc<RefCell<Option<Vec<String>>>> = Rc::default();
         let refresh_servers: CallbackSlot = Rc::default();
@@ -159,6 +159,7 @@ impl Window {
                 }
             })
         };
+        let mut servers_filled: Option<Rc<dyn Fn()>> = None;
         if mail {
             page.add(&top_servers);
             let (w, weak_dialog, id) = (Rc::downgrade(self), dialog.downgrade(), id.to_string());
@@ -167,8 +168,8 @@ impl Window {
                 normal_servers.downgrade(),
                 cert_group.downgrade(),
             );
-            let (top_row, normal_row, cert_rows) =
-                (top_row.clone(), normal_row.clone(), cert_rows.clone());
+            let (top_row, normal_rows, cert_rows) =
+                (top_row.clone(), normal_rows.clone(), cert_rows.clone());
             let on_connected = on_connected.clone();
             let offers_cert = self.core.offers("account.setCertPin");
             let fill: Rc<dyn Fn()> = Rc::new(move || {
@@ -191,6 +192,10 @@ impl Window {
                     account["imap_port"].to_string(),
                     str_of(&account, "smtp_host"),
                     account["smtp_port"].to_string(),
+                    account["tls"].to_string(),
+                    account["starttls"].to_string(),
+                    account["smtp_tls"].to_string(),
+                    account["smtp_starttls"].to_string(),
                     str_of(&account, "cert_pin"),
                     str_of(&account, "smtp_cert_pin"),
                 ];
@@ -202,22 +207,27 @@ impl Window {
                 if let Some(old) = top_row.take() {
                     top.remove(&old);
                 }
-                if let Some(old) = normal_row.take() {
+                for old in normal_rows.take() {
                     normal.remove(&old);
                 }
                 top.set_visible(false);
                 normal.set_visible(false);
                 let lost = account["needs_reconnect"] == true;
-                let (slot, row_slot) = if lost {
-                    (&top, &top_row)
-                } else {
-                    (&normal, &normal_row)
-                };
+                let slot = if lost { &top } else { &normal };
                 if let Some(row) =
                     w.fill_servers_group(&dialog, &account, slot, on_connected.clone())
                 {
-                    row_slot.replace(row);
+                    if lost {
+                        top_row.replace(row);
+                    } else {
+                        normal_rows.replace(row.into_iter().collect());
+                    }
                     slot.set_visible(true);
+                }
+                let rows = w.fill_provider_servers(&account, &normal, on_connected.clone());
+                if !rows.is_empty() {
+                    normal_rows.replace(rows);
+                    normal.set_visible(true);
                 }
                 if offers_cert {
                     for old in cert_rows.take() {
@@ -229,8 +239,8 @@ impl Window {
                 }
             });
             refresh_servers.replace(Some(fill.clone()));
-            dialog.on_accounts_refresh(fill.clone());
             fill();
+            servers_filled = Some(fill);
             dialog.on_page_leave(move || {
                 refresh_servers.take();
             });
@@ -259,6 +269,17 @@ impl Window {
         if mail {
             page.add(&self.signature_group(dialog, &account));
             page.add(&self.alias_group(id));
+            let refill = servers_filled.take().unwrap_or_else(|| Rc::new(|| {}));
+            if self.core.offers("account.setComposeDefaults") {
+                let (group, fill) = self.compose_defaults_group(dialog, id);
+                page.add(&group);
+                dialog.on_accounts_refresh(Rc::new(move || {
+                    refill();
+                    fill();
+                }));
+            } else {
+                dialog.on_accounts_refresh(refill);
+            }
             if self.core.offers("pgp.account.state") {
                 page.add(&self.encryption_group(&account));
             }
